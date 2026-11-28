@@ -1,4 +1,12 @@
 .env
+.env.*
+!.env.example
 docker-compose.on-premise.yml.bak
+docker-compose.on-premise.yml.pre-1.7
+.version_history
+.version_history.pre-1.7
+.bundle_version
+initial-admin-password
+certs/
 .idea
 *.override.yml

@@ -1,0 +1,62 @@
+name: Lint
+
+# Shell scripts through shellcheck, workflows through actionlint, compose files through docker compose's own parser.
+# Runs on every push and PR, so a broken script, workflow or compose file shows up before a release ships it.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: shellcheck
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+      - name: compose files parse
+        run: |
+          set -euo pipefail
+          touch .env
+          for f in docker-compose.*.yml; do
+            docker compose -f "$f" --profile '*' config -q
+            echo "$f OK"
+          done
+
+      # Each container must get only the secrets it needs: a broken rule here means a
+      # database password reaches a container that shouldn't hold it, or postgres/redis can reach the internet.
+      # --no-interpolate keeps the ${VAR} references, so the rules see which service uses which .env key;
+      # --no-env-resolution keeps env_file visible instead of merging its contents into environment.
+      - name: compose secrets and networks
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config -q
+          docker compose -f docker-compose.on-premise.yml --profile '*' config --no-interpolate --no-env-resolution --format json > /tmp/compose.json
+          violations="$(jq -r '
+            def uses($key): test("\\$\\{" + $key + "[}:?-]");
+            {"DB_PASSWORD": "postgres", "DB_OWNER_PASSWORD": "migrations", "DB_WHATSAPP_PASSWORD": "adapter_whatsapp",
+             "DB_ADMIN_USER": "", "PGPASSWORD": ""} as $owners
+            | .services | to_entries[] | .key as $s | .value as $v | ($v | tostring) as $text
+            | ($v.networks // {} | keys) as $nets
+            | [
+                (if ($v.env_file // []) | length > 0 then "\($s): env_file is not allowed, list the keys it needs in environment" else empty end),
+                ($owners | to_entries[] | .key as $k | .value as $o | select($o != $s and ($text | uses($k)))
+                  | "\($s): uses \($k), only \(if $o == "" then "no service" else $o end) may"),
+                (if ["postgres", "redis"] | index($s) then
+                  ($nets[] | select(. != "data") | "\($s): on network \(.), only data is allowed") else empty end)
+              ][]
+          ' /tmp/compose.json)"
+          if [ -n "$violations" ]; then
+            echo "$violations"
+            exit 1
+          fi
+          echo "compose env and networks OK"

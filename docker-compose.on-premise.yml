@@ -1,234 +1,444 @@
+# every service: at most 5 × 10 MB of logs, so container logs can't fill the disk
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Database and Redis: the bundled containers (profiles bundled-db / bundled-redis) when DB_HOST /
+# REDIS_HOST are unset, otherwise your managed ones. CA files live in ./certs, mounted at /app/certs,
+# so DB_CA_CERT / REDIS_CA_CERT (certs/<file>) resolve the same on the host and in the containers.
+x-certs: &certs
+  - ./certs:/app/certs:ro
+
+x-depends-data: &depends-data
+  migrations:
+    condition: service_completed_successfully
+  postgres:
+    condition: service_healthy
+    required: false
+  redis:
+    condition: service_healthy
+    required: false
+
+# every Go service except migrations
+x-env-core: &env-core
+  LICENSE_KEY: ${LICENSE_KEY}
+  PGX_DATABASE: postgresql://pp_app:${DB_APP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
+  REDIS_ADDRESS: ${REDIS_HOST:-redis}:${REDIS_PORT:-6379}
+  REDIS_USERNAME: ${REDIS_USERNAME:-}
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  REDIS_TLS: ${REDIS_TLS:-}
+  REDIS_CA_CERT: ${REDIS_CA_CERT:-}
+  PII_MASTER_KEY: ${PII_MASTER_KEY}
+  ADAPTER_CREDENTIALS_MASTER_KEY: ${ADAPTER_CREDENTIALS_MASTER_KEY}
+  SIGNING_KEY: ${SIGNING_KEY}
+  MAIL_SIGNING_KEY: ${MAIL_SIGNING_KEY}
+  MAIL_SENDER_EMAIL: ${MAIL_SENDER_EMAIL}
+  DB_MAX_CONNS: ${DB_MAX_CONNS:-}
+  DB_MIN_CONNS: ${DB_MIN_CONNS:-}
+  DB_MAX_CONN_LIFETIME: ${DB_MAX_CONN_LIFETIME:-}
+  DB_MAX_CONN_IDLE_TIME: ${DB_MAX_CONN_IDLE_TIME:-}
+  REDIS_DB: ${REDIS_DB:-}
+  REDIS_MAX_RETRIES: ${REDIS_MAX_RETRIES:-}
+  REDIS_MIN_RETRY_BACKOFF: ${REDIS_MIN_RETRY_BACKOFF:-}
+  REDIS_MAX_RETRY_BACKOFF: ${REDIS_MAX_RETRY_BACKOFF:-}
+  REDIS_DIAL_TIMEOUT: ${REDIS_DIAL_TIMEOUT:-}
+  REDIS_READ_TIMEOUT: ${REDIS_READ_TIMEOUT:-}
+  REDIS_WRITE_TIMEOUT: ${REDIS_WRITE_TIMEOUT:-}
+  REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-}
+  REDIS_MIN_IDLE_CONNS: ${REDIS_MIN_IDLE_CONNS:-}
+  REDIS_MAX_CONN_AGE: ${REDIS_MAX_CONN_AGE:-}
+  REDIS_POOL_TIMEOUT: ${REDIS_POOL_TIMEOUT:-}
+  REDIS_IDLE_TIMEOUT: ${REDIS_IDLE_TIMEOUT:-}
+
+# Go services with an HTTP listener
+x-env-http: &env-http
+  SERVER_READ_TIMEOUT: ${SERVER_READ_TIMEOUT:-}
+  SERVER_WRITE_TIMEOUT: ${SERVER_WRITE_TIMEOUT:-}
+  SERVER_IDLE_TIMEOUT: ${SERVER_IDLE_TIMEOUT:-}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+  RATE_LIMIT_IP_MAX: ${RATE_LIMIT_IP_MAX:-}
+  RATE_LIMIT_IP_WINDOW: ${RATE_LIMIT_IP_WINDOW:-}
+  RATE_LIMIT_WEBHOOK_MAX: ${RATE_LIMIT_WEBHOOK_MAX:-}
+  RATE_LIMIT_WEBHOOK_WINDOW: ${RATE_LIMIT_WEBHOOK_WINDOW:-}
+  RATE_LIMIT_USER_MAX: ${RATE_LIMIT_USER_MAX:-}
+  RATE_LIMIT_USER_WINDOW: ${RATE_LIMIT_USER_WINDOW:-}
+  RATE_LIMIT_PROJECT_MAX: ${RATE_LIMIT_PROJECT_MAX:-}
+  RATE_LIMIT_PROJECT_WINDOW: ${RATE_LIMIT_PROJECT_WINDOW:-}
+  RATE_LIMIT_PUBLIC_MAX: ${RATE_LIMIT_PUBLIC_MAX:-}
+  RATE_LIMIT_PUBLIC_WINDOW: ${RATE_LIMIT_PUBLIC_WINDOW:-}
+
+# Go services that store files
+x-env-s3: &env-s3
+  S3_ENDPOINT: ${S3_ENDPOINT}
+  S3_REGION: ${S3_REGION}
+  S3_BUCKET: ${S3_BUCKET}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+  S3_SECRET_KEY: ${S3_SECRET_KEY}
+
+# Go services that send email
+x-env-mail: &env-mail
+  MAIL_PROVIDER: ${MAIL_PROVIDER:-mailgun}
+  MAILGUN_DOMAIN: ${MAILGUN_DOMAIN:-}
+  MAILGUN_API_KEY: ${MAILGUN_API_KEY:-}
+  MAILGUN_REGION: ${MAILGUN_REGION:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+
+# Go services that read import settings
+x-env-import: &env-import
+  IMPORT_WORKER_CONCURRENCY: ${IMPORT_WORKER_CONCURRENCY:-}
+  IMPORT_SLOTS_GLOBAL: ${IMPORT_SLOTS_GLOBAL:-}
+  IMPORT_SLOTS_LARGE_GLOBAL: ${IMPORT_SLOTS_LARGE_GLOBAL:-}
+  IMPORT_LARGE_SHEET_ROWS: ${IMPORT_LARGE_SHEET_ROWS:-}
+  IMPORT_MAX_FILE_BYTES: ${IMPORT_MAX_FILE_BYTES:-}
+  IMPORT_MAX_UNZIP_BYTES: ${IMPORT_MAX_UNZIP_BYTES:-}
+  IMPORT_MAX_SHEETS: ${IMPORT_MAX_SHEETS:-}
+  IMPORT_MAX_SHARED_STRINGS: ${IMPORT_MAX_SHARED_STRINGS:-}
+  IMPORT_MAX_COLUMNS: ${IMPORT_MAX_COLUMNS:-}
+  IMPORT_MAX_ROWS_PER_SHEET: ${IMPORT_MAX_ROWS_PER_SHEET:-}
+  IMPORT_MAX_CELL_CHARS: ${IMPORT_MAX_CELL_CHARS:-}
+  IMPORT_REPORT_RETENTION: ${IMPORT_REPORT_RETENTION:-}
+
 services:
   # migrations
   migrations:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./migrations", "migrate:up"]
+    stop_grace_period: 30s
     restart: "no"
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    volumes: *certs
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      PGX_DATABASE: postgresql://pp_owner:${DB_OWNER_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
+      APP_PRODUCTION: ${APP_PRODUCTION:-true}
+      BOOTSTRAP_SUPER_ADMIN_EMAIL: ${BOOTSTRAP_SUPER_ADMIN_EMAIL:-}
+      BOOTSTRAP_SUPER_ADMIN_PASSWORD: ${BOOTSTRAP_SUPER_ADMIN_PASSWORD:-}
     depends_on:
       postgres:
         condition: service_healthy
+        required: false
     networks:
+      - data
       - internal
 
   # core application
   api:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./api"]
+    stop_grace_period: 30s
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http, *env-s3, *env-mail, *env-import]
       LISTEN_PORT: "8000"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+      APP_PRODUCTION: ${APP_PRODUCTION:-true}
+      LOGIN_VERIFICATION_ENABLED: ${LOGIN_VERIFICATION_ENABLED:-true}
+      BASE_DOMAIN: ${BASE_DOMAIN}
+      SUPER_ADMIN_DOMAIN: ${SUPER_ADMIN_DOMAIN}
+      CORS_ORIGINS: ${CORS_ORIGINS}
+      CORS_HEADERS: ${CORS_HEADERS:-Origin,Content-Type,Accept,Authorization}
+      CORS_METHODS: ${CORS_METHODS:-GET,POST,PUT,PATCH,DELETE,OPTIONS}
+      ACCESS_TOKEN_EXPIRATION_DURATION: ${ACCESS_TOKEN_EXPIRATION_DURATION:-}
+      REFRESH_TOKEN_EXPIRATION_DURATION: ${REFRESH_TOKEN_EXPIRATION_DURATION:-}
+      SESSION_REFRESH_TOKEN_EXPIRATION_DURATION: ${SESSION_REFRESH_TOKEN_EXPIRATION_DURATION:-}
+      MAIL_RESET_EXPIRATION_DURATION: ${MAIL_RESET_EXPIRATION_DURATION:-}
+      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "-T",
+          "5",
+          "http://127.0.0.1:8000/api/v1/healthcheck",
+        ]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
       - internal
 
   connector:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./connector"]
+    stop_grace_period: 30s
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http]
       LISTEN_PORT: "8001"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${CONNECTOR_PORT:-8001}:8001"
+      - "${BIND_ADDRESS:-127.0.0.1}:${CONNECTOR_PORT:-8001}:8001"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8001"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
       - internal
 
   outbox_worker:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./outbox_worker"]
+    stop_grace_period: 30s
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+      <<: [*env-core, *env-s3, *env-mail]
+      OUTBOX_RETENTION: ${OUTBOX_RETENTION:-}
+      ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-true}
+    volumes: *certs
+    depends_on: *depends-data
     networks:
+      - data
       - internal
 
   import_worker:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./import_worker"]
+    stop_grace_period: 30s
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-s3, *env-import]
       DB_MAX_CONNS: 6
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+    volumes: *certs
+    depends_on: *depends-data
     networks:
+      - data
       - internal
 
   # adapters — only start when their type is listed in COMPOSE_PROFILES
   adapter_mailgun:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./adapter_mailgun"]
+    stop_grace_period: 30s
     profiles: ["mailgun"]
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http]
       LISTEN_PORT: "8002"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${ADAPTER_MAILGUN_PORT:-8002}:8002"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_MAILGUN_PORT:-8002}:8002"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8002"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
       - internal
 
   adapter_voiso:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./adapter_voiso"]
+    stop_grace_period: 30s
     profiles: ["voiso"]
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http, *env-s3]
       LISTEN_PORT: "8003"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${ADAPTER_VOISO_PORT:-8003}:8003"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_VOISO_PORT:-8003}:8003"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8003"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
       - internal
 
   adapter_sms_retail:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./adapter_sms_retail"]
+    stop_grace_period: 30s
     profiles: ["sms-retail"]
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http]
       LISTEN_PORT: "8004"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${ADAPTER_SMS_RETAIL_PORT:-8004}:8004"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_SMS_RETAIL_PORT:-8004}:8004"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8004"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
       - internal
 
   adapter_intercom:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
     command: ["./adapter_intercom"]
+    stop_grace_period: 30s
     profiles: ["intercom"]
     restart: unless-stopped
-    env_file: .env
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
-      PGX_DATABASE: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${DB_NAME}
-      REDIS_ADDRESS: redis:6379
+      <<: [*env-core, *env-http]
       LISTEN_PORT: "8005"
-    depends_on:
-      migrations:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+    volumes: *certs
+    depends_on: *depends-data
     ports:
-      - "${ADAPTER_INTERCOM_PORT:-8005}:8005"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_INTERCOM_PORT:-8005}:8005"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8005"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
     networks:
+      - data
+      - internal
+
+  adapter_whatsapp:
+    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
+    command: ["./adapter_whatsapp"]
+    stop_grace_period: 30s
+    profiles: ["whatsapp"]
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      <<: [*env-core, *env-s3]
+      APP_PRODUCTION: ${APP_PRODUCTION:-true}
+      WHATSAPP_PGX_DATABASE: postgresql://pp_whatsapp:${DB_WHATSAPP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?search_path=whatsapp&sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
+      WHATSAPP_DB_MAX_CONNS: ${WHATSAPP_DB_MAX_CONNS:-}
+      WHATSAPP_DEVICE_NAME: ${WHATSAPP_DEVICE_NAME:-}
+      WHATSAPP_PROXY_URL: ${WHATSAPP_PROXY_URL:-}
+      WHATSAPP_LOG_LEVEL: ${WHATSAPP_LOG_LEVEL:-}
+      WHATSAPP_MEDIA_WORKERS: ${WHATSAPP_MEDIA_WORKERS:-}
+      WHATSAPP_HISTORY_WORKERS: ${WHATSAPP_HISTORY_WORKERS:-}
+      WHATSAPP_MEDIA_MAX_MB: ${WHATSAPP_MEDIA_MAX_MB:-}
+    volumes: *certs
+    depends_on: *depends-data
+    networks:
+      - data
       - internal
 
   # frontend
   frontend:
-    image: ghcr.io/moai-team-llc/player-pulse-frontend-on-premise:1.5.0
+    image: ghcr.io/moai-team-llc/player-pulse-frontend-on-premise:1.6.0
     restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "${FRONTEND_PORT:-3000}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${FRONTEND_PORT:-3000}:80"
+    healthcheck:
+      test:
+        ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10s
     networks:
       - internal
 
   superadmin:
     image: ghcr.io/moai-team-llc/player-pulse-super-admin-on-premise:1.3.0
     restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "${SUPERADMIN_PORT:-3001}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${SUPERADMIN_PORT:-3001}:80"
+    healthcheck:
+      test:
+        ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10s
     networks:
       - internal
 
-  # infrastructure
+  # bundled infrastructure, for evaluation: no backups, no high availability
   postgres:
     image: postgres:18-alpine
+    profiles: ["bundled-db"]
+    stop_grace_period: 60s
     restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    command:
+      [
+        "postgres",
+        "-c",
+        "hba_file=/etc/postgresql/pg_hba.conf",
+        "-c",
+        "max_connections=${PG_MAX_CONNECTIONS:-150}",
+      ]
     environment:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql
+      - ./postgres:/etc/postgresql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 5s
       timeout: 5s
       retries: 10
     networks:
-      - internal
+      - data
 
   redis:
     image: redis:8-alpine
+    profiles: ["bundled-redis"]
+    stop_grace_period: 30s
     restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
     command: >
       sh -c '
         mkdir -p /usr/local/etc/redis &&
@@ -236,68 +446,26 @@ services:
         printf "user default on >%s ~* &* +@all\n" "$$REDIS_PASSWORD" > /usr/local/etc/redis/users.acl &&
         redis-server /usr/local/etc/redis/redis.conf --aclfile /usr/local/etc/redis/users.acl
       '
-    env_file: .env
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDIS_MAX_MEMORY: ${REDIS_MAX_MEMORY:-256mb}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     volumes:
       - redis_data:/data
     healthcheck:
-      test:
-        [
-          "CMD",
-          "redis-cli",
-          "-a",
-          "${REDIS_PASSWORD}",
-          "--no-auth-warning",
-          "ping",
-        ]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
     networks:
-      - internal
-
-  minio:
-    image: bitnamilegacy/minio:latest
-    restart: unless-stopped
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-      MINIO_BROWSER: "on"
-    volumes:
-      - minio_data:/bitnami/minio/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    ports:
-      - "${MINIO_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
-    networks:
-      - internal
-
-  minio-init:
-    image: bitnamilegacy/minio:latest
-    restart: "no"
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: >
-      /bin/sh -c '
-        mc alias set minio http://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD};
-        mc mb --ignore-existing minio/${S3_BUCKET};
-        printf "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\"],\"Resource\":[\"arn:aws:s3:::${S3_BUCKET}\",\"arn:aws:s3:::${S3_BUCKET}/*\"]}]}" > /tmp/policy.json;
-        mc admin policy create minio player-pulse-app /tmp/policy.json || true;
-        mc admin user add minio ${S3_ACCESS_KEY} ${S3_SECRET_KEY} || true;
-        mc admin policy attach minio player-pulse-app --user ${S3_ACCESS_KEY} || true;
-      '
-    networks:
-      - internal
+      - data
 
 volumes:
   postgres_data:
   redis_data:
-  minio_data:
 
 networks:
+  data:
+    internal: true
   internal:
     driver: bridge
