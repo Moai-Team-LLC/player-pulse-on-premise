@@ -1,0 +1,30 @@
+name: Monitoring check
+
+# The monitoring profile's files: the Grafana alert rules regenerated from monitoring/alerts/rules.yml must equal the
+# committed file, and every dashboard, provisioning file and metric name must be valid (monitoring/tools/check.sh).
+# python3 with PyYAML runs only here, on the CI runner. It never runs on a client's host.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  monitoring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: PyYAML in a virtualenv
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --disable-pip-version-check pyyaml==6.0.3
+
+      - name: monitoring check
+        env:
+          PYTHON: ${{ runner.temp }}/venv/bin/python
+        run: bash monitoring/tools/check.sh

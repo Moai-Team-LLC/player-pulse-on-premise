@@ -1,0 +1,26 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: email
+    receivers:
+      - uid: pp-email
+        type: email
+        settings:
+          addresses: $__env{ALERT_EMAIL}
+          singleEmail: true
+
+  # Watchdog (D-70): a rule that always fires, pinged every 5 minutes. WATCHDOG_URL is a dead-man's-switch service
+  # (healthchecks.io or similar) that alerts when the pings stop. Unset: compose passes a closed local address.
+  # Grafana's webhook can't send GET (only POST or PUT), so the ping is a POST with a fixed body that carries nothing
+  # of this install.
+  - orgId: 1
+    name: watchdog
+    receivers:
+      - uid: pp-watchdog
+        type: webhook
+        settings:
+          url: $__env{WATCHDOG_URL}
+          httpMethod: POST
+          payload:
+            template: '{"watchdog": "ok"}'

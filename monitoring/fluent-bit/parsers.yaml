@@ -1,0 +1,12 @@
+# Docker's json-file log format: {"log":"<line>\n","stream":"stdout","attrs":{...},"time":"2026-12-06T10:00:00.123456789Z"}
+# The line's time becomes the record's timestamp; the output writes it back as `time`.
+parsers:
+  - name: docker
+    format: json
+    time_key: time
+    time_format: "%Y-%m-%dT%H:%M:%S.%L"
+    time_keep: off
+
+  # our own slog lines (one JSON object per line)
+  - name: app_json
+    format: json
