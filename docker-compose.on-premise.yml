@@ -471,13 +471,25 @@ services:
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_ANALYTICS_FEEDBACK_LINKS_ENABLED: "false"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Grafana 13 downloads its default plugins (loki, pyroscope, ...) from grafana.com at start
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # no other grafana.com / third-party calls: plugin signature key fetch, avatars, external snapshots, plugin catalog
+      GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED: "true"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      # Grafana's own background fetch of angular_patterns from grafana.com: point the grafana.com base at a dead address
+      # (it logs one "Error while updating detectors ... connection refused" at start, harmless)
+      GF_GRAFANA_COM_URL: http://127.0.0.1:1
+      GF_GRAFANA_COM_API_URL: http://127.0.0.1:1/api
       # alert email: ALERT_SMTP_* when set, otherwise the install's SMTP_*
       GF_SMTP_ENABLED: ${ALERT_SMTP_ENABLED:-false}
       GF_SMTP_HOST: ${ALERT_SMTP_HOST:-${SMTP_HOST:-}}:${ALERT_SMTP_PORT:-${SMTP_PORT:-587}}
       GF_SMTP_USER: ${ALERT_SMTP_USER:-${SMTP_USERNAME:-}}
       GF_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-${SMTP_PASSWORD:-}}
       GF_SMTP_FROM_ADDRESS: ${MAIL_SENDER_EMAIL}
-      ALERT_EMAIL: ${ALERT_EMAIL:-}
+      # unset: a placeholder, because Grafana refuses to start when the email contact point has no address
+      ALERT_EMAIL: ${ALERT_EMAIL:-alerts-not-configured@example.invalid}
       # unset: a closed local address, so Grafana only logs the failed pings
       WATCHDOG_URL: ${WATCHDOG_URL:-http://127.0.0.1:9/watchdog-not-configured}
     volumes:
