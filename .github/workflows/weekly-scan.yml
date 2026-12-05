@@ -1,0 +1,93 @@
+name: Weekly scan
+
+# Re-scans the images of the supported bundle versions (the latest patch of the newest two minors, from the git
+# tags) with the same pinned Trivy and flags as the mirror gate. A fixable Critical/High in any image fails the job,
+# so GitHub notifies the maintainers; whether to ship a patch release is a human call.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  # Same pin as mirror-images.yml.
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Trivy DB cache key
+        id: day
+        run: echo "day=$(date -u +%Y-%m-%d)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.day.outputs.day }}
+          restore-keys: trivy-db-
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan the supported versions
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/trivy"
+          # Released versions only (no -rc / -dev), newest minor first; the first tag seen per minor is its latest patch.
+          versions="$(git tag -l 'v*' | sed -n 's/^v\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)$/\1/p' | sort -t. -k1,1nr -k2,2nr -k3,3nr \
+            | awk -F. '!seen[$1 "." $2]++' | head -n 2)"
+          if [ -z "$versions" ]; then
+            echo "no vX.Y.Z tags found"
+            exit 1
+          fi
+          {
+            echo "## Supported versions: $(echo "$versions" | tr '\n' ' ')"
+            echo
+            echo "| Version | Image | Fixable Critical/High |"
+            echo "|---|---|---|"
+          } >>"$GITHUB_STEP_SUMMARY"
+          failed=0
+          for version in $versions; do
+            dir="$(mktemp -d)"
+            git archive "v${version}" | tar -x -C "$dir"
+            touch "$dir/.env"
+            images="$(cd "$dir" && env -u REGISTRY docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images | sort -u)"
+            rm -rf "$dir"
+            while IFS= read -r -u 3 image; do
+              report="$(mktemp)"
+              # The registry login of docker/login-action, read-only, so private ghcr packages can be pulled.
+              if docker run --rm -v "$HOME/.cache/trivy:/root/.cache/" -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+                -v "$PWD:/src" -w /src "$TRIVY_IMAGE" \
+                image --scanners vuln --ignorefile .trivyignore.yaml --severity CRITICAL,HIGH --ignore-unfixed \
+                --format json --quiet "$image" >"$report"; then
+                count="$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$report")"
+              else
+                count="scan failed"
+              fi
+              rm -f "$report"
+              echo "| ${version} | \`${image}\` | ${count} |" >>"$GITHUB_STEP_SUMMARY"
+              echo "${version} ${image}: ${count}"
+              if [ "$count" != "0" ]; then
+                failed=1
+              fi
+            done 3<<<"$images"
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "fixable Critical/High vulnerabilities (or a failed scan) in a supported version; see the job summary"
+            exit 1
+          fi
+          echo "no fixable Critical/High vulnerabilities in the supported versions"

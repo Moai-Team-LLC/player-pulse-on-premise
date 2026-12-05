@@ -1,0 +1,157 @@
+name: Mirror third-party images
+
+# Copies every image of third-party.lock by digest into ghcr.io/moai-team-llc/third-party/<name>:<tag>, after a Trivy
+# gate (a fixable Critical/High fails that image), and signs the copy with cosign keyless (the identity is this
+# workflow at the ref it ran from). A target tag that already points at another digest fails: a version always means
+# the same image. New ghcr packages start private: make each third-party/* package public after its first run.
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["third-party.lock"]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: mirror-images
+  cancel-in-progress: false
+
+env:
+  TARGET: ghcr.io/moai-team-llc/third-party
+  # Pinned by version and digest; the backend CI's Trivy gate (w1-stability) uses the same pin.
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Trivy DB cache key
+        id: day
+        run: echo "day=$(date -u +%Y-%m-%d)" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.day.outputs.day }}
+          restore-keys: trivy-db-
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Scan, copy and sign
+        env:
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/trivy"
+          trivy() {
+            docker run --rm -v "$HOME/.cache/trivy:/root/.cache/" -v "$PWD:/src" -w /src "$TRIVY_IMAGE" \
+              image --scanners vuln --ignorefile .trivyignore.yaml "$@"
+          }
+          # Prints the index digest of $1, or nothing when the tag doesn't exist. Any other registry error (5xx, rate
+          # limit, auth, network) is printed and returns 1: an unknown state never counts as "absent".
+          tag_digest() {
+            local raw err="$RUNNER_TEMP/inspect.err"
+            if raw="$(docker buildx imagetools inspect "$1" --format '{{ json .Manifest }}' 2>"$err")"; then
+              jq -r '.digest' <<<"$raw"
+              return 0
+            fi
+            if grep -qiE 'not found|manifest unknown|name unknown' "$err"; then
+              return 0
+            fi
+            cat "$err" >&2
+            return 1
+          }
+          failed=()
+          # Every step of one image runs inside an "if": a failing image is recorded and the loop goes on.
+          fail() {
+            echo "::error::$1"
+            failed+=("$2")
+            echo "::endgroup::"
+          }
+          while IFS= read -r -u 3 line || [ -n "$line" ]; do
+            case "$line" in '' | '#'*) continue ;; esac
+            read -r name source tag extra <<<"$line"
+            if [ -n "${extra:-}" ] || ! [[ "$name" =~ ^[a-z0-9-]+$ && "$source" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ && "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::third-party.lock: '$line' is not '<name> <source ref>@sha256:<digest> <target tag>'"
+              failed+=("$line")
+              continue
+            fi
+            digest="${source##*@}"
+            source_repo="${source%@*}"
+            source_repo="${source_repo%:*}"
+            target="${TARGET}/${name}"
+            echo "::group::${name}:${tag} from ${source}"
+
+            # Trivy gate: exit code 3 means a fixable Critical/High; any other non-zero code means Trivy itself failed
+            # (DB download, rate limit, manifest fetch). The full list (unfixed included) goes into the summary,
+            # reported but not gating.
+            rc=0
+            trivy --severity CRITICAL,HIGH --ignore-unfixed --exit-code 3 "${source_repo}@${digest}" || rc=$?
+            {
+              echo "### ${name}:${tag} (${source_repo}@${digest})"
+              echo '```'
+              trivy --severity CRITICAL,HIGH --exit-code 0 "${source_repo}@${digest}" 2>/dev/null || echo "scan failed"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -eq 3 ]; then
+              fail "${name}: fixable Critical/High vulnerabilities in ${source}" "${name}: Trivy gate"
+              continue
+            elif [ "$rc" -ne 0 ]; then
+              fail "${name}: Trivy failed to scan ${source} (exit ${rc}, see the log); nothing was copied, re-run the workflow" "${name}: Trivy error"
+              continue
+            fi
+
+            # A version always means the same image: never move an existing tag.
+            if ! existing="$(tag_digest "${target}:${tag}")"; then
+              fail "${target}:${tag}: the registry lookup failed (see the log); nothing was copied, re-run the workflow" "${name}: registry lookup"
+              continue
+            fi
+            if [ -n "$existing" ]; then
+              if [ "$existing" != "$digest" ]; then
+                fail "${target}:${tag} already points at ${existing}, the lock says ${digest}; bump the tag instead" "${name}: tag moved"
+                continue
+              fi
+              echo "${target}:${tag} already holds ${digest}"
+            else
+              if ! docker buildx imagetools create --tag "${target}:${tag}" "${source_repo}@${digest}"; then
+                fail "${name}: copying ${source} to ${target}:${tag} failed" "${name}: copy"
+                continue
+              fi
+              copied=""
+              if ! copied="$(tag_digest "${target}:${tag}")" || [ "$copied" != "$digest" ]; then
+                fail "${target}:${tag} got digest '${copied:-unknown}', not ${digest}" "${name}: digest changed in the copy"
+                continue
+              fi
+            fi
+
+            if cosign verify "${target}@${digest}" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
+              echo "${target}@${digest} is already signed by this workflow"
+            elif ! cosign sign --yes "${target}@${digest}"; then
+              fail "${name}: signing ${target}@${digest} failed" "${name}: sign"
+              continue
+            elif ! cosign verify "${target}@${digest}" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null; then
+              fail "${name}: the new signature on ${target}@${digest} doesn't verify for ${IDENTITY}" "${name}: verify"
+              continue
+            fi
+            echo "${target}:${tag} OK"
+            echo "::endgroup::"
+          done 3<third-party.lock
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf 'failed: %s\n' "${failed[@]}"
+            exit 1
+          fi
+          echo "every third-party image mirrored and signed"

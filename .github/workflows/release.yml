@@ -1,0 +1,173 @@
+name: Release
+
+# A pushed tag vX.Y.Z[-suffix] publishes that bundle version: the release archive and the offline bundle with their
+# SHA256SUMS, cosign keyless signatures (*.sigstore.json; the identity is this workflow at the tag) and the SPDX SBOMs
+# of our images. Clients install from these files, never from a branch.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  packages: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checks
+        id: checks
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(rc|dev)\.[0-9]+)?$ ]]; then
+            echo "tag $GITHUB_REF_NAME is not vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-dev.N"
+            exit 1
+          fi
+          failed=0
+          manifest_version="$(sed -n 's/^BUNDLE_VERSION=//p' release.env | tr -d '"')"
+          install_version="$(sed -n 's/^BUNDLE_VERSION="\(.*\)"$/\1/p' install.sh)"
+          update_version="$(sed -n 's/^SCRIPT_BUNDLE_VERSION="\(.*\)"$/\1/p' update.sh)"
+          for pair in "release.env BUNDLE_VERSION:$manifest_version" "install.sh BUNDLE_VERSION:$install_version" \
+            "update.sh SCRIPT_BUNDLE_VERSION:$update_version"; do
+            if [ "${pair#*:}" != "$version" ]; then
+              echo "${pair%%:*} is '${pair#*:}', the tag says $version"
+              failed=1
+            fi
+          done
+          if grep -q '<measured>' release.env; then
+            echo "release.env still holds the <measured> placeholder (MIGRATE_STOP_APP_NOTE)"
+            failed=1
+          fi
+          images="$(docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images | sort -u)"
+          while IFS= read -r image; do
+            case "$image" in
+              */player-pulse-*)
+                if [ "${image##*:}" != "$version" ]; then
+                  echo "$image: every player-pulse-* image must be tagged $version"
+                  failed=1
+                fi
+                ;;
+            esac
+            if ! digest="$(docker buildx imagetools inspect "$image" --format '{{ json .Manifest }}' | jq -r '.digest')" \
+              || [ -z "$digest" ]; then
+              echo "$image: not found in the registry"
+              failed=1
+              continue
+            fi
+            # A third-party tag must still hold the digest third-party.lock (and THIRD_PARTY.md) declare.
+            case "$image" in
+              */third-party/*)
+                ref="${image##*/third-party/}"
+                name="${ref%%:*}"
+                tag="${ref#*:}"
+                locked="$(awk -v n="$name" -v t="$tag" '$1 == n && $3 == t { sub(/.*@/, "", $2); print $2 }' third-party.lock)"
+                if [ -z "$locked" ]; then
+                  echo "$image: no '$name <source>@<digest> $tag' line in third-party.lock"
+                  failed=1
+                elif [ "$digest" != "$locked" ]; then
+                  echo "$image: the registry serves $digest, third-party.lock says $locked; the tag was moved, find out why before releasing"
+                  failed=1
+                fi
+                ;;
+            esac
+          done <<<"$images"
+          [ "$failed" -eq 0 ]
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "release $version: versions agree, every image exists, third-party digests match the lock"
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.checks.outputs.version }}
+        run: bash release/package.sh "$VERSION" --offline --out dist/
+
+      # GitHub refuses release assets of 2 GB or more.
+      - name: Offline bundle size
+        env:
+          VERSION: ${{ steps.checks.outputs.version }}
+        run: |
+          set -euo pipefail
+          file="dist/player-pulse-${VERSION}-offline.tar"
+          size="$(stat -c %s "$file")"
+          limit=$((2 * 1024 * 1024 * 1024))
+          if [ "$size" -ge "$limit" ]; then
+            echo "$file is $size bytes; GitHub's asset limit is $limit"
+            exit 1
+          fi
+          echo "$file: $size bytes"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the release files
+        env:
+          VERSION: ${{ steps.checks.outputs.version }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          cd dist
+          for file in "player-pulse-${VERSION}.tar.gz" SHA256SUMS "player-pulse-${VERSION}-offline.tar" SHA256SUMS-offline; do
+            cosign sign-blob --yes --bundle "${file}.sigstore.json" "$file"
+            # the command clients run (docs/distribution.md)
+            cosign verify-blob --bundle "${file}.sigstore.json" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+          done
+
+      # Our images carry their SPDX SBOM as a BuildKit attestation (backend and frontend CI); a missing or empty one
+      # fails the release.
+      - name: SBOMs
+        env:
+          VERSION: ${{ steps.checks.outputs.version }}
+        run: |
+          set -euo pipefail
+          images="$(docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images | grep '/player-pulse-' | sort -u)"
+          while IFS= read -r image; do
+            repo="${image%:*}"
+            name="${repo##*/}"
+            digest="$(docker buildx imagetools inspect "$image" --format '{{ json .Manifest }}' | jq -r '.digest')"
+            out="dist/sbom-${name}-${VERSION}.spdx.json"
+            docker buildx imagetools inspect "${repo}@${digest}" --format '{{ json .SBOM.SPDX }}' >"$out"
+            if ! jq -e 'type == "object" and has("spdxVersion") and ((.packages // []) | length > 0)' "$out" >/dev/null; then
+              echo "${repo}@${digest}: no SPDX SBOM attestation (or an empty one)"
+              exit 1
+            fi
+            echo "$out: $(jq '.packages | length' "$out") packages"
+          done <<<"$images"
+
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.checks.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          # The CHANGELOG.md section "## [<version>]…" up to the next "## " heading.
+          awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md >"$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            echo "CHANGELOG.md has no section '## [$VERSION]'"
+            exit 1
+          fi
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "v${VERSION}" dist/* --verify-tag --title "Player Pulse ${VERSION}" \
+            --notes-file "$notes" "${prerelease[@]}"

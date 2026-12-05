@@ -1,0 +1,11 @@
+# Keeps the workflow actions current: one grouped PR a week. Third-party image bumps don't come from here: they go
+# through third-party.lock by hand, since the mirror workflow needs the new digest anyway.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
