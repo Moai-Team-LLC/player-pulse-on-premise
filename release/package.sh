@@ -13,7 +13,8 @@
 #   --offline   also build the offline bundle; images already present locally are used as they are, others are
 #               pulled (linux/amd64)
 #   --dry-run   print the archive's file list and the image list, build nothing
-#   --out       where the files go (default: dist/ in the repository root)
+#   --out       where the files go (default: dist/ in the repository root; a relative path is taken from the
+#               current directory)
 set -euo pipefail
 
 usage() {
@@ -60,6 +61,12 @@ done
 if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   die "'$version' is not a version (X.Y.Z or X.Y.Z-<suffix>, e.g. 1.8.0 or 1.8.0-rc.1). Nothing was built."
 fi
+
+# A relative --out is taken from the caller's directory, not the repository root.
+case "$out" in
+  '' | /*) ;;
+  *) out="$PWD/$out" ;;
+esac
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -206,7 +213,9 @@ echo "Built $out/$archive"
 
 if [ "$offline" -eq 1 ]; then
   for img in "${images[@]}"; do
+    local_img=0
     if docker image inspect "$img" >/dev/null 2>&1; then
+      local_img=1
       platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$img")"
       [ "$platform" = "linux/amd64" ] || warn "using local $img built for $platform, not linux/amd64"
       echo "Using local $img"
@@ -214,6 +223,24 @@ if [ "$offline" -eq 1 ]; then
       echo "Pulling $img"
       docker pull --platform linux/amd64 "$img" >/dev/null || die "pulling $img failed. Nothing was published; $out/$archive and SHA256SUMS are built, the offline bundle is not. Log in to the registry or build the image, then run this again."
     fi
+    # A third-party image must be the one third-party.lock pins (by its index digest).
+    case "$img" in
+      */third-party/*)
+        ref="${img##*/third-party/}"
+        locked="$(awk -v n="${ref%%:*}" -v t="${ref#*:}" '$1 == n && $3 == t { sub(/.*@/, "", $2); print $2 }' third-party.lock)"
+        if [ -z "$locked" ]; then
+          die "$img has no line in third-party.lock. Nothing was published; the offline bundle is not built. Add the image to third-party.lock (lint checks both agree), then run this again."
+        fi
+        repo_digests="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img")"
+        if ! grep -q "@${locked}\$" <<<"$repo_digests"; then
+          if [ "$local_img" -eq 1 ]; then
+            warn "local $img doesn't carry the digest ${locked} from third-party.lock; using it as it is"
+          else
+            die "the registry served $img with a digest other than ${locked} (third-party.lock). Nothing was published; the offline bundle is not built. Find out why the tag moved before releasing."
+          fi
+        fi
+        ;;
+    esac
   done
   bundle="$work/offline"
   mkdir -p "$bundle"

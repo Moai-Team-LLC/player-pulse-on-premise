@@ -64,14 +64,32 @@ jobs:
                 fi
                 ;;
             esac
-            if ! docker buildx imagetools inspect "$image" >/dev/null; then
+            if ! digest="$(docker buildx imagetools inspect "$image" --format '{{ json .Manifest }}' | jq -r '.digest')" \
+              || [ -z "$digest" ]; then
               echo "$image: not found in the registry"
               failed=1
+              continue
             fi
+            # A third-party tag must still hold the digest third-party.lock (and THIRD_PARTY.md) declare.
+            case "$image" in
+              */third-party/*)
+                ref="${image##*/third-party/}"
+                name="${ref%%:*}"
+                tag="${ref#*:}"
+                locked="$(awk -v n="$name" -v t="$tag" '$1 == n && $3 == t { sub(/.*@/, "", $2); print $2 }' third-party.lock)"
+                if [ -z "$locked" ]; then
+                  echo "$image: no '$name <source>@<digest> $tag' line in third-party.lock"
+                  failed=1
+                elif [ "$digest" != "$locked" ]; then
+                  echo "$image: the registry serves $digest, third-party.lock says $locked; the tag was moved, find out why before releasing"
+                  failed=1
+                fi
+                ;;
+            esac
           done <<<"$images"
           [ "$failed" -eq 0 ]
           echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "release $version: versions agree, every image exists"
+          echo "release $version: versions agree, every image exists, third-party digests match the lock"
 
       - name: Package
         env:

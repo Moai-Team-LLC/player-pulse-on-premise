@@ -59,10 +59,27 @@ jobs:
             docker run --rm -v "$HOME/.cache/trivy:/root/.cache/" -v "$PWD:/src" -w /src "$TRIVY_IMAGE" \
               image --scanners vuln --ignorefile .trivyignore.yaml "$@"
           }
-          index_digest() {
-            docker buildx imagetools inspect "$1" --format '{{ json .Manifest }}' | jq -r '.digest'
+          # Prints the index digest of $1, or nothing when the tag doesn't exist. Any other registry error (5xx, rate
+          # limit, auth, network) is printed and returns 1: an unknown state never counts as "absent".
+          tag_digest() {
+            local raw err="$RUNNER_TEMP/inspect.err"
+            if raw="$(docker buildx imagetools inspect "$1" --format '{{ json .Manifest }}' 2>"$err")"; then
+              jq -r '.digest' <<<"$raw"
+              return 0
+            fi
+            if grep -qiE 'not found|manifest unknown|name unknown' "$err"; then
+              return 0
+            fi
+            cat "$err" >&2
+            return 1
           }
           failed=()
+          # Every step of one image runs inside an "if": a failing image is recorded and the loop goes on.
+          fail() {
+            echo "::error::$1"
+            failed+=("$2")
+            echo "::endgroup::"
+          }
           while IFS= read -r -u 3 line || [ -n "$line" ]; do
             case "$line" in '' | '#'*) continue ;; esac
             read -r name source tag extra <<<"$line"
@@ -77,41 +94,44 @@ jobs:
             target="${TARGET}/${name}"
             echo "::group::${name}:${tag} from ${source}"
 
-            # Trivy gate: a fixable Critical/High fails this image. The full list (unfixed included) goes into the
-            # summary, reported but not gating.
-            gate=ok
-            if ! trivy --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 "${source_repo}@${digest}"; then
-              echo "::error::${name}: fixable Critical/High vulnerabilities in ${source}"
-              failed+=("${name}: Trivy gate")
-              gate=failed
-            fi
+            # Trivy gate: exit code 3 means a fixable Critical/High; any other non-zero code means Trivy itself failed
+            # (DB download, rate limit, manifest fetch). The full list (unfixed included) goes into the summary,
+            # reported but not gating.
+            rc=0
+            trivy --severity CRITICAL,HIGH --ignore-unfixed --exit-code 3 "${source_repo}@${digest}" || rc=$?
             {
               echo "### ${name}:${tag} (${source_repo}@${digest})"
               echo '```'
               trivy --severity CRITICAL,HIGH --exit-code 0 "${source_repo}@${digest}" 2>/dev/null || echo "scan failed"
               echo '```'
             } >>"$GITHUB_STEP_SUMMARY"
-            if [ "$gate" = failed ]; then
-              echo "::endgroup::"
+            if [ "$rc" -eq 3 ]; then
+              fail "${name}: fixable Critical/High vulnerabilities in ${source}" "${name}: Trivy gate"
+              continue
+            elif [ "$rc" -ne 0 ]; then
+              fail "${name}: Trivy failed to scan ${source} (exit ${rc}, see the log); nothing was copied, re-run the workflow" "${name}: Trivy error"
               continue
             fi
 
             # A version always means the same image: never move an existing tag.
-            if existing="$(index_digest "${target}:${tag}" 2>/dev/null)" && [ -n "$existing" ]; then
+            if ! existing="$(tag_digest "${target}:${tag}")"; then
+              fail "${target}:${tag}: the registry lookup failed (see the log); nothing was copied, re-run the workflow" "${name}: registry lookup"
+              continue
+            fi
+            if [ -n "$existing" ]; then
               if [ "$existing" != "$digest" ]; then
-                echo "::error::${target}:${tag} already points at ${existing}, the lock says ${digest}; bump the tag instead"
-                failed+=("${name}: tag moved")
-                echo "::endgroup::"
+                fail "${target}:${tag} already points at ${existing}, the lock says ${digest}; bump the tag instead" "${name}: tag moved"
                 continue
               fi
               echo "${target}:${tag} already holds ${digest}"
             else
-              docker buildx imagetools create --tag "${target}:${tag}" "${source_repo}@${digest}"
-              copied="$(index_digest "${target}:${tag}")"
-              if [ "$copied" != "$digest" ]; then
-                echo "::error::${target}:${tag} got digest ${copied}, not ${digest}"
-                failed+=("${name}: digest changed in the copy")
-                echo "::endgroup::"
+              if ! docker buildx imagetools create --tag "${target}:${tag}" "${source_repo}@${digest}"; then
+                fail "${name}: copying ${source} to ${target}:${tag} failed" "${name}: copy"
+                continue
+              fi
+              copied=""
+              if ! copied="$(tag_digest "${target}:${tag}")" || [ "$copied" != "$digest" ]; then
+                fail "${target}:${tag} got digest '${copied:-unknown}', not ${digest}" "${name}: digest changed in the copy"
                 continue
               fi
             fi
@@ -119,10 +139,13 @@ jobs:
             if cosign verify "${target}@${digest}" --certificate-identity "$IDENTITY" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null 2>&1; then
               echo "${target}@${digest} is already signed by this workflow"
-            else
-              cosign sign --yes "${target}@${digest}"
-              cosign verify "${target}@${digest}" --certificate-identity "$IDENTITY" \
-                --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+            elif ! cosign sign --yes "${target}@${digest}"; then
+              fail "${name}: signing ${target}@${digest} failed" "${name}: sign"
+              continue
+            elif ! cosign verify "${target}@${digest}" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null; then
+              fail "${name}: the new signature on ${target}@${digest} doesn't verify for ${IDENTITY}" "${name}: verify"
+              continue
             fi
             echo "${target}:${tag} OK"
             echo "::endgroup::"
