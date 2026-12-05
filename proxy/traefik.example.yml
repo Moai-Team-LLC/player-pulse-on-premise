@@ -1,0 +1,113 @@
+# Example; adjust hostnames and ports; we test only the nginx config (proxy/nginx.conf.template).
+#
+# Player Pulse behind Traefik: a file-provider dynamic config for the three hostnames (CRM,
+# integrations, admin) with the same routes as the nginx config. Replace crm.example.com,
+# integrations.example.com and admin.example.com with BASE_DOMAIN, INTEGRATIONS_DOMAIN and
+# SUPER_ADMIN_DOMAIN from .env, and the ports with API_PORT, CONNECTOR_PORT, WEBHOOKS_PORT,
+# FRONTEND_PORT, SUPERADMIN_PORT and GRAFANA_PORT. When BIND_ADDRESS isn't 127.0.0.1 (Traefik on
+# another machine), use that address instead of 127.0.0.1.
+#
+# TLS: set up a certificate resolver on the "websecure" entrypoint as Traefik's own docs describe
+# (https://doc.traefik.io/traefik/https/acme/), then add `certResolver: <name>` under each `tls:`.
+#
+# Websockets (/api/v1/ws): the entrypoint's respondingTimeouts.idleTimeout must stay ≥ 75s; its
+# default, 180s, is fine.
+#
+# During an update the integrations hostname answers 502 behind Traefik, not the retryable 503 with
+# Retry-After the nginx config gives: Traefik's errors middleware keeps the original status and
+# can't add headers. Use the nginx config (proxy/nginx.conf.template) if your platform needs the 503.
+#
+# Several routers per hostname, because a router sends to one service. Traefik tries the longer
+# rule first, so the PathPrefix routers win over the bare Host routers.
+
+http:
+  routers:
+    # ── CRM: staff (may be VPN-only) ──
+    crm:
+      rule: "Host(`crm.example.com`)"
+      entryPoints: [websecure]
+      service: frontend
+      tls: {}
+    crm-api:
+      rule: "Host(`crm.example.com`) && PathPrefix(`/api/v1`)"
+      entryPoints: [websecure]
+      service: api
+      tls: {}
+    # old webhook URLs — remove after 2027-12-31
+    crm-webhooks:
+      rule: "Host(`crm.example.com`) && PathPrefix(`/webhooks/`)"
+      entryPoints: [websecure]
+      service: webhooks
+      tls: {}
+
+    # ── Integrations: Connector API and provider webhooks (public or allow-listed) ──
+    integrations:
+      rule: "Host(`integrations.example.com`)"
+      entryPoints: [websecure]
+      service: connector
+      tls: {}
+    integrations-webhooks:
+      rule: "Host(`integrations.example.com`) && PathPrefix(`/webhooks/`)"
+      entryPoints: [websecure]
+      service: webhooks
+      tls: {}
+
+    # ── Admin: super admin panel and Grafana (internal only) ──
+    # The admin hostname should be internal only (D-25): uncomment `middlewares: [admin-internal]`
+    # on the three admin routers and set your office/VPN ranges in the middleware below.
+    admin:
+      rule: "Host(`admin.example.com`)"
+      entryPoints: [websecure]
+      service: superadmin
+      # middlewares: [admin-internal]
+      tls: {}
+    admin-api:
+      rule: "Host(`admin.example.com`) && PathPrefix(`/api/v1`)"
+      entryPoints: [websecure]
+      service: api
+      # middlewares: [admin-internal]
+      tls: {}
+    # Grafana, only when monitoring is in COMPOSE_PROFILES
+    admin-grafana:
+      rule: "Host(`admin.example.com`) && PathPrefix(`/grafana/`)"
+      entryPoints: [websecure]
+      service: grafana
+      # middlewares: [admin-internal]
+      tls: {}
+
+  # middlewares:
+  #   admin-internal:
+  #     ipAllowList:
+  #       sourceRange: ["10.0.0.0/8"]
+
+  services:
+    frontend:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:3000"
+    api:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:8000"
+    connector:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:8001"
+    webhooks:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:8002"
+    superadmin:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:3001"
+    grafana:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: "http://127.0.0.1:3002"

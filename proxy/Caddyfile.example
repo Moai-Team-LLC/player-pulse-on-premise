@@ -1,0 +1,92 @@
+# Example; adjust hostnames and ports; we test only the nginx config (proxy/nginx.conf.template).
+#
+# Player Pulse behind Caddy: the three hostnames (CRM, integrations, admin) with the same routes as
+# the nginx config. Replace crm.example.com, integrations.example.com and admin.example.com with
+# BASE_DOMAIN, INTEGRATIONS_DOMAIN and SUPER_ADMIN_DOMAIN from .env, and the ports with API_PORT,
+# CONNECTOR_PORT, WEBHOOKS_PORT, FRONTEND_PORT, SUPERADMIN_PORT and GRAFANA_PORT. When BIND_ADDRESS
+# isn't 127.0.0.1 (Caddy on another machine), use that address instead of 127.0.0.1.
+#
+# Caddy gets TLS certificates by itself and sends Host, X-Forwarded-For and X-Forwarded-Proto by
+# default. It proxies websockets with no idle timeout, so /api/v1/ws needs nothing extra.
+
+# The retryable answer the integrations hostname gives while the upstream is down (an update).
+(unavailable) {
+	header Retry-After 120
+	header Content-Type application/json
+	respond `{"code":"service_unavailable","message":"Temporarily unavailable, retry in 2 minutes"}` 503
+}
+
+# ── CRM: staff (may be VPN-only) ──
+crm.example.com {
+	handle /api/v1* {
+		request_body {
+			max_size 75MB
+		}
+		reverse_proxy 127.0.0.1:8000
+	}
+	# old webhook URLs — remove after 2027-12-31
+	handle /webhooks/* {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:8002
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}
+
+# ── Integrations: Connector API and provider webhooks (public or allow-listed) ──
+integrations.example.com {
+	handle /webhooks/* {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:8002 {
+			# a 502/504 the upstream returns
+			@down status 502 504
+			handle_response @down {
+				import unavailable
+			}
+		}
+	}
+	handle {
+		request_body {
+			max_size 75MB
+		}
+		reverse_proxy 127.0.0.1:8001 {
+			@down status 502 504
+			handle_response @down {
+				import unavailable
+			}
+		}
+	}
+	# an upstream Caddy can't reach (stopped roles during an update, a crash)
+	handle_errors {
+		@down expression `{err.status_code} in [502, 504]`
+		handle @down {
+			import unavailable
+		}
+	}
+}
+
+# ── Admin: super admin panel and Grafana (internal only) ──
+admin.example.com {
+	# The admin hostname should be internal only (D-25): allow your office/VPN ranges, refuse the rest.
+	# @outside not remote_ip 10.0.0.0/8
+	# respond @outside 403
+
+	handle /api/v1* {
+		request_body {
+			max_size 75MB
+		}
+		reverse_proxy 127.0.0.1:8000
+	}
+	# Grafana, only when monitoring is in COMPOSE_PROFILES
+	handle /grafana/* {
+		reverse_proxy 127.0.0.1:3002
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3001
+	}
+}
