@@ -1,28 +1,43 @@
 #!/usr/bin/env bash
 # First-time setup for a Player Pulse on-premise installation.
-# Run from inside the player-pulse-on-premise directory (alongside docker-compose.on-premise.yml).
+# Run from the extracted release archive (alongside docker-compose.on-premise.yml).
 #
-# If pull/start fails partway through a first-time install, don't re-run this
-# script plain — .env already exists and secrets shouldn't be regenerated.
+# If a first-time install fails partway through, don't re-run this script
+# plain — .env already exists and secrets shouldn't be regenerated.
 # Instead run: ./install.sh --resume
 set -euo pipefail
 umask 077
 
+CALLER_DIR="$PWD"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-BUNDLE_VERSION="1.7.0"
+BUNDLE_VERSION="1.8.0"
 COMPOSE_FILE="docker-compose.on-premise.yml"
 ENV_FILE=".env"
+ENV_CONFIRMED_FILE=".env_copy_confirmed"
+INSTALL_MODE_FILE=".install_mode"   # "dead-server" after an --existing-env copy
 ADMIN_PASSWORD_FILE="initial-admin-password"
 MIN_COMPOSE_VERSION="2.20"
 DB_CA_FILE="certs/db-ca.crt"
 REDIS_CA_FILE="certs/redis-ca.crt"
+STARTED_AT="$SECONDS"
+
+# Temp files and the extracted offline bundle, removed on exit.
+MIGRATE_LOG=""
+OFFLINE_DIR=""
+cleanup() {
+  [ -n "$MIGRATE_LOG" ] && rm -f "$MIGRATE_LOG"
+  [ -n "$OFFLINE_DIR" ] && [ -d "$OFFLINE_DIR" ] && rm -rf "$OFFLINE_DIR"
+  return 0
+}
+trap cleanup EXIT
 
 # Copies the CA certificate file $1 to $2 (inside certs/), readable by the containers.
 # Fails when $1 isn't a readable PEM certificate.
 install_ca_file() {
   local source="${1/#\~/$HOME}" target="$2"
+  [[ "$source" == /* ]] || source="${CALLER_DIR}/${source}"
   if [ ! -r "$source" ] || ! grep -q 'BEGIN CERTIFICATE' "$source"; then
     echo "${source} isn't a readable PEM certificate file. Nothing was written." >&2
     return 1
@@ -44,8 +59,23 @@ compose_version_ok() {
   (( major > min_major || (major == min_major && minor >= min_minor) ))
 }
 
-# Names every service that isn't running healthy (or, for migrations, didn't exit 0)
-# and prints the command that shows its logs.
+# The value of KEY $1 in env file $2 (default .env), without an inline comment or surrounding quotes.
+env_value() {
+  local file="${2:-$ENV_FILE}"
+  [ -f "$file" ] || return 0
+  grep "^$1=" "$file" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true
+}
+
+# Sets KEY $1 to the (non-secret) value $2 in .env: replaces its line, or appends one.
+set_env_key() {
+  if grep -q "^$1=" "$ENV_FILE"; then
+    sed -i "s#^$1=.*#$1=$2#" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
+  fi
+}
+
+# Names every service that isn't running healthy and prints the command that shows its logs.
 report_stuck_services() {
   local service state health exit_code ids stuck=()
   ids="$(docker compose -f "$COMPOSE_FILE" ps -a -q 2>/dev/null || true)"
@@ -54,11 +84,7 @@ report_stuck_services() {
     return 0
   fi
   while read -r service state health exit_code; do
-    if [ "$service" = "migrations" ]; then
-      [ "$state" = "exited" ] && [ "$exit_code" = "0" ] && continue
-    else
-      [ "$state" = "running" ] && { [ "$health" = "-" ] || [ "$health" = "healthy" ]; } && continue
-    fi
+    [ "$state" = "running" ] && { [ "$health" = "-" ] || [ "$health" = "healthy" ]; } && continue
     stuck+=("$service")
     if [ "$state" = "running" ]; then
       echo "  - ${service}: ${health}" >&2
@@ -84,10 +110,12 @@ print_usage() {
 Usage: ./install.sh [flags]
 
 Runs interactively by default, prompting for anything not passed as a flag.
-Pass all required flags to run fully non-interactively.
+Pass all required flags plus --non-interactive --env-copied to run without questions.
 
-  --domain=...                   Domain for the main CRM
-  --super-admin-domain=...       Domain for the super admin panel
+  --domain=...                   Domain for the main CRM (staff; may be VPN-only)
+  --super-admin-domain=...       Domain for the super admin panel and Grafana (internal only)
+  --integrations-domain=...      Domain for integrations: the Connector API and provider
+                                 webhooks (public, or allow-listed)
   --license=...                  License key (provided at contract signing)
 
   --mail-provider=mailgun|smtp   Which mail provider to use
@@ -102,7 +130,7 @@ Pass all required flags to run fully non-interactively.
   --smtp-password=...            SMTP password
 
   --mail-sender=...              Sender email, e.g. "Your Company <noreply@yourcompany.com>"
-  --cors-origins=...             Optional, derived from the two domains above if omitted
+  --cors-origins=...             Optional, derived from the CRM and super admin domains if omitted
   --super-admin-email=...        Email for the initial super admin account
 
   --s3-endpoint=...              S3 API endpoint without the bucket, e.g. https://fra1.digitaloceanspaces.com
@@ -112,7 +140,7 @@ Pass all required flags to run fully non-interactively.
   --s3-secret-key=...            S3 secret key for that bucket
 
   --database=managed|bundled     Your managed Postgres 17+ (default), or the bundled
-                                 container for evaluation (no backups, no high availability)
+                                 container for pilots and evaluation
   --db-host=...                  Managed: database host
   --db-port=...                  Managed: database port
   --db-name=...                  Database name (defaults to player_pulse). Managed: create
@@ -123,29 +151,42 @@ Pass all required flags to run fully non-interactively.
   --db-ca-cert=...               Managed: path to the provider's CA certificate file, or
                                  "system" when its certificate chains to a public CA
 
-  --redis=bundled|managed        The bundled Redis container (default), or your managed
-                                 Redis or Valkey
-  --redis-host=...               Managed: Redis host
-  --redis-port=...               Managed: Redis port
-  --redis-username=...           Managed: Redis username, if your provider uses one
-  --redis-password=...           Managed: Redis password
-  --redis-tls=true|false         Managed: connect over TLS (defaults to true)
-  --redis-ca-cert=...            Managed, with TLS: path to the provider's CA certificate
+  --redis=bundled|managed        The bundled Valkey (default), or your own Redis / Valkey
+  --redis-host=...               Your own: Redis / Valkey host
+  --redis-port=...               Your own: Redis / Valkey port
+  --redis-username=...           Your own: username, if your provider uses one
+  --redis-password=...           Your own: password
+  --redis-tls=true|false         Your own: connect over TLS (defaults to true)
+  --redis-ca-cert=...            Your own, with TLS: path to the provider's CA certificate
                                  file; leave out when its certificate chains to a public CA
 
-  --adapters=...                 Optional, comma-separated. Leave empty to run with none —
-                                 you can add adapters later by editing COMPOSE_PROFILES in
-                                 .env and running docker compose up -d.
+  --monitoring=yes|no            Metrics, logs, Grafana and alerts (defaults to yes)
+  --alert-email=...              Where alerts are emailed (defaults to the super admin email)
+  --watchdog-url=...             Optional: an external URL Grafana pings while alerting works
+  --alert-smtp-host=...          MAIL_PROVIDER=mailgun with monitoring: the Mailgun SMTP host
+                                 (defaults to smtp.mailgun.org)
+  --alert-smtp-port=...          ... its port (defaults to 587)
+  --alert-smtp-user=...          ... the Mailgun SMTP login of your domain
+  --alert-smtp-password=...      ... its password
+  --alert-smtp=skip              No alert email: alerts show only in Grafana
 
-  --api-port=...                 Host port for the API (defaults to 8000 if left blank interactively)
+  --api-port=...                 Host port for the API (defaults to 8000)
   --connector-port=...           Host port for the connector (defaults to 8001)
+  --webhooks-port=...            Host port for the webhooks service (defaults to 8002)
   --frontend-port=...            Host port for the CRM frontend (defaults to 3000)
   --superadmin-port=...          Host port for the super admin panel (defaults to 3001)
-  --adapter-mailgun-port=...     Host port for the mailgun adapter (defaults to 8002)
-  --adapter-voiso-port=...       Host port for the voiso adapter (defaults to 8003)
-  --adapter-sms-retail-port=...  Host port for the sms-retail adapter (defaults to 8004)
-  --adapter-intercom-port=...    Host port for the intercom adapter (defaults to 8005)
+  --grafana-port=...             Host port for Grafana (defaults to 3002)
+  --registry=...                 Optional: your own registry mirror that holds the same
+                                 repositories and tags (defaults to ghcr.io/moai-team-llc)
 
+  --offline=<file>               Install from the offline bundle (player-pulse-<version>-offline.tar):
+                                 its images are loaded instead of pulled
+  --existing-env=<path>          Dead server: set up this new server from the saved .env of an
+                                 install whose database is an external Postgres. No prompts,
+                                 and no secret is generated or changed
+  --env-copied                   Confirms that .env is copied off this server (for runs
+                                 without questions)
+  --non-interactive              Never ask; a missing value stops the install
   --resume                       Reuse an existing .env instead of generating a new one
                                  (use this to retry after a failed first-time install)
 
@@ -156,6 +197,7 @@ USAGE
 # ── Flag parsing ──────────────────────────────────────────────────────────────
 BASE_DOMAIN=""
 SUPER_ADMIN_DOMAIN=""
+INTEGRATIONS_DOMAIN=""
 LICENSE_KEY=""
 MAIL_PROVIDER=""
 MAILGUN_DOMAIN=""
@@ -173,15 +215,13 @@ S3_REGION=""
 S3_BUCKET=""
 S3_ACCESS_KEY=""
 S3_SECRET_KEY=""
-ADAPTER_PROFILES=""
 API_PORT=""
 CONNECTOR_PORT=""
+WEBHOOKS_PORT=""
 FRONTEND_PORT=""
 SUPERADMIN_PORT=""
-ADAPTER_MAILGUN_PORT=""
-ADAPTER_VOISO_PORT=""
-ADAPTER_SMS_RETAIL_PORT=""
-ADAPTER_INTERCOM_PORT=""
+GRAFANA_PORT=""
+REGISTRY=""
 DATABASE_MODE=""
 DB_HOST=""
 DB_PORT=""
@@ -195,12 +235,25 @@ REDIS_USERNAME=""
 REDIS_PASSWORD=""
 REDIS_TLS=""
 REDIS_CA_CERT_SOURCE=""
+MONITORING=""
+ALERT_EMAIL=""
+WATCHDOG_URL=""
+ALERT_SMTP_MODE=""
+ALERT_SMTP_HOST=""
+ALERT_SMTP_PORT=""
+ALERT_SMTP_USER=""
+ALERT_SMTP_PASSWORD=""
+OFFLINE_FILE=""
+EXISTING_ENV=""
+ENV_COPIED=false
+NON_INTERACTIVE=false
 RESUME=false
 
 for arg in "$@"; do
   case "$arg" in
     --domain=*) BASE_DOMAIN="${arg#*=}" ;;
     --super-admin-domain=*) SUPER_ADMIN_DOMAIN="${arg#*=}" ;;
+    --integrations-domain=*) INTEGRATIONS_DOMAIN="${arg#*=}" ;;
     --license=*) LICENSE_KEY="${arg#*=}" ;;
     --mail-provider=*) MAIL_PROVIDER="${arg#*=}" ;;
     --mailgun-domain=*) MAILGUN_DOMAIN="${arg#*=}" ;;
@@ -218,15 +271,13 @@ for arg in "$@"; do
     --s3-bucket=*) S3_BUCKET="${arg#*=}" ;;
     --s3-access-key=*) S3_ACCESS_KEY="${arg#*=}" ;;
     --s3-secret-key=*) S3_SECRET_KEY="${arg#*=}" ;;
-    --adapters=*) ADAPTER_PROFILES="${arg#*=}" ;;
     --api-port=*) API_PORT="${arg#*=}" ;;
     --connector-port=*) CONNECTOR_PORT="${arg#*=}" ;;
+    --webhooks-port=*) WEBHOOKS_PORT="${arg#*=}" ;;
     --frontend-port=*) FRONTEND_PORT="${arg#*=}" ;;
     --superadmin-port=*) SUPERADMIN_PORT="${arg#*=}" ;;
-    --adapter-mailgun-port=*) ADAPTER_MAILGUN_PORT="${arg#*=}" ;;
-    --adapter-voiso-port=*) ADAPTER_VOISO_PORT="${arg#*=}" ;;
-    --adapter-sms-retail-port=*) ADAPTER_SMS_RETAIL_PORT="${arg#*=}" ;;
-    --adapter-intercom-port=*) ADAPTER_INTERCOM_PORT="${arg#*=}" ;;
+    --grafana-port=*) GRAFANA_PORT="${arg#*=}" ;;
+    --registry=*) REGISTRY="${arg#*=}" ;;
     --database=*) DATABASE_MODE="${arg#*=}" ;;
     --db-host=*) DB_HOST="${arg#*=}" ;;
     --db-port=*) DB_PORT="${arg#*=}" ;;
@@ -240,6 +291,18 @@ for arg in "$@"; do
     --redis-password=*) REDIS_PASSWORD="${arg#*=}" ;;
     --redis-tls=*) REDIS_TLS="${arg#*=}" ;;
     --redis-ca-cert=*) REDIS_CA_CERT_SOURCE="${arg#*=}" ;;
+    --monitoring=*) MONITORING="${arg#*=}" ;;
+    --alert-email=*) ALERT_EMAIL="${arg#*=}" ;;
+    --watchdog-url=*) WATCHDOG_URL="${arg#*=}" ;;
+    --alert-smtp=*) ALERT_SMTP_MODE="${arg#*=}" ;;
+    --alert-smtp-host=*) ALERT_SMTP_HOST="${arg#*=}" ;;
+    --alert-smtp-port=*) ALERT_SMTP_PORT="${arg#*=}" ;;
+    --alert-smtp-user=*) ALERT_SMTP_USER="${arg#*=}" ;;
+    --alert-smtp-password=*) ALERT_SMTP_PASSWORD="${arg#*=}" ;;
+    --offline=*) OFFLINE_FILE="${arg#*=}" ;;
+    --existing-env=*) EXISTING_ENV="${arg#*=}" ;;
+    --env-copied) ENV_COPIED=true ;;
+    --non-interactive) NON_INTERACTIVE=true ;;
     --resume) RESUME=true ;;
     --help|-h)
       print_usage
@@ -247,38 +310,148 @@ for arg in "$@"; do
       ;;
     *)
       echo "Unknown argument: $arg" >&2
+      echo "Nothing was changed. See ./install.sh --help (adapters need no flags since 1.8.0: they all run in the app)." >&2
       exit 1
       ;;
   esac
 done
 
-# ── Prerequisites ─────────────────────────────────────────────────────────────
-# Forwards whatever was already given via flags (empty is fine — preflight
-# falls back to an existing .env, then documented defaults, for anything not
-# passed here). On --resume this means preflight checks the real values
-# already on disk, not just bare defaults.
+# No terminal to ask on: the same as --non-interactive.
+[ -t 0 ] || NON_INTERACTIVE=true
+
+MODE=new
+if [ -n "$EXISTING_ENV" ]; then
+  MODE=dead-server
+  EXISTING_ENV="${EXISTING_ENV/#\~/$HOME}"
+  [[ "$EXISTING_ENV" == /* ]] || EXISTING_ENV="${CALLER_DIR}/${EXISTING_ENV}"
+fi
+if [ "$RESUME" = true ]; then
+  if [ "$MODE" = dead-server ]; then
+    echo "--resume and --existing-env don't go together. Nothing was changed." >&2
+    echo "After a failed --existing-env run, .env is in place: retry with ./install.sh --resume" >&2
+    exit 1
+  fi
+  MODE=resume
+fi
+# Dead-server behaviour (steps 2, 10, 12, 13, 15) also holds when a failed --existing-env run is
+# resumed: the copy step records it in INSTALL_MODE_FILE.
+DEAD_SERVER=false
+if [ "$MODE" = dead-server ]; then
+  DEAD_SERVER=true
+elif [ "$MODE" = resume ] && [ "$(cat "$INSTALL_MODE_FILE" 2>/dev/null || true)" = dead-server ]; then
+  DEAD_SERVER=true
+fi
+if [ -n "$MONITORING" ] && [[ ! "$MONITORING" =~ ^(yes|no)$ ]]; then
+  echo "--monitoring must be yes or no, got '${MONITORING}'. Nothing was changed." >&2
+  exit 1
+fi
+if [ -n "$ALERT_SMTP_MODE" ] && [ "$ALERT_SMTP_MODE" != skip ]; then
+  echo "--alert-smtp accepts only skip, got '${ALERT_SMTP_MODE}'. Nothing was changed." >&2
+  exit 1
+fi
+if [ -n "$OFFLINE_FILE" ]; then
+  OFFLINE_FILE="${OFFLINE_FILE/#\~/$HOME}"
+  [[ "$OFFLINE_FILE" == /* ]] || OFFLINE_FILE="${CALLER_DIR}/${OFFLINE_FILE}"
+  if [ ! -r "$OFFLINE_FILE" ]; then
+    echo "The offline bundle ${OFFLINE_FILE} isn't a readable file. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+
+# ── Checks of the existing .env, before any step ─────────────────────────────
+if [ "$MODE" = resume ]; then
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "$ENV_FILE not found — nothing to resume. Nothing was changed." >&2
+    echo "Run ./install.sh without --resume for a first-time setup." >&2
+    exit 1
+  fi
+  # w1-auth's rule for the bootstrap super admin: 12 characters to 72 bytes. The common-password
+  # blocklist is the backend's: a listed password fails at the migrate step with its message.
+  bootstrap_password="$(env_value BOOTSTRAP_SUPER_ADMIN_PASSWORD)"
+  if [ -n "$bootstrap_password" ]; then
+    bootstrap_bytes="$(LC_ALL=C; printf '%s' "${#bootstrap_password}")"
+    if [ "${#bootstrap_password}" -lt 12 ] || [ "$bootstrap_bytes" -gt 72 ]; then
+      echo "BOOTSTRAP_SUPER_ADMIN_PASSWORD in ${ENV_FILE} must be 12 characters to 72 bytes long. Nothing was changed." >&2
+      echo "Set a longer one (or a shorter one, if it is over 72 bytes), then run ./install.sh --resume" >&2
+      exit 1
+    fi
+  fi
+  unset bootstrap_password bootstrap_bytes
+fi
+
+if [ "$MODE" = dead-server ]; then
+  if [ -f "$ENV_FILE" ]; then
+    echo "${ENV_FILE} already exists in ${SCRIPT_DIR}: --existing-env sets up a new server only. Nothing was changed." >&2
+    echo "To finish an earlier --existing-env run here, use ./install.sh --resume" >&2
+    exit 1
+  fi
+  if [ ! -r "$EXISTING_ENV" ]; then
+    echo "${EXISTING_ENV} isn't a readable file. Nothing was changed." >&2
+    exit 1
+  fi
+  if [ -z "$(env_value DB_HOST "$EXISTING_ENV")" ]; then
+    echo "${EXISTING_ENV} has no DB_HOST: that install used the bundled database. Nothing was changed." >&2
+    echo "A bundled database lives on the dead server's disk; restore it from a dump first —" >&2
+    echo "available with the restore command (coming)." >&2
+    exit 1
+  fi
+  # Keys every 1.8 .env has. A file saved before 1.8 lacks them: its server never ran 1.8.
+  missing_keys=()
+  for key in DB_MONITOR_PASSWORD INTEGRATIONS_DOMAIN GRAFANA_ADMIN_PASSWORD; do
+    [ -n "$(env_value "$key" "$EXISTING_ENV")" ] || missing_keys+=("$key")
+  done
+  if [ "${#missing_keys[@]}" -gt 0 ]; then
+    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}. Nothing was changed." >&2
+    echo "--existing-env takes the .env of a server that ran ${BUNDLE_VERSION}. For an older one, add to the saved file:" >&2
+    echo "  DB_MONITOR_PASSWORD and GRAFANA_ADMIN_PASSWORD: KEY=<value from: openssl rand -hex 32>" >&2
+    echo "  INTEGRATIONS_DOMAIN: the integrations hostname (see .env.example)" >&2
+    echo "and remove DB_MAX_CONNS and the adapter profiles (mailgun, voiso, sms-retail, intercom, whatsapp) from COMPOSE_PROFILES." >&2
+    exit 1
+  fi
+  unset missing_keys key
+fi
+
+# ── 1. Prerequisites ──────────────────────────────────────────────────────────
+# New install: whatever was already given via flags (empty is fine — preflight falls back to
+# documented defaults). Resume: preflight reads the real values from .env. Dead server: the
+# saved .env, before it is copied here.
 echo "Checking prerequisites..."
 echo
 
-if ! ./preflight.sh \
-  --domain="$BASE_DOMAIN" \
-  --super-admin-domain="$SUPER_ADMIN_DOMAIN" \
-  --adapters="$ADAPTER_PROFILES" \
-  --db-host="$DB_HOST" \
-  --db-port="$DB_PORT" \
-  --redis-host="$REDIS_HOST" \
-  --redis-port="$REDIS_PORT" \
-  --api-port="$API_PORT" \
-  --connector-port="$CONNECTOR_PORT" \
-  --frontend-port="$FRONTEND_PORT" \
-  --superadmin-port="$SUPERADMIN_PORT" \
-  --adapter-mailgun-port="$ADAPTER_MAILGUN_PORT" \
-  --adapter-voiso-port="$ADAPTER_VOISO_PORT" \
-  --adapter-sms-retail-port="$ADAPTER_SMS_RETAIL_PORT" \
-  --adapter-intercom-port="$ADAPTER_INTERCOM_PORT"
-then
+preflight_args=()
+[ -n "$OFFLINE_FILE" ] && preflight_args+=(--offline)
+case "$MODE" in
+  new)
+    preflight_args+=(
+      --domain="$BASE_DOMAIN"
+      --super-admin-domain="$SUPER_ADMIN_DOMAIN"
+      --integrations-domain="$INTEGRATIONS_DOMAIN"
+      --db-host="$DB_HOST"
+      --db-port="$DB_PORT"
+      --redis-host="$REDIS_HOST"
+      --redis-port="$REDIS_PORT"
+      --registry="$REGISTRY"
+      --monitoring="$MONITORING"
+      --api-port="$API_PORT"
+      --connector-port="$CONNECTOR_PORT"
+      --webhooks-port="$WEBHOOKS_PORT"
+      --frontend-port="$FRONTEND_PORT"
+      --superadmin-port="$SUPERADMIN_PORT"
+      --grafana-port="$GRAFANA_PORT"
+    )
+    ;;
+  dead-server) preflight_args+=(--env-file="$EXISTING_ENV") ;;
+  resume)
+    # An offline install has no registry to check; step 6 uses the images already loaded.
+    if [ -z "$OFFLINE_FILE" ] && [ "$(env_value RELEASE_CHECK)" = off ]; then
+      preflight_args+=(--offline)
+    fi
+    ;;
+esac
+
+if ! ./preflight.sh ${preflight_args[@]+"${preflight_args[@]}"}; then
   echo >&2
-  echo "Preflight found critical issues — fix them, then re-run ./install.sh." >&2
+  echo "Preflight found critical issues — nothing was changed. Fix them, then re-run ./install.sh with the same flags." >&2
   exit 1
 fi
 
@@ -293,31 +466,71 @@ echo
 echo "Prerequisites OK."
 echo
 
-if [ "$RESUME" = true ]; then
-  # ── Resume: reuse an existing .env, skip prompts and secret generation ──────
-  if [ ! -f "$ENV_FILE" ]; then
-    echo "$ENV_FILE not found — nothing to resume. Run install.sh without --resume for a first-time setup." >&2
+# ── 2. The .env copy confirmation can't be asked without a terminal ──────────
+# Only a resumed install counts an existing confirmation: a new one writes a new .env.
+if [ "$DEAD_SERVER" != true ] && [ "$NON_INTERACTIVE" = true ] && [ "$ENV_COPIED" != true ] \
+  && { [ "$MODE" = new ] || [ ! -f "$ENV_CONFIRMED_FILE" ]; }; then
+  echo "A run without questions needs --env-copied: the install ends by confirming that .env," >&2
+  echo "which holds every key and password, is copied off this server. Nothing was changed." >&2
+  echo "Re-run with --env-copied, and copy .env off this server right after the install." >&2
+  exit 1
+fi
+
+# ── Offline bundle: extract and check it before anything changes ─────────────
+if [ -n "$OFFLINE_FILE" ]; then
+  echo "Checking the offline bundle..."
+  OFFLINE_DIR="$(mktemp -d "${SCRIPT_DIR}/.offline.XXXXXX")"
+  if ! tar -xf "$OFFLINE_FILE" -C "$OFFLINE_DIR"; then
+    echo "Couldn't extract ${OFFLINE_FILE} (damaged, or disk full?). Nothing was changed." >&2
     exit 1
   fi
+  sums_file="$(find "$OFFLINE_DIR" -maxdepth 2 -name SHA256SUMS -type f | head -n1)"
+  if [ -z "$sums_file" ] || [ ! -f "$(dirname "$sums_file")/images.tar" ]; then
+    echo "${OFFLINE_FILE} isn't an offline bundle: it has no SHA256SUMS and images.tar. Nothing was changed." >&2
+    echo "Use player-pulse-${BUNDLE_VERSION}-offline.tar from the release page." >&2
+    exit 1
+  fi
+  OFFLINE_DIR_CONTENT="$(dirname "$sums_file")"
+  if ! grep -qE "[ *]images\.tar$" "$sums_file" || ! grep -qE "[ *]player-pulse-${BUNDLE_VERSION//./\\.}\.tar\.gz$" "$sums_file"; then
+    echo "${OFFLINE_FILE} is not the offline bundle of ${BUNDLE_VERSION} (its SHA256SUMS names other files). Nothing was changed." >&2
+    echo "Use player-pulse-${BUNDLE_VERSION}-offline.tar, the same version as these install files." >&2
+    exit 1
+  fi
+  if ! (cd "$OFFLINE_DIR_CONTENT" && sha256sum -c --quiet SHA256SUMS); then
+    echo "The offline bundle failed its checksums (see above): the file is damaged or not the original. Nothing was changed." >&2
+    echo "Download it again and compare it with SHA256SUMS-offline from the release page." >&2
+    exit 1
+  fi
+  echo "Offline bundle OK."
+  echo
+fi
 
+if [ "$MODE" = resume ]; then
+  # ── Resume: reuse the existing .env, skip prompts and secret generation ─────
   echo "Resuming with existing $ENV_FILE (no secrets regenerated)..."
-  BASE_DOMAIN="$(grep '^BASE_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"
-  SUPER_ADMIN_DOMAIN="$(grep '^SUPER_ADMIN_DOMAIN=' "$ENV_FILE" | cut -d= -f2-)"
-  BOOTSTRAP_SUPER_ADMIN_EMAIL="$(grep '^BOOTSTRAP_SUPER_ADMIN_EMAIL=' "$ENV_FILE" | cut -d= -f2-)"
-  DATABASE_MODE="bundled"
-  if [ -n "$(grep '^DB_HOST=' "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' || true)" ]; then
-    DATABASE_MODE="managed"
+  echo
+elif [ "$MODE" = dead-server ]; then
+  # ── Dead server: the saved .env, unchanged ──────────────────────────────────
+  cp "$EXISTING_ENV" "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  # Recorded now, so ./install.sh --resume after a later failure keeps dead-server behaviour.
+  echo dead-server > "$INSTALL_MODE_FILE"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "installed from the saved copy (--existing-env)" > "$ENV_CONFIRMED_FILE"
+  echo "${ENV_FILE} copied from ${EXISTING_ENV} (readable only by you); no secret was generated or changed."
+  # Docker's data directory is this host's: monitoring reads container logs from it.
+  old_docker_root="$(env_value DOCKER_ROOT_DIR)"
+  new_docker_root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  if [ -n "$new_docker_root" ] && [ "$old_docker_root" != "$new_docker_root" ]; then
+    set_env_key DOCKER_ROOT_DIR "$new_docker_root"
+    echo "DOCKER_ROOT_DIR changed from ${old_docker_root:-<unset>} (the old server's) to ${new_docker_root} (this server's)."
   fi
-  REDIS_MODE="bundled"
-  if [ -n "$(grep '^REDIS_HOST=' "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' || true)" ]; then
-    REDIS_MODE="managed"
-  fi
+  unset old_docker_root new_docker_root
   echo
 else
-  # ── Interactive prompts (skipped if already set via flag) ────────────────────
+  # ── 3. Interactive prompts (skipped if already set via flag) ─────────────────
   prompt() {
     local var_name="$1" prompt_text="$2" current_value="${!1}" input=""
-    if [ -z "$current_value" ]; then
+    if [ -z "$current_value" ] && [ "$NON_INTERACTIVE" != true ]; then
       read -r -p "$prompt_text: " input || true
       eval "$var_name=\"\$input\""
     fi
@@ -326,7 +539,9 @@ else
   prompt_with_default() {
     local var_name="$1" prompt_text="$2" default_value="$3" current_value="${!1}" input=""
     if [ -z "$current_value" ]; then
-      read -r -p "$prompt_text [$default_value]: " input || true
+      if [ "$NON_INTERACTIVE" != true ]; then
+        read -r -p "$prompt_text [$default_value]: " input || true
+      fi
       eval "$var_name=\"\${input:-$default_value}\""
     fi
   }
@@ -334,14 +549,19 @@ else
   # Like prompt, but the typed value isn't shown on screen.
   prompt_secret() {
     local var_name="$1" prompt_text="$2" current_value="${!1}" input=""
-    if [ -z "$current_value" ]; then
+    if [ -z "$current_value" ] && [ "$NON_INTERACTIVE" != true ]; then
       read -r -s -p "$prompt_text (input hidden): " input || true
       echo
       eval "$var_name=\"\$input\""
     fi
   }
 
+  echo "Three hostnames, one per audience:"
+  echo "  CRM           your staff (may be VPN-only)"
+  echo "  integrations  the game platform's Connector API and provider webhooks (public, or allow-listed)"
+  echo "  admin         the super admin panel and Grafana (internal only)"
   prompt BASE_DOMAIN "Domain for the main CRM (e.g. crm.client.com)"
+  prompt INTEGRATIONS_DOMAIN "Domain for integrations (e.g. int.client.com)"
   prompt SUPER_ADMIN_DOMAIN "Domain for the super admin panel (e.g. admin.client.com)"
   prompt_secret LICENSE_KEY "License key (provided at contract signing)"
 
@@ -354,15 +574,12 @@ else
       ;;
     smtp)
       prompt SMTP_HOST "SMTP host (e.g. smtp.yourprovider.com)"
-      if [ -z "$SMTP_PORT" ]; then
-        read -r -p "SMTP port [587]: " input || true
-        SMTP_PORT="${input:-587}"
-      fi
+      prompt_with_default SMTP_PORT "SMTP port" 587
       prompt SMTP_USERNAME "SMTP username"
       prompt_secret SMTP_PASSWORD "SMTP password"
       ;;
     *)
-      echo "MAIL_PROVIDER must be 'mailgun' or 'smtp', got: '$MAIL_PROVIDER'" >&2
+      echo "MAIL_PROVIDER must be 'mailgun' or 'smtp', got: '$MAIL_PROVIDER'. Nothing was changed." >&2
       exit 1
       ;;
   esac
@@ -382,8 +599,8 @@ else
 
   echo
   echo "Database — your managed Postgres 17+ (DigitalOcean, AWS RDS, Google Cloud SQL,"
-  echo "Azure, ...), which keeps the backups, or the bundled container for evaluation"
-  echo "(no backups, no high availability). See 'Database' in the setup guide."
+  echo "Azure, ...), which keeps the backups, or the bundled container for pilots and"
+  echo "evaluation. See 'Database' in the setup guide."
   prompt_with_default DATABASE_MODE "Database (managed or bundled)" managed
   if [ "$DATABASE_MODE" = "managed" ]; then
     echo "Create the database first, as the provider's admin user, and allow this server's"
@@ -397,39 +614,65 @@ else
   DB_NAME="${DB_NAME:-player_pulse}"
 
   echo
-  echo "Redis — the bundled container (it keeps sessions, rate limits and caches), or"
-  echo "your managed Redis or Valkey."
-  prompt_with_default REDIS_MODE "Redis (bundled or managed)" bundled
+  echo "Redis — the bundled Valkey (it keeps rate limits and caches), or your own"
+  echo "Redis / Valkey."
+  prompt_with_default REDIS_MODE "Bundled Valkey, or your own Redis / Valkey (bundled or managed)" bundled
   if [ "$REDIS_MODE" = "managed" ]; then
-    prompt REDIS_HOST "Redis host"
-    prompt REDIS_PORT "Redis port"
-    prompt REDIS_USERNAME "Redis username (blank if your provider uses none)"
-    prompt_secret REDIS_PASSWORD "Redis password"
+    prompt REDIS_HOST "Redis / Valkey host"
+    prompt REDIS_PORT "Redis / Valkey port"
+    prompt REDIS_USERNAME "Redis / Valkey username (blank if your provider uses none)"
+    prompt_secret REDIS_PASSWORD "Redis / Valkey password"
     prompt_with_default REDIS_TLS "Connect over TLS (true or false)" true
     if [ "$REDIS_TLS" = "true" ]; then
       prompt REDIS_CA_CERT_SOURCE "Path to the provider's CA certificate file (blank for a public CA)"
     fi
   fi
 
-  if [ -z "$ADAPTER_PROFILES" ]; then
-    echo
-    echo "Adapters are optional — you can skip this and add one later by editing"
-    echo "COMPOSE_PROFILES in .env and running docker compose up -d."
-    echo "Available: mailgun, voiso, sms-retail, intercom, whatsapp"
-    read -r -p "Adapters to activate now (comma-separated, or blank to skip): " ADAPTER_PROFILES || true
+  echo
+  echo "Monitoring — metrics, logs, Grafana and alerts, on this server (about 1.5 GB of memory)."
+  if [ -z "$MONITORING" ]; then
+    MONITORING=yes
+    if [ "$NON_INTERACTIVE" != true ]; then
+      read -r -p "Turn on monitoring? [Y/n]: " input || true
+      [[ "${input:-}" =~ ^[Nn]([Oo])?$ ]] && MONITORING=no
+    fi
   fi
-
-  if [ -n "$ADAPTER_PROFILES" ]; then
-    IFS=',' read -ra profiles <<< "$ADAPTER_PROFILES"
-    for p in "${profiles[@]}"; do
-      case "$p" in
-        mailgun|voiso|sms-retail|intercom|whatsapp) ;;
-        *)
-          echo "Unknown adapter: '$p' — must be one of: mailgun, voiso, sms-retail, intercom, whatsapp" >&2
-          exit 1
-          ;;
-      esac
-    done
+  ALERT_SMTP_ENABLED=""
+  if [ "$MONITORING" = yes ]; then
+    prompt_with_default ALERT_EMAIL "Email for alerts" "$BOOTSTRAP_SUPER_ADMIN_EMAIL"
+    if [ -z "$WATCHDOG_URL" ] && [ "$NON_INTERACTIVE" != true ]; then
+      read -r -p "Watchdog URL Grafana pings while alerting works (optional, Enter to skip): " WATCHDOG_URL || true
+    fi
+    # Grafana sends alert email only over SMTP.
+    if [ "$MAIL_PROVIDER" = smtp ]; then
+      # Grafana reuses SMTP_*; ALERT_SMTP_* stay empty.
+      ALERT_SMTP_ENABLED=true
+      ALERT_SMTP_HOST="" ALERT_SMTP_PORT="" ALERT_SMTP_USER="" ALERT_SMTP_PASSWORD=""
+    elif [ "$ALERT_SMTP_MODE" = skip ]; then
+      ALERT_SMTP_ENABLED=false
+    else
+      if [ -z "$ALERT_SMTP_USER$ALERT_SMTP_PASSWORD$ALERT_SMTP_HOST" ] && [ "$NON_INTERACTIVE" != true ]; then
+        echo
+        echo "Grafana sends alert emails over SMTP. Enter the Mailgun SMTP login of ${MAILGUN_DOMAIN}"
+        echo "(Mailgun → Sending → Domain settings → SMTP credentials), or press Enter to skip."
+        read -r -p "Mailgun SMTP login (e.g. postmaster@${MAILGUN_DOMAIN}): " ALERT_SMTP_USER || true
+        if [ -n "$ALERT_SMTP_USER" ]; then
+          prompt_with_default ALERT_SMTP_HOST "Mailgun SMTP host" smtp.mailgun.org
+          prompt_with_default ALERT_SMTP_PORT "Mailgun SMTP port" 587
+          prompt_secret ALERT_SMTP_PASSWORD "Mailgun SMTP password"
+        fi
+      fi
+      if [ -z "$ALERT_SMTP_USER$ALERT_SMTP_PASSWORD$ALERT_SMTP_HOST" ]; then
+        ALERT_SMTP_ENABLED=false
+      else
+        ALERT_SMTP_ENABLED=true
+        ALERT_SMTP_HOST="${ALERT_SMTP_HOST:-smtp.mailgun.org}"
+        ALERT_SMTP_PORT="${ALERT_SMTP_PORT:-587}"
+      fi
+    fi
+    if [ "$ALERT_SMTP_ENABLED" = false ]; then
+      ALERT_SMTP_HOST="" ALERT_SMTP_PORT="" ALERT_SMTP_USER="" ALERT_SMTP_PASSWORD=""
+    fi
   fi
 
   echo
@@ -437,42 +680,35 @@ else
   echo "port if one of these is already taken on your server."
   prompt_with_default API_PORT "API port" 8000
   prompt_with_default CONNECTOR_PORT "Connector port" 8001
+  prompt_with_default WEBHOOKS_PORT "Webhooks port" 8002
   prompt_with_default FRONTEND_PORT "Frontend port" 3000
   prompt_with_default SUPERADMIN_PORT "Super admin port" 3001
-  if [[ ",$ADAPTER_PROFILES," == *",mailgun,"* ]]; then
-    prompt_with_default ADAPTER_MAILGUN_PORT "Mailgun adapter port" 8002
+  if [ "$MONITORING" = yes ]; then
+    prompt_with_default GRAFANA_PORT "Grafana port" 3002
   else
-    ADAPTER_MAILGUN_PORT="${ADAPTER_MAILGUN_PORT:-8002}"
+    GRAFANA_PORT="${GRAFANA_PORT:-3002}"
   fi
-  if [[ ",$ADAPTER_PROFILES," == *",voiso,"* ]]; then
-    prompt_with_default ADAPTER_VOISO_PORT "Voiso adapter port" 8003
-  else
-    ADAPTER_VOISO_PORT="${ADAPTER_VOISO_PORT:-8003}"
-  fi
-  if [[ ",$ADAPTER_PROFILES," == *",sms-retail,"* ]]; then
-    prompt_with_default ADAPTER_SMS_RETAIL_PORT "SMS-RETAIL adapter port" 8004
-  else
-    ADAPTER_SMS_RETAIL_PORT="${ADAPTER_SMS_RETAIL_PORT:-8004}"
-  fi
-  if [[ ",$ADAPTER_PROFILES," == *",intercom,"* ]]; then
-    prompt_with_default ADAPTER_INTERCOM_PORT "Intercom adapter port" 8005
-  else
-    ADAPTER_INTERCOM_PORT="${ADAPTER_INTERCOM_PORT:-8005}"
-  fi
+  # the 1.7 webhook ports the webhooks service still publishes (compose defaults)
+  # shellcheck disable=SC2034  # read through "${!name}" in the port checks below
+  ADAPTER_VOISO_PORT=8003 ADAPTER_SMS_RETAIL_PORT=8004 ADAPTER_INTERCOM_PORT=8005
 
-  # Every port must be unique, even across adapters you haven't activated yet
-  # — otherwise activating one later, with a port that collides with something
-  # already running, fails with a confusing Docker bind error at that point
-  # instead of here, where it's easy to fix.
-  port_names=(API_PORT CONNECTOR_PORT FRONTEND_PORT SUPERADMIN_PORT ADAPTER_MAILGUN_PORT ADAPTER_VOISO_PORT ADAPTER_SMS_RETAIL_PORT ADAPTER_INTERCOM_PORT)
+  # Every port must be a number and unique, Grafana's too when monitoring is off: turning it on
+  # later then can't collide.
+  port_names=(API_PORT CONNECTOR_PORT WEBHOOKS_PORT FRONTEND_PORT SUPERADMIN_PORT GRAFANA_PORT ADAPTER_VOISO_PORT ADAPTER_SMS_RETAIL_PORT ADAPTER_INTERCOM_PORT)
+  for name in "${port_names[@]}"; do
+    if ! [[ "${!name}" =~ ^[0-9]+$ ]] || [ "${!name}" -lt 1 ] || [ "${!name}" -gt 65535 ]; then
+      echo "${name} must be a port number (1-65535), got '${!name}'. Nothing was changed." >&2
+      exit 1
+    fi
+  done
   for ((i = 0; i < ${#port_names[@]}; i++)); do
     for ((j = i + 1; j < ${#port_names[@]}; j++)); do
       name_i="${port_names[i]}"
       name_j="${port_names[j]}"
       if [ "${!name_i}" = "${!name_j}" ]; then
-        echo "Port conflict: $name_i and $name_j are both set to ${!name_i}." >&2
-        echo "Every port must be different, even for an adapter you haven't" >&2
-        echo "activated yet — pick a different value for one of them." >&2
+        echo "Port conflict: $name_i and $name_j are both set to ${!name_i}. Nothing was changed." >&2
+        echo "Every port must be different (8003-8005 stay with the webhooks service for 1.7 proxy" >&2
+        echo "configs) — pick a different value for one of them." >&2
         exit 1
       fi
     done
@@ -487,6 +723,7 @@ else
   missing=()
   [ -z "$BASE_DOMAIN" ] && missing+=("--domain (BASE_DOMAIN)")
   [ -z "$SUPER_ADMIN_DOMAIN" ] && missing+=("--super-admin-domain (SUPER_ADMIN_DOMAIN)")
+  [ -z "$INTEGRATIONS_DOMAIN" ] && missing+=("--integrations-domain (INTEGRATIONS_DOMAIN)")
   [ -z "$LICENSE_KEY" ] && missing+=("--license (LICENSE_KEY)")
   [ -z "$MAIL_PROVIDER" ] && missing+=("--mail-provider (MAIL_PROVIDER, mailgun or smtp)")
   if [ "$MAIL_PROVIDER" = "mailgun" ]; then
@@ -527,9 +764,14 @@ else
     bundled) ;;
     *) missing+=("--redis (bundled or managed, got '${REDIS_MODE}')") ;;
   esac
+  if [ "$MONITORING" = yes ] && [ "$ALERT_SMTP_ENABLED" = true ] && [ "$MAIL_PROVIDER" = mailgun ]; then
+    [ -z "$ALERT_SMTP_USER" ] && missing+=("--alert-smtp-user (the Mailgun SMTP login), or --alert-smtp=skip")
+    [ -z "$ALERT_SMTP_PASSWORD" ] && missing+=("--alert-smtp-password (the Mailgun SMTP password), or --alert-smtp=skip")
+    [[ "$ALERT_SMTP_PORT" =~ ^[0-9]+$ ]] || missing+=("--alert-smtp-port (a port number, got '${ALERT_SMTP_PORT}')")
+  fi
 
   if [ ${#missing[@]} -gt 0 ]; then
-    echo "Missing required value(s):" >&2
+    echo "Missing required value(s), nothing was changed:" >&2
     for m in "${missing[@]}"; do
       echo "  - $m" >&2
     done
@@ -539,11 +781,19 @@ else
   if [[ ! "$S3_ENDPOINT" =~ ^https?://[^/]+/?$ ]]; then
     echo "S3_ENDPOINT must be just the provider's endpoint, starting with https://" >&2
     echo "and without the bucket name or a path, e.g. https://fra1.digitaloceanspaces.com" >&2
-    echo "Got: '$S3_ENDPOINT'" >&2
+    echo "Got: '$S3_ENDPOINT'. Nothing was changed." >&2
     exit 1
   fi
   S3_ENDPOINT="${S3_ENDPOINT%/}"
 
+  if [ -f "$ENV_FILE" ]; then
+    echo "$ENV_FILE already exists — refusing to overwrite. Nothing was changed." >&2
+    echo "If a previous install failed after this point, run: ./install.sh --resume" >&2
+    echo "Otherwise, remove $ENV_FILE first if you want to start over." >&2
+    exit 1
+  fi
+
+  # ── 4. Secrets ──────────────────────────────────────────────────────────────
   echo
   echo "Generating secrets..."
 
@@ -563,6 +813,8 @@ else
   DB_OWNER_PASSWORD="$(openssl rand -hex 32)"
   DB_APP_PASSWORD="$(openssl rand -hex 32)"
   DB_WHATSAPP_PASSWORD="$(openssl rand -hex 32)"
+  DB_MONITOR_PASSWORD="$(openssl rand -hex 32)"
+  GRAFANA_ADMIN_PASSWORD="$(openssl rand -hex 32)"
   REDIS_CA_CERT=""
   if [ "$REDIS_MODE" = "bundled" ]; then
     REDIS_PASSWORD="$(openssl rand -hex 32)"
@@ -571,30 +823,29 @@ else
     REDIS_USERNAME=""
     REDIS_TLS=""
   fi
-  PROFILES="$ADAPTER_PROFILES"
+  PROFILES=""
   if [ "$DATABASE_MODE" = "bundled" ]; then
-    PROFILES="${PROFILES:+${PROFILES},}bundled-db"
+    PROFILES="bundled-db"
   fi
   if [ "$REDIS_MODE" = "bundled" ]; then
     PROFILES="${PROFILES:+${PROFILES},}bundled-redis"
+  fi
+  if [ "$MONITORING" = yes ]; then
+    PROFILES="${PROFILES:+${PROFILES},}monitoring"
   fi
   SIGNING_KEY="$(openssl rand -hex 32)"
   MAIL_SIGNING_KEY="$(openssl rand -hex 32)"
   PII_MASTER_KEY="$(openssl rand -hex 32)"
   ADAPTER_CREDENTIALS_MASTER_KEY="$(openssl rand -hex 32)"
+  # 64 hex characters: within w1-auth's 12-character-to-72-byte rule, and not a common password
   BOOTSTRAP_SUPER_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+  DOCKER_ROOT_DIR="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  DOCKER_ROOT_DIR="${DOCKER_ROOT_DIR:-/var/lib/docker}"
 
   echo "Secrets generated."
   echo
 
-  # ── Write .env ────────────────────────────────────────────────────────────────
-  if [ -f "$ENV_FILE" ]; then
-    echo "$ENV_FILE already exists — refusing to overwrite." >&2
-    echo "If a previous install failed after this point, run: ./install.sh --resume" >&2
-    echo "Otherwise, remove $ENV_FILE first if you want to start over." >&2
-    exit 1
-  fi
-
+  # ── 5. Write .env ───────────────────────────────────────────────────────────
   if [ "$DATABASE_MODE" = "managed" ]; then
     if [ "$DB_CA_CERT_SOURCE" = "system" ]; then
       DB_CA_CERT="system"
@@ -608,19 +859,44 @@ else
     REDIS_CA_CERT="$REDIS_CA_FILE"
   fi
 
+  # Optional blocks: written only when they apply.
+  REGISTRY_BLOCK=""
+  if [ -n "$REGISTRY" ]; then
+    REGISTRY_BLOCK="# Your registry mirror (same repositories and tags as ghcr.io/moai-team-llc)
+REGISTRY=${REGISTRY}
+"
+  fi
+  MONITORING_BLOCK=""
+  if [ "$MONITORING" = yes ]; then
+    MONITORING_BLOCK="# Grafana at https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin). Alert email: ALERT_SMTP_ENABLED;
+# empty ALERT_SMTP_* reuse SMTP_*. See .env.example.
+GRAFANA_PORT=${GRAFANA_PORT}
+ALERT_EMAIL=${ALERT_EMAIL}
+ALERT_SMTP_ENABLED=${ALERT_SMTP_ENABLED}
+ALERT_SMTP_HOST=${ALERT_SMTP_HOST}
+ALERT_SMTP_PORT=${ALERT_SMTP_PORT}
+ALERT_SMTP_USER=${ALERT_SMTP_USER}
+ALERT_SMTP_PASSWORD=${ALERT_SMTP_PASSWORD}
+WATCHDOG_URL=${WATCHDOG_URL}
+"
+  fi
+  RELEASE_CHECK_BLOCK=""
+  if [ -n "$OFFLINE_FILE" ]; then
+    RELEASE_CHECK_BLOCK="# Installed from the offline bundle: no in-app check for new releases
+RELEASE_CHECK=off
+"
+  fi
+
   cat > "$ENV_FILE" <<EOF
 LICENSE_KEY=${LICENSE_KEY}
 
-# 127.0.0.1 = reachable only from this server (your reverse proxy). See .env.example before changing.
+${REGISTRY_BLOCK}# 127.0.0.1 = reachable only from this server (your reverse proxy). See .env.example before changing.
 BIND_ADDRESS=127.0.0.1
 API_PORT=${API_PORT}
 CONNECTOR_PORT=${CONNECTOR_PORT}
+WEBHOOKS_PORT=${WEBHOOKS_PORT}
 FRONTEND_PORT=${FRONTEND_PORT}
 SUPERADMIN_PORT=${SUPERADMIN_PORT}
-ADAPTER_MAILGUN_PORT=${ADAPTER_MAILGUN_PORT}
-ADAPTER_VOISO_PORT=${ADAPTER_VOISO_PORT}
-ADAPTER_SMS_RETAIL_PORT=${ADAPTER_SMS_RETAIL_PORT}
-ADAPTER_INTERCOM_PORT=${ADAPTER_INTERCOM_PORT}
 
 COMPOSE_PROFILES=${PROFILES}
 ALLOW_PRIVATE_WEBHOOK_URLS=true
@@ -629,6 +905,7 @@ APP_PRODUCTION=true
 LOGIN_VERIFICATION_ENABLED=true
 BASE_DOMAIN=${BASE_DOMAIN}
 SUPER_ADMIN_DOMAIN=${SUPER_ADMIN_DOMAIN}
+INTEGRATIONS_DOMAIN=${INTEGRATIONS_DOMAIN}
 
 CORS_ORIGINS=${CORS_ORIGINS}
 CORS_HEADERS=Origin,Content-Type,Accept,Authorization
@@ -653,12 +930,12 @@ DB_PASSWORD=${DB_PASSWORD}
 DB_OWNER_PASSWORD=${DB_OWNER_PASSWORD}
 DB_APP_PASSWORD=${DB_APP_PASSWORD}
 DB_WHATSAPP_PASSWORD=${DB_WHATSAPP_PASSWORD}
-DB_MAX_CONNS=10
+DB_MONITOR_PASSWORD=${DB_MONITOR_PASSWORD}
 DB_MIN_CONNS=2
 DB_MAX_CONN_LIFETIME=1h
 DB_MAX_CONN_IDLE_TIME=30m
 
-# Empty REDIS_HOST = the bundled Redis container (profile bundled-redis). See .env.example.
+# Empty REDIS_HOST = the bundled Valkey container (profile bundled-redis). See .env.example.
 REDIS_HOST=${REDIS_HOST}
 REDIS_PORT=${REDIS_PORT}
 REDIS_USERNAME=${REDIS_USERNAME}
@@ -716,25 +993,68 @@ RATE_LIMIT_USER_MAX=300
 RATE_LIMIT_USER_WINDOW=1m
 RATE_LIMIT_PROJECT_MAX=1000
 RATE_LIMIT_PROJECT_WINDOW=1m
+
+# Monitoring passwords are generated even with monitoring off, so turning it on needs no new secret.
+GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+${MONITORING_BLOCK}
+# Docker's data directory, for reading container logs (monitoring)
+DOCKER_ROOT_DIR=${DOCKER_ROOT_DIR}
+${RELEASE_CHECK_BLOCK}
 EOF
 
+  # A confirmation (or mode) left by an earlier install is about another .env: the new one must be copied too.
+  rm -f "$ENV_CONFIRMED_FILE" "$INSTALL_MODE_FILE"
   echo ".env written (readable only by you)."
   echo
+fi
+
+# ── The install's values, from .env (every mode) ─────────────────────────────
+BASE_DOMAIN="$(env_value BASE_DOMAIN)"
+SUPER_ADMIN_DOMAIN="$(env_value SUPER_ADMIN_DOMAIN)"
+INTEGRATIONS_DOMAIN="$(env_value INTEGRATIONS_DOMAIN)"
+BOOTSTRAP_SUPER_ADMIN_EMAIL="$(env_value BOOTSTRAP_SUPER_ADMIN_EMAIL)"
+DATABASE_MODE=bundled
+[ -n "$(env_value DB_HOST)" ] && DATABASE_MODE=managed
+REDIS_MODE=bundled
+[ -n "$(env_value REDIS_HOST)" ] && REDIS_MODE=managed
+MONITORING=no
+[[ ",$(env_value COMPOSE_PROFILES)," == *",monitoring,"* ]] && MONITORING=yes
+ALERT_SMTP_ENABLED="$(env_value ALERT_SMTP_ENABLED)"
+if [ -n "$OFFLINE_FILE" ] && [ "$(env_value RELEASE_CHECK)" != off ]; then
+  set_env_key RELEASE_CHECK off
 fi
 
 mkdir -p certs
 chmod 755 certs
 
-# ── Pull images and start ─────────────────────────────────────────────────────
-echo "Pulling images..."
-docker compose -f "$COMPOSE_FILE" pull
+# ── 6. Images ─────────────────────────────────────────────────────────────────
+# Every profile in COMPOSE_PROFILES (compose reads .env), plus the migrate service.
+if [ -n "$OFFLINE_FILE" ]; then
+  echo "Loading the images from the offline bundle (a few minutes)..."
+  if ! docker load -i "${OFFLINE_DIR_CONTENT}/images.tar"; then
+    echo "Loading the images failed — see the error above (disk full?). ${ENV_FILE} is kept." >&2
+    echo "Once fixed, retry without regenerating secrets: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
+    exit 1
+  fi
+  rm -rf "$OFFLINE_DIR"
+  OFFLINE_DIR=""
+elif [ "$(env_value RELEASE_CHECK)" = off ] && [ "$MODE" = resume ]; then
+  echo "Offline install: using the images already loaded (pass --offline=<file> to load them again)."
+else
+  echo "Pulling images..."
+  if ! docker compose -f "$COMPOSE_FILE" pull || ! docker compose -f "$COMPOSE_FILE" pull migrate; then
+    echo "Pulling the images failed — see the error above. ${ENV_FILE} is kept." >&2
+    echo "Check the registry access (or install from the offline bundle with --offline=<file>)." >&2
+    echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
+    exit 1
+  fi
+fi
 
-# ── TRUSTED_PROXIES ───────────────────────────────────────────────────────────
-# A reverse proxy on this server reaches the containers through the Docker
-# network gateway, so that's the address the app must trust for X-Forwarded-For.
-# The network only exists once something on it is started, so start the bundled
-# postgres and redis (if used) and frontend first (frontend is the one on the
-# published-ports network), read the gateway, then start the app with the final .env.
+# ── 7. Frontend and bundled containers ────────────────────────────────────────
+# A reverse proxy on this server reaches the containers through the Docker network gateway, so
+# that's the address the app must trust for X-Forwarded-For. The network only exists once
+# something on it is started, so start the bundled postgres and valkey (if used) and frontend
+# first (frontend is on the published-ports network), read the gateway, then start the app.
 echo "Starting the frontend and the bundled containers..."
 chmod 755 postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
 START_SERVICES=(frontend)
@@ -742,19 +1062,17 @@ if [ "$DATABASE_MODE" = "bundled" ]; then
   START_SERVICES+=(postgres)
 fi
 if [ "$REDIS_MODE" = "bundled" ]; then
-  START_SERVICES+=(redis)
+  START_SERVICES+=(valkey)
 fi
-docker compose -f "$COMPOSE_FILE" up -d "${START_SERVICES[@]}"
+if ! docker compose -f "$COMPOSE_FILE" up -d "${START_SERVICES[@]}"; then
+  echo "Starting ${START_SERVICES[*]} failed — see the error above. ${ENV_FILE} is kept." >&2
+  echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
+  exit 1
+fi
 
-# ── Database roles ────────────────────────────────────────────────────────────
-# The app never connects as the database superuser or the provider's admin:
-# postgres/roles.sql creates pp_owner (runs migrations), pp_app (used by the
-# services, data access only) and pp_whatsapp, and gives our tables to pp_owner,
-# before any service starts. Bundled: through the socket inside the container;
-# waiting on 127.0.0.1 skips the temporary socket-only server Postgres runs while
-# initialising a new volume. Managed: over TLS as DB_ADMIN_USER, whose password
-# is asked here (or read from PGPASSWORD) and never stored.
 if [ "$DATABASE_MODE" = "bundled" ]; then
+  # Waiting on 127.0.0.1 skips the temporary socket-only server Postgres runs while
+  # initialising a new volume.
   echo "Waiting for the database..."
   DB_READY=false
   for _ in $(seq 1 60); do
@@ -772,6 +1090,12 @@ if [ "$DATABASE_MODE" = "bundled" ]; then
   fi
 fi
 
+# ── 8. Database roles ─────────────────────────────────────────────────────────
+# The app never connects as the database superuser or the provider's admin:
+# postgres/roles.sql creates pp_owner (runs migrations), pp_app (used by the services, data
+# access only), pp_whatsapp and pp_monitor, and gives our tables to pp_owner, before any
+# service starts. Managed: as DB_ADMIN_USER, whose password is asked here (or read from
+# PGPASSWORD) and never stored.
 echo "Setting up database roles..."
 if ! ./postgres/apply-roles.sh "$COMPOSE_FILE"; then
   echo "Setting up database roles failed — see the error above." >&2
@@ -780,17 +1104,39 @@ if ! ./postgres/apply-roles.sh "$COMPOSE_FILE"; then
   exit 1
 fi
 
-TRUSTED_PROXIES_VALUE="$(grep '^TRUSTED_PROXIES=' "$ENV_FILE" | cut -d= -f2- || true)"
+# ── 9. Migrations, as their own step ──────────────────────────────────────────
+# migrate up, then the super admin bootstrap (only while there is no super admin).
+echo "Updating the database schema..."
+MIGRATE_LOG="$(mktemp)"
+if ! docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate < /dev/null > "$MIGRATE_LOG" 2>&1; then
+  echo "The database migrations failed. Their last lines:" >&2
+  tail -n 30 "$MIGRATE_LOG" >&2
+  echo "No app service was started. ${ENV_FILE} and the database are kept." >&2
+  echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
+  exit 1
+fi
+rm -f "$MIGRATE_LOG"
+MIGRATE_LOG=""
+echo "Database schema up to date."
+
+# ── 10. TRUSTED_PROXIES ───────────────────────────────────────────────────────
+GATEWAY="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose -f "$COMPOSE_FILE" ps -q frontend)" 2>/dev/null || true)"
+TRUSTED_PROXIES_VALUE="$(env_value TRUSTED_PROXIES)"
 if [ -z "$TRUSTED_PROXIES_VALUE" ]; then
-  GATEWAY="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose -f "$COMPOSE_FILE" ps -q frontend)" 2>/dev/null || true)"
   if [ -n "$GATEWAY" ]; then
-    sed -i "s#^TRUSTED_PROXIES=.*#TRUSTED_PROXIES=${GATEWAY}/32#" "$ENV_FILE"
+    set_env_key TRUSTED_PROXIES "${GATEWAY}/32"
     echo "TRUSTED_PROXIES set to ${GATEWAY}/32 (the Docker network gateway a reverse proxy on this server connects through)."
   else
     echo "Warning: could not detect the Docker network gateway — set TRUSTED_PROXIES by hand, see the setup guide." >&2
   fi
+elif [ "$DEAD_SERVER" = true ] && [ -n "$GATEWAY" ] && [ "$TRUSTED_PROXIES_VALUE" != "${GATEWAY}/32" ] \
+  && [[ "$TRUSTED_PROXIES_VALUE" =~ ^(172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.1/32$ ]]; then
+  # The old server's Docker gateway: this server's differs.
+  set_env_key TRUSTED_PROXIES "${GATEWAY}/32"
+  echo "TRUSTED_PROXIES changed from ${TRUSTED_PROXIES_VALUE} (the old server's Docker gateway) to ${GATEWAY}/32 (this server's)."
 fi
 
+# ── 11. Start ─────────────────────────────────────────────────────────────────
 echo "Starting services and waiting until they're healthy (up to 5 minutes)..."
 if ! docker compose -f "$COMPOSE_FILE" up -d --wait --wait-timeout 300; then
   echo >&2
@@ -803,75 +1149,136 @@ fi
 
 echo "All services are healthy."
 
-# ── Initial admin password ────────────────────────────────────────────────────
-# The super admin now exists, so the bootstrap password moves from .env to its own
-# file and the migrations container is recreated without it. The key stays in .env
-# with an empty value: update.sh fills in missing keys marked "generated" with a
-# new random value. Bootstrap only runs while super_admins is empty, so the empty
-# value is never read.
-BOOTSTRAP_PASSWORD_VALUE="$(grep '^BOOTSTRAP_SUPER_ADMIN_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
-if [ -n "$BOOTSTRAP_PASSWORD_VALUE" ]; then
-  if ! { printf '%s\n' "$BOOTSTRAP_PASSWORD_VALUE" > "$ADMIN_PASSWORD_FILE" && chmod 600 "$ADMIN_PASSWORD_FILE"; }; then
-    echo "The stack is running, but the initial admin password couldn't be written to ${ADMIN_PASSWORD_FILE}" >&2
-    echo "(disk full or read-only?). It's still in ${ENV_FILE}; nothing else changed." >&2
-    echo "Once fixed, finish with: ./install.sh --resume" >&2
-    exit 1
+# ── 12. Initial admin password ────────────────────────────────────────────────
+# The super admin now exists, so the bootstrap password moves from .env to its own file. The
+# key stays in .env with an empty value: update.sh fills in missing keys marked "generated"
+# with a new random value. Bootstrap only runs while super_admins is empty, so the empty value
+# is never read. migrate ran with run --rm, so no container keeps the password. A dead-server
+# install changes no secret in .env.
+if [ "$DEAD_SERVER" != true ]; then
+  BOOTSTRAP_PASSWORD_VALUE="$(env_value BOOTSTRAP_SUPER_ADMIN_PASSWORD)"
+  if [ -n "$BOOTSTRAP_PASSWORD_VALUE" ]; then
+    if ! { printf '%s\n' "$BOOTSTRAP_PASSWORD_VALUE" > "$ADMIN_PASSWORD_FILE" && chmod 600 "$ADMIN_PASSWORD_FILE"; }; then
+      echo "The stack is running, but the initial admin password couldn't be written to ${ADMIN_PASSWORD_FILE}" >&2
+      echo "(disk full or read-only?). It's still in ${ENV_FILE}; nothing else changed." >&2
+      echo "Once fixed, finish with: ./install.sh --resume" >&2
+      exit 1
+    fi
+    if ! sed -i 's/^BOOTSTRAP_SUPER_ADMIN_PASSWORD=.*/BOOTSTRAP_SUPER_ADMIN_PASSWORD=/' "$ENV_FILE"; then
+      echo "The stack is running and the initial admin password is in ${ADMIN_PASSWORD_FILE}, but it" >&2
+      echo "couldn't be removed from ${ENV_FILE}. Once fixed, finish with: ./install.sh --resume" >&2
+      exit 1
+    fi
   fi
-  if ! sed -i 's/^BOOTSTRAP_SUPER_ADMIN_PASSWORD=.*/BOOTSTRAP_SUPER_ADMIN_PASSWORD=/' "$ENV_FILE"; then
-    echo "The stack is running and the initial admin password is in ${ADMIN_PASSWORD_FILE}, but it" >&2
-    echo "couldn't be removed from ${ENV_FILE}. Once fixed, finish with: ./install.sh --resume" >&2
-    exit 1
-  fi
-  if ! docker compose -f "$COMPOSE_FILE" up -d migrations; then
-    echo "Warning: the initial admin password was moved to ${ADMIN_PASSWORD_FILE}, but the migrations" >&2
-    echo "container couldn't be recreated without it, so it still holds the password in its settings." >&2
-    echo "The rest of the install is fine. Retry with: docker compose -f ${COMPOSE_FILE} up -d migrations" >&2
+  unset BOOTSTRAP_PASSWORD_VALUE
+fi
+
+# ── 13. .env copy confirmation ────────────────────────────────────────────────
+# A dead-server install starts from the saved copy, so it is confirmed by definition.
+CONFIRMED_HOW=""
+if [ -f "$ENV_CONFIRMED_FILE" ]; then
+  CONFIRMED_HOW="kept"
+elif [ "$DEAD_SERVER" = true ]; then
+  CONFIRMED_HOW="installed from the saved copy (--existing-env)"
+elif [ "$ENV_COPIED" = true ]; then
+  CONFIRMED_HOW="--env-copied"
+else
+  echo
+  echo "########################################################################"
+  echo "# Copy ${ENV_FILE} off this server now"
+  echo "########################################################################"
+  echo "${SCRIPT_DIR}/${ENV_FILE} holds PII_MASTER_KEY, ADAPTER_CREDENTIALS_MASTER_KEY and every"
+  echo "password. Without it nobody, us included, can decrypt player data. Copy it off this"
+  echo "server now (password manager or vault), and keep it apart from database backups."
+  echo
+  while true; do
+    if ! read -r -p 'Type "copied" once it is copied: ' answer; then
+      echo >&2
+      echo "The install is running; confirm with ./install.sh --resume" >&2
+      exit 1
+    fi
+    if [[ "$answer" =~ ^[Cc][Oo][Pp][Ii][Ee][Dd]$ ]]; then
+      break
+    fi
+  done
+  CONFIRMED_HOW="typed copied"
+fi
+
+# ── 14. Records ───────────────────────────────────────────────────────────────
+if [ "$CONFIRMED_HOW" != kept ]; then
+  if ! printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$CONFIRMED_HOW" > "$ENV_CONFIRMED_FILE"; then
+    echo "Warning: couldn't write ${ENV_CONFIRMED_FILE}; update.sh will ask for the .env copy once more." >&2
   fi
 fi
-unset BOOTSTRAP_PASSWORD_VALUE
-
 if ! echo "$BUNDLE_VERSION" > .bundle_version; then
   echo "Warning: couldn't write .bundle_version, which update.sh reads to know the installed bundle." >&2
   echo "Create it by hand: echo ${BUNDLE_VERSION} > .bundle_version" >&2
 fi
 
-# ── Summary ───────────────────────────────────────────────────────────────────
-BIND_ADDRESS_VALUE="$(grep '^BIND_ADDRESS=' "$ENV_FILE" | cut -d= -f2- || true)"
+# ── 15. Summary ───────────────────────────────────────────────────────────────
+BIND_ADDRESS_VALUE="$(env_value BIND_ADDRESS)"
 BIND_ADDRESS_VALUE="${BIND_ADDRESS_VALUE:-127.0.0.1}"
-API_PORT_VALUE="$(grep '^API_PORT=' "$ENV_FILE" | cut -d= -f2-)"
-FRONTEND_PORT_VALUE="$(grep '^FRONTEND_PORT=' "$ENV_FILE" | cut -d= -f2-)"
-SUPERADMIN_PORT_VALUE="$(grep '^SUPERADMIN_PORT=' "$ENV_FILE" | cut -d= -f2-)"
+API_PORT_VALUE="$(env_value API_PORT)"
+CONNECTOR_PORT_VALUE="$(env_value CONNECTOR_PORT)"
+WEBHOOKS_PORT_VALUE="$(env_value WEBHOOKS_PORT)"
+FRONTEND_PORT_VALUE="$(env_value FRONTEND_PORT)"
+SUPERADMIN_PORT_VALUE="$(env_value SUPERADMIN_PORT)"
+GRAFANA_PORT_VALUE="$(env_value GRAFANA_PORT)"
+ELAPSED=$(( SECONDS - STARTED_AT ))
 
 echo
 echo "########################################################################"
 echo "# Installation complete (bundle ${BUNDLE_VERSION})"
 echo "########################################################################"
 echo
-echo "The services listen on ${BIND_ADDRESS_VALUE} only, ports:"
-echo "  CRM ${FRONTEND_PORT_VALUE:-3000}, super admin ${SUPERADMIN_PORT_VALUE:-3001}, API ${API_PORT_VALUE}"
-echo "They're reachable from the internet only through your reverse proxy (setup guide, section 6)."
-echo
-echo "First login, once the reverse proxy is ready: https://${SUPER_ADMIN_DOMAIN}"
-echo "  Email:    ${BOOTSTRAP_SUPER_ADMIN_EMAIL}"
-if [ -f "$ADMIN_PASSWORD_FILE" ]; then
-  echo "  Password: run  sudo cat ${SCRIPT_DIR}/${ADMIN_PASSWORD_FILE}"
-  echo "  Change the password after logging in, then delete that file:"
-  echo "    rm ${SCRIPT_DIR}/${ADMIN_PASSWORD_FILE}"
+if [ "$DEAD_SERVER" = true ]; then
+  echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran, or newer."
+  echo "The database and files are the existing ones. Point DNS or your reverse proxy at this server."
+  echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
+  echo
 fi
+echo "The services listen on ${BIND_ADDRESS_VALUE} only, ports:"
+echo "  CRM ${FRONTEND_PORT_VALUE:-3000}, API ${API_PORT_VALUE:-8000}, connector ${CONNECTOR_PORT_VALUE:-8001},"
+echo "  webhooks ${WEBHOOKS_PORT_VALUE:-8002}, super admin ${SUPERADMIN_PORT_VALUE:-3001}$([ "$MONITORING" = yes ] && echo ", Grafana ${GRAFANA_PORT_VALUE:-3002}")"
+echo "They're reachable from the internet only through your reverse proxy."
 echo
-echo "Back up ${ENV_FILE} now, somewhere safe outside this server (password manager, vault)."
-echo "It holds PII_MASTER_KEY: without it, player data can't be decrypted, not by you"
-echo "and not by us. Setup guide, section 5."
+echo "Three hostnames, each for its audience:"
+echo "  ${BASE_DOMAIN}  CRM: your staff; may be VPN-only"
+echo "  ${INTEGRATIONS_DOMAIN:-<INTEGRATIONS_DOMAIN not set>}  integrations: the Connector API and /webhooks/; public or allow-listed"
+echo "  ${SUPER_ADMIN_DOMAIN}  admin: the super admin panel and Grafana; internal only"
 echo
+if [ "$DEAD_SERVER" != true ]; then
+  echo "First login, once the reverse proxy is ready: https://${SUPER_ADMIN_DOMAIN}"
+  echo "  Email:    ${BOOTSTRAP_SUPER_ADMIN_EMAIL}"
+  if [ -f "$ADMIN_PASSWORD_FILE" ]; then
+    echo "  Password: run  sudo cat ${SCRIPT_DIR}/${ADMIN_PASSWORD_FILE}"
+    echo "  Change the password after logging in, then delete that file:"
+    echo "    rm ${SCRIPT_DIR}/${ADMIN_PASSWORD_FILE}"
+  fi
+  echo
+fi
+if [ "$MONITORING" = yes ]; then
+  echo "Grafana: https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin, password GRAFANA_ADMIN_PASSWORD in ${ENV_FILE})."
+  echo "The alert rules are tuned for size S (docs/sizing.md)."
+  if [ "$ALERT_SMTP_ENABLED" != true ]; then
+    echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_* in .env and run docker compose up -d grafana"
+  fi
+  echo
+fi
 if [ "$DATABASE_MODE" = "bundled" ]; then
-  echo "The database runs in the bundled container: it has no backups and is meant for"
-  echo "evaluation. For real data, move to a managed Postgres (setup guide, 'Database')."
+  echo "The database runs in the bundled container: for pilots and evaluation. Production moves"
+  echo "to an external Postgres — docs/backups.md."
 else
   echo "Turn on automated backups and point-in-time recovery in your database provider,"
   echo "if they aren't on by default."
 fi
 echo
 echo "Next steps (details in docs/setup-guide.md):"
-echo "  - Set up your reverse proxy with HTTPS for ${BASE_DOMAIN} and ${SUPER_ADMIN_DOMAIN} (section 6)"
-echo "  - Turn on a firewall that allows only SSH, 80 and 443 from the internet (section 7)"
-echo "  - Point DNS for each tenant's subdomain of ${BASE_DOMAIN} at your reverse proxy (section 9)"
+echo "  - Write your nginx config: ./proxy/render-nginx.sh"
+echo "  - Get certificates for the three hostnames (certbot): ${BASE_DOMAIN}, ${INTEGRATIONS_DOMAIN:-<integrations>}, ${SUPER_ADMIN_DOMAIN}"
+echo "  - Turn on a firewall that allows only SSH, 80 and 443 from the internet"
+if [ "$DEAD_SERVER" != true ]; then
+  echo "  - Create your tenant in the super admin panel (https://${SUPER_ADMIN_DOMAIN})."
+  echo "    For a single-tenant install, set its domain to ${BASE_DOMAIN}: no tenant DNS or proxy block"
+  echo "    is needed for it; more tenants need their own subdomain."
+fi
