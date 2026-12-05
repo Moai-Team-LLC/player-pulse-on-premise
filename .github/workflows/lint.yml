@@ -127,7 +127,7 @@ jobs:
             fi
           done
           app_roles=" api connector webhooks worker import whatsapp "
-          services=" $(docker compose -f docker-compose.on-premise.yml --profile '*' config --services | tr '\n' ' ') "
+          services=" $(docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --services | tr '\n' ' ') "
           for role in $(manifest_value MIGRATE_STOP_ROLES); do
             if [[ "$app_roles" != *" $role "* || "$services" != *" $role "* ]]; then
               echo "release.env: MIGRATE_STOP_ROLES names '$role', not an app role of docker-compose.on-premise.yml"
