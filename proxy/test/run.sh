@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests the nginx config: renders proxy/nginx.conf.template from proxy/test/fixture.env, runs it in an
+# Tests the nginx config: renders proxy/nginx.conf.template from proxy/test/fixture-env, runs it in an
 # nginx container in front of one stub upstream per port, and checks where each hostname and path lands.
 # Usage: bash proxy/test/run.sh
 #
@@ -16,7 +16,7 @@ NETWORK="$RUN_ID"
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROXY_DIR="$(dirname "$TEST_DIR")"
 RENDER="$PROXY_DIR/render-nginx.sh"
-FIXTURE="$TEST_DIR/fixture.env"
+FIXTURE="$TEST_DIR/fixture-env"
 
 STUBS="frontend api connector webhooks superadmin grafana"
 
@@ -39,7 +39,7 @@ FAILED=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ — $2}"; FAILED=$((FAILED + 1)); }
 
-# Host port of each stub, as in fixture.env.
+# Host port of each stub, as in fixture-env.
 stub_port() {
   case "$1" in
     api) echo 8000 ;;
@@ -175,9 +175,9 @@ expect_unavailable() {
 
 # ── Render ────────────────────────────────────────────────────────────────────
 if bash "$RENDER" --env-file="$FIXTURE" --output="$TMP/rendered.conf" >/dev/null; then
-  pass "render from fixture.env"
+  pass "render from fixture-env"
 else
-  fail "render from fixture.env"
+  fail "render from fixture-env"
   exit 1
 fi
 point_at_stubs "$TMP/rendered.conf" "$TMP/proxy.conf"

@@ -1,0 +1,12 @@
+# Fixture for proxy/test/run.sh: the keys render-nginx.sh reads, as install.sh writes them.
+BIND_ADDRESS=127.0.0.1
+API_PORT=8000
+CONNECTOR_PORT=8001
+WEBHOOKS_PORT=8002
+FRONTEND_PORT=3000
+SUPERADMIN_PORT=3001
+GRAFANA_PORT=3002
+BASE_DOMAIN=crm.test
+SUPER_ADMIN_DOMAIN="admin.test"
+INTEGRATIONS_DOMAIN=int.test  # optional
+COMPOSE_PROFILES=bundled-db,bundled-redis,monitoring
