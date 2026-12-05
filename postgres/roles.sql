@@ -3,15 +3,18 @@
 -- AWS RDS master user, Google Cloud SQL postgres, Azure admin). Postgres 17 or newer:
 --   pp_owner     owns schema public and everything in it; migrations and seed
 --   pp_app       SELECT/INSERT/UPDATE/DELETE only; every app service
---   pp_whatsapp  owns schema whatsapp only; the WhatsApp adapter's store
--- Passwords come from DB_OWNER_PASSWORD, DB_APP_PASSWORD, DB_WHATSAPP_PASSWORD (plain or SCRAM
--- verifiers). One transaction with short timeouts: safe to run while the app is up, and to re-run.
+--   pp_whatsapp  owns schema whatsapp only; the whatsapp service's store
+--   pp_monitor   CONNECT and the built-in pg_monitor only; the monitoring profile's postgres_exporter
+-- Passwords come from DB_OWNER_PASSWORD, DB_APP_PASSWORD, DB_WHATSAPP_PASSWORD, DB_MONITOR_PASSWORD
+-- (plain or SCRAM verifiers). One transaction with short timeouts: safe to run while the app is up,
+-- and to re-run.
 
 \set ON_ERROR_STOP on
 SELECT rolsuper AS is_superuser FROM pg_roles WHERE rolname = current_user \gset
 \getenv owner_password DB_OWNER_PASSWORD
 \getenv app_password DB_APP_PASSWORD
 \getenv whatsapp_password DB_WHATSAPP_PASSWORD
+\getenv monitor_password DB_MONITOR_PASSWORD
 \if :{?owner_password}
 \else
 \set owner_password ''
@@ -23,6 +26,10 @@ SELECT rolsuper AS is_superuser FROM pg_roles WHERE rolname = current_user \gset
 \if :{?whatsapp_password}
 \else
 \set whatsapp_password ''
+\endif
+\if :{?monitor_password}
+\else
+\set monitor_password ''
 \endif
 
 SET search_path = pg_catalog, pg_temp;
@@ -65,7 +72,9 @@ SET LOCAL transaction_timeout = '8s';
 
 SELECT set_config(
     'pp_roles.min_password_length',
-    least(length(:'owner_password'), length(:'app_password'), length(:'whatsapp_password'))::text,
+    least(
+        length(:'owner_password'), length(:'app_password'), length(:'whatsapp_password'), length(:'monitor_password')
+    )::text,
     true
 ) AS min_password_length \gset
 
@@ -80,10 +89,10 @@ BEGIN
     FROM pg_roles WHERE rolname = current_user;
 
     IF current_setting('pp_roles.min_password_length')::int < 16 THEN
-        RAISE EXCEPTION 'DB_OWNER_PASSWORD, DB_APP_PASSWORD and DB_WHATSAPP_PASSWORD must each be at least 16 characters';
+        RAISE EXCEPTION 'DB_OWNER_PASSWORD, DB_APP_PASSWORD, DB_WHATSAPP_PASSWORD and DB_MONITOR_PASSWORD must each be at least 16 characters';
     END IF;
 
-    FOREACH role_name IN ARRAY ARRAY['pp_owner', 'pp_app', 'pp_whatsapp'] LOOP
+    FOREACH role_name IN ARRAY ARRAY['pp_owner', 'pp_app', 'pp_whatsapp', 'pp_monitor'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
             EXECUTE format('CREATE ROLE %I', role_name);
         ELSIF NOT admin_role.rolsuper AND NOT pg_has_role(current_user, role_name, 'MEMBER WITH ADMIN OPTION') THEN
@@ -100,17 +109,26 @@ BEGIN
     END LOOP;
     IF EXISTS (
         SELECT 1 FROM pg_roles
-        WHERE rolname IN ('pp_owner', 'pp_app', 'pp_whatsapp')
+        WHERE rolname IN ('pp_owner', 'pp_app', 'pp_whatsapp', 'pp_monitor')
           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
     ) THEN
-        RAISE EXCEPTION 'pp_owner, pp_app and pp_whatsapp must have none of SUPERUSER, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS';
+        RAISE EXCEPTION 'pp_owner, pp_app, pp_whatsapp and pp_monitor must have none of SUPERUSER, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS';
     END IF;
     IF NOT admin_role.rolsuper THEN
         EXECUTE format('GRANT pp_owner, pp_whatsapp TO %I WITH INHERIT TRUE, SET TRUE', current_user);
     END IF;
 
+    -- pp_monitor reads server statistics through the built-in pg_monitor role and nothing else. A managed
+    -- provider's admin needs the ADMIN option on pg_monitor to grant it.
+    IF NOT pg_has_role('pp_monitor', 'pg_monitor', 'MEMBER') THEN
+        IF NOT admin_role.rolsuper AND NOT pg_has_role(current_user, 'pg_monitor', 'MEMBER WITH ADMIN OPTION') THEN
+            RAISE EXCEPTION '% can''t grant pg_monitor to pp_monitor: ask your provider how to grant pg_monitor, or grant it as a superuser, then run this again', current_user;
+        END IF;
+        GRANT pg_monitor TO pp_monitor;
+    END IF;
+
     EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO pp_owner, pp_app, pp_whatsapp', current_database());
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO pp_owner, pp_app, pp_whatsapp, pp_monitor', current_database());
     EXECUTE format('GRANT CREATE ON DATABASE %I TO pp_owner', current_database());
     FOR db_name IN
         SELECT datname FROM pg_database
@@ -198,6 +216,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE pp_owner IN SCHEMA public GRANT USAGE, SELECT 
 ALTER ROLE pp_owner PASSWORD :'owner_password';
 ALTER ROLE pp_app PASSWORD :'app_password';
 ALTER ROLE pp_whatsapp PASSWORD :'whatsapp_password';
+ALTER ROLE pp_monitor PASSWORD :'monitor_password';
 
 COMMIT;
 

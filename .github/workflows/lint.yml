@@ -32,31 +32,107 @@ jobs:
             echo "$f OK"
           done
 
-      # Each container must get only the secrets it needs: a broken rule here means a
-      # database password reaches a container that shouldn't hold it, or postgres/redis can reach the internet.
+      # Each container must get only the secrets it needs, and every app container runs hardened: a broken rule here
+      # means a password reaches a container that shouldn't hold it, postgres/valkey can reach the internet, or a
+      # container runs writable, unlimited or with capabilities.
       # --no-interpolate keeps the ${VAR} references, so the rules see which service uses which .env key;
       # --no-env-resolution keeps env_file visible instead of merging its contents into environment.
-      - name: compose secrets and networks
+      - name: compose secrets, networks and hardening
         run: |
           set -euo pipefail
           docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config -q
-          docker compose -f docker-compose.on-premise.yml --profile '*' config --no-interpolate --no-env-resolution --format json > /tmp/compose.json
+          compose_json="$(mktemp)"
+          docker compose -f docker-compose.on-premise.yml --profile '*' config --no-interpolate --no-env-resolution --format json > "$compose_json"
           violations="$(jq -r '
             def uses($key): test("\\$\\{" + $key + "[}:?-]");
-            {"DB_PASSWORD": "postgres", "DB_OWNER_PASSWORD": "migrations", "DB_WHATSAPP_PASSWORD": "adapter_whatsapp",
-             "DB_ADMIN_USER": "", "PGPASSWORD": ""} as $owners
-            | .services | to_entries[] | .key as $s | .value as $v | ($v | tostring) as $text
-            | ($v.networks // {} | keys) as $nets
-            | [
-                (if ($v.env_file // []) | length > 0 then "\($s): env_file is not allowed, list the keys it needs in environment" else empty end),
-                ($owners | to_entries[] | .key as $k | .value as $o | select($o != $s and ($text | uses($k)))
-                  | "\($s): uses \($k), only \(if $o == "" then "no service" else $o end) may"),
-                (if ["postgres", "redis"] | index($s) then
-                  ($nets[] | select(. != "data") | "\($s): on network \(.), only data is allowed") else empty end)
-              ][]
-          ' /tmp/compose.json)"
+            def among($list): . as $x | $list | index($x) != null;
+            def list: if . == null then [] elif type == "array" then . else [.] end;
+            ["api", "connector", "webhooks", "worker", "import", "whatsapp"] as $app_roles
+            | {"DB_PASSWORD": ["postgres"], "DB_OWNER_PASSWORD": ["migrate"], "DB_WHATSAPP_PASSWORD": ["whatsapp"],
+               "DB_MONITOR_PASSWORD": ["postgres_exporter"], "GRAFANA_ADMIN_PASSWORD": ["grafana"],
+               "ALERT_SMTP_PASSWORD": ["grafana"], "SMTP_PASSWORD": ["api", "worker", "grafana"],
+               "BOOTSTRAP_SUPER_ADMIN_PASSWORD": ["migrate"], "SIGNING_KEY": ["api"], "MAIL_SIGNING_KEY": ["api"],
+               "DB_ADMIN_USER": [], "PGPASSWORD": []} as $owners
+            | (.services | keys) as $services
+            | ($app_roles[] | select(among($services) | not) | "\(.): app role missing from the compose file"),
+              (.services | to_entries[] | .key as $s | .value as $v | ($v | tostring) as $text
+              | ($v.networks // {} | keys) as $nets
+              | [
+                  (if ($v.env_file // []) | length > 0 then "\($s): env_file is not allowed, list the keys it needs in environment" else empty end),
+                  ($owners | to_entries[] | .key as $k | .value as $o | select(($s | among($o) | not) and ($text | uses($k)))
+                    | "\($s): uses \($k), only \(if $o == [] then "no service" else ($o | join(", ")) end) may"),
+                  (if $s | among(["postgres", "valkey"]) then
+                    ($nets[] | select(. != "data") | "\($s): on network \(.), only data is allowed") else empty end),
+                  (if $v.logging == null then "\($s): no logging, use *logging" else empty end),
+                  (if ($v.image // "") | startswith("${REGISTRY") | not then "\($s): image must start with ${REGISTRY" else empty end),
+                  ($v.ports | list | .[]
+                    | (if type == "object" then (.target | tostring) else (tostring | split(":") | last | split("/") | first) end)
+                    | select(. == "8090") | "\($s): publishes the ops port 8090"),
+                  (if $text | test("GOMEMLIMIT") then "\($s): sets GOMEMLIMIT, the app derives it from mem_limit" else empty end),
+                  (if $s | among($app_roles + ["migrate"]) then
+                    (if $v.read_only != true then "\($s): read_only must be true" else empty end),
+                    (if $v.mem_limit == null then "\($s): no mem_limit" else empty end),
+                    (if "ALL" | among($v.cap_drop | list) | not then "\($s): cap_drop must include ALL" else empty end),
+                    (if "no-new-privileges:true" | among($v.security_opt | list) | not then "\($s): security_opt must include no-new-privileges:true" else empty end),
+                    (if ($v.stop_grace_period | tostring) != "30s" then "\($s): stop_grace_period must be 30s" else empty end)
+                  else empty end),
+                  (if $s | among(["connector", "webhooks", "worker", "migrate"]) then
+                    (if "/tmp:size=64m" | among($v.tmpfs | list) | not then "\($s): needs tmpfs /tmp:size=64m" else empty end)
+                  else empty end),
+                  (if $s | among(["api", "import", "whatsapp"]) then
+                    (if [$v.volumes | list | .[] | select(type == "object" and .type == "volume" and .target == "/tmp" and (.source // "") == "")] | length != 1
+                      then "\($s): needs one anonymous disk volume at /tmp (type: volume, no source)" else empty end),
+                    (if [$v.tmpfs | list | .[] | select(startswith("/tmp"))] | length > 0
+                      then "\($s): /tmp must be a disk volume, not tmpfs" else empty end)
+                  else empty end),
+                  (if $s | among($app_roles) then
+                    (if ($v.healthcheck.test // []) != ["CMD", "./player-pulse", "healthcheck"]
+                      then "\($s): healthcheck must run ./player-pulse healthcheck" else empty end)
+                  else empty end)
+                ][])
+          ' "$compose_json")"
+          rm -f "$compose_json"
           if [ -n "$violations" ]; then
             echo "$violations"
             exit 1
           fi
-          echo "compose env and networks OK"
+          echo "compose secrets, networks and hardening OK"
+
+      # release.env, install.sh and update.sh name the same version. update.sh must keep the exact line
+      # SCRIPT_BUNDLE_VERSION="<v>": the 1.7.0 update.sh hands off to the new one only when it finds it.
+      - name: bundle version and release manifest
+        run: |
+          set -euo pipefail
+          manifest_value() { sed -n "s/^$1=//p" release.env | tr -d '"'; }
+          version="$(manifest_value BUNDLE_VERSION)"
+          install_version="$(sed -n 's/^BUNDLE_VERSION="\(.*\)"$/\1/p' install.sh)"
+          update_version="$(sed -n 's/^SCRIPT_BUNDLE_VERSION="\(.*\)"$/\1/p' update.sh)"
+          failed=0
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(rc|dev)\.[0-9]+)?$ ]]; then
+            echo "release.env: BUNDLE_VERSION '$version' is not X.Y.Z, X.Y.Z-rc.N or X.Y.Z-dev.N"
+            failed=1
+          fi
+          if [ "$install_version" != "$version" ]; then
+            echo "install.sh: BUNDLE_VERSION=\"$install_version\", release.env says $version"
+            failed=1
+          fi
+          if [ "$update_version" != "$version" ]; then
+            echo "update.sh: needs the exact line SCRIPT_BUNDLE_VERSION=\"$version\" (found '$update_version')"
+            failed=1
+          fi
+          for n in $(manifest_value MIGRATE_STOP_APP); do
+            if ! [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]]; then
+              echo "release.env: MIGRATE_STOP_APP holds '$n', only whole migration numbers without leading zeros (49, not 000049)"
+              failed=1
+            fi
+          done
+          app_roles=" api connector webhooks worker import whatsapp "
+          services=" $(docker compose -f docker-compose.on-premise.yml --profile '*' config --services | tr '\n' ' ') "
+          for role in $(manifest_value MIGRATE_STOP_ROLES); do
+            if [[ "$app_roles" != *" $role "* || "$services" != *" $role "* ]]; then
+              echo "release.env: MIGRATE_STOP_ROLES names '$role', not an app role of docker-compose.on-premise.yml"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ]
+          echo "bundle version $version OK"

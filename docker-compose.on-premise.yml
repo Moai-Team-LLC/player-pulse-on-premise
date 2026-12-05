@@ -1,44 +1,68 @@
-# every service: at most 5 × 10 MB of logs, so container logs can't fill the disk
+# every service: at most 5 × 50 MB of logs, so container logs can't fill the disk. The labels put the compose
+# service and project on every log line, for Fluent Bit (monitoring profile).
 x-logging: &logging
   driver: json-file
   options:
-    max-size: "10m"
+    max-size: "50m"
     max-file: "5"
+    labels: "com.docker.compose.service,com.docker.compose.project"
 
-# Database and Redis: the bundled containers (profiles bundled-db / bundled-redis) when DB_HOST /
+# Database and Valkey: the bundled containers (profiles bundled-db / bundled-redis) when DB_HOST /
 # REDIS_HOST are unset, otherwise your managed ones. CA files live in ./certs, mounted at /app/certs,
 # so DB_CA_CERT / REDIS_CA_CERT (certs/<file>) resolve the same on the host and in the containers.
+x-certs-mount: &certs-mount ./certs:/app/certs:ro
 x-certs: &certs
-  - ./certs:/app/certs:ro
+  - *certs-mount
 
+# every app role and migrate: read-only root filesystem, no capabilities, no privilege gain. The image runs as
+# 10001:10001 and writes only to /tmp (a tmpfs or a disk volume, set per service).
+x-app-hardening: &app-hardening
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  stop_grace_period: 30s
+  logging: *logging
+
+# asks the process's own /readyz on the ops port (8090, never published)
+x-app-healthcheck: &app-healthcheck
+  test: ["CMD", "./player-pulse", "healthcheck"]
+  interval: 10s
+  timeout: 6s
+  retries: 6
+  start_period: 30s
+
+# the migrate service is not a dependency: update.sh / install.sh run it as its own step
+# (docker compose run --rm --no-deps migrate)
 x-depends-data: &depends-data
-  migrations:
-    condition: service_completed_successfully
   postgres:
     condition: service_healthy
     required: false
-  redis:
+  valkey:
     condition: service_healthy
     required: false
 
-# every Go service except migrations
+# every app role
 x-env-core: &env-core
   LICENSE_KEY: ${LICENSE_KEY}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  APP_PRODUCTION: ${APP_PRODUCTION:-true}
+  LISTEN_HOST: ${LISTEN_HOST:-}
+  OPS_LISTEN_PORT: "8090"
+  SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-}
   PGX_DATABASE: postgresql://pp_app:${DB_APP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
-  REDIS_ADDRESS: ${REDIS_HOST:-redis}:${REDIS_PORT:-6379}
-  REDIS_USERNAME: ${REDIS_USERNAME:-}
-  REDIS_PASSWORD: ${REDIS_PASSWORD}
-  REDIS_TLS: ${REDIS_TLS:-}
-  REDIS_CA_CERT: ${REDIS_CA_CERT:-}
-  PII_MASTER_KEY: ${PII_MASTER_KEY}
-  ADAPTER_CREDENTIALS_MASTER_KEY: ${ADAPTER_CREDENTIALS_MASTER_KEY}
-  SIGNING_KEY: ${SIGNING_KEY}
-  MAIL_SIGNING_KEY: ${MAIL_SIGNING_KEY}
-  MAIL_SENDER_EMAIL: ${MAIL_SENDER_EMAIL}
   DB_MAX_CONNS: ${DB_MAX_CONNS:-}
   DB_MIN_CONNS: ${DB_MIN_CONNS:-}
   DB_MAX_CONN_LIFETIME: ${DB_MAX_CONN_LIFETIME:-}
   DB_MAX_CONN_IDLE_TIME: ${DB_MAX_CONN_IDLE_TIME:-}
+  DB_STATEMENT_TIMEOUT: ${DB_STATEMENT_TIMEOUT:-}
+  DB_LOCK_TIMEOUT: ${DB_LOCK_TIMEOUT:-}
+  DB_IDLE_IN_TRANSACTION_TIMEOUT: ${DB_IDLE_IN_TRANSACTION_TIMEOUT:-}
+  REDIS_ADDRESS: ${REDIS_HOST:-valkey}:${REDIS_PORT:-6379}
+  REDIS_NETWORK: ${REDIS_NETWORK:-}
+  REDIS_USERNAME: ${REDIS_USERNAME:-}
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  REDIS_TLS: ${REDIS_TLS:-}
+  REDIS_CA_CERT: ${REDIS_CA_CERT:-}
   REDIS_DB: ${REDIS_DB:-}
   REDIS_MAX_RETRIES: ${REDIS_MAX_RETRIES:-}
   REDIS_MIN_RETRY_BACKOFF: ${REDIS_MIN_RETRY_BACKOFF:-}
@@ -47,12 +71,19 @@ x-env-core: &env-core
   REDIS_READ_TIMEOUT: ${REDIS_READ_TIMEOUT:-}
   REDIS_WRITE_TIMEOUT: ${REDIS_WRITE_TIMEOUT:-}
   REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-}
+  REDIS_POOL_FIFO: ${REDIS_POOL_FIFO:-}
   REDIS_MIN_IDLE_CONNS: ${REDIS_MIN_IDLE_CONNS:-}
   REDIS_MAX_CONN_AGE: ${REDIS_MAX_CONN_AGE:-}
   REDIS_POOL_TIMEOUT: ${REDIS_POOL_TIMEOUT:-}
   REDIS_IDLE_TIMEOUT: ${REDIS_IDLE_TIMEOUT:-}
+  PII_MASTER_KEY: ${PII_MASTER_KEY}
+  PII_MASTER_KEY_VERSION: ${PII_MASTER_KEY_VERSION:-}
+  PII_PREVIOUS_MASTER_KEYS: ${PII_PREVIOUS_MASTER_KEYS:-}
+  ADAPTER_CREDENTIALS_MASTER_KEY: ${ADAPTER_CREDENTIALS_MASTER_KEY}
+  ADAPTER_CREDENTIALS_MASTER_KEY_VERSION: ${ADAPTER_CREDENTIALS_MASTER_KEY_VERSION:-}
+  ADAPTER_CREDENTIALS_PREVIOUS_MASTER_KEYS: ${ADAPTER_CREDENTIALS_PREVIOUS_MASTER_KEYS:-}
 
-# Go services with an HTTP listener
+# api, connector, webhooks
 x-env-http: &env-http
   SERVER_READ_TIMEOUT: ${SERVER_READ_TIMEOUT:-}
   SERVER_WRITE_TIMEOUT: ${SERVER_WRITE_TIMEOUT:-}
@@ -68,8 +99,12 @@ x-env-http: &env-http
   RATE_LIMIT_PROJECT_WINDOW: ${RATE_LIMIT_PROJECT_WINDOW:-}
   RATE_LIMIT_PUBLIC_MAX: ${RATE_LIMIT_PUBLIC_MAX:-}
   RATE_LIMIT_PUBLIC_WINDOW: ${RATE_LIMIT_PUBLIC_WINDOW:-}
+  RATE_LIMIT_LOGIN_MAX: ${RATE_LIMIT_LOGIN_MAX:-}
+  RATE_LIMIT_LOGIN_WINDOW: ${RATE_LIMIT_LOGIN_WINDOW:-}
+  RATE_LIMIT_REFRESH_MAX: ${RATE_LIMIT_REFRESH_MAX:-}
+  RATE_LIMIT_REFRESH_WINDOW: ${RATE_LIMIT_REFRESH_WINDOW:-}
 
-# Go services that store files
+# api, webhooks, worker, import, whatsapp: the roles that store files
 x-env-s3: &env-s3
   S3_ENDPOINT: ${S3_ENDPOINT}
   S3_REGION: ${S3_REGION}
@@ -77,9 +112,10 @@ x-env-s3: &env-s3
   S3_ACCESS_KEY: ${S3_ACCESS_KEY}
   S3_SECRET_KEY: ${S3_SECRET_KEY}
 
-# Go services that send email
+# api, worker: the roles that send email
 x-env-mail: &env-mail
   MAIL_PROVIDER: ${MAIL_PROVIDER:-mailgun}
+  MAIL_SENDER_EMAIL: ${MAIL_SENDER_EMAIL}
   MAILGUN_DOMAIN: ${MAILGUN_DOMAIN:-}
   MAILGUN_API_KEY: ${MAILGUN_API_KEY:-}
   MAILGUN_REGION: ${MAILGUN_REGION:-}
@@ -88,7 +124,7 @@ x-env-mail: &env-mail
   SMTP_USERNAME: ${SMTP_USERNAME:-}
   SMTP_PASSWORD: ${SMTP_PASSWORD:-}
 
-# Go services that read import settings
+# api (upload limits), import
 x-env-import: &env-import
   IMPORT_WORKER_CONCURRENCY: ${IMPORT_WORKER_CONCURRENCY:-}
   IMPORT_SLOTS_GLOBAL: ${IMPORT_SLOTS_GLOBAL:-}
@@ -103,22 +139,29 @@ x-env-import: &env-import
   IMPORT_MAX_CELL_CHARS: ${IMPORT_MAX_CELL_CHARS:-}
   IMPORT_REPORT_RETENTION: ${IMPORT_REPORT_RETENTION:-}
 
+# api, worker
+x-env-adapters: &env-adapters
+  ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-true}
+  DIALER_CAMPAIGN_MAX_MEMBERS: ${DIALER_CAMPAIGN_MAX_MEMBERS:-}
+
 services:
-  # migrations
-  migrations:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./migrations", "migrate:up"]
-    stop_grace_period: 30s
+  # schema changes: never started by `up` (profile migrate); the scripts run
+  # docker compose run --rm --no-deps migrate
+  migrate:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "migrate", "up"]
+    profiles: ["migrate"]
     restart: "no"
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${MIGRATE_MEM_LIMIT:-256m}
+    tmpfs: ["/tmp:size=64m"]
     volumes: *certs
     environment:
       PGX_DATABASE: postgresql://pp_owner:${DB_OWNER_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
       APP_PRODUCTION: ${APP_PRODUCTION:-true}
       BOOTSTRAP_SUPER_ADMIN_EMAIL: ${BOOTSTRAP_SUPER_ADMIN_EMAIL:-}
       BOOTSTRAP_SUPER_ADMIN_PASSWORD: ${BOOTSTRAP_SUPER_ADMIN_PASSWORD:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       postgres:
         condition: service_healthy
@@ -127,231 +170,132 @@ services:
       - data
       - internal
 
-  # core application
+  # app roles, one backend image
   api:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./api"]
-    stop_grace_period: 30s
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "api"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${API_MEM_LIMIT:-512m}
     environment:
-      <<: [*env-core, *env-http, *env-s3, *env-mail, *env-import]
+      <<: [*env-core, *env-http, *env-s3, *env-mail, *env-import, *env-adapters]
       LISTEN_PORT: "8000"
-      APP_PRODUCTION: ${APP_PRODUCTION:-true}
       LOGIN_VERIFICATION_ENABLED: ${LOGIN_VERIFICATION_ENABLED:-true}
       BASE_DOMAIN: ${BASE_DOMAIN}
       SUPER_ADMIN_DOMAIN: ${SUPER_ADMIN_DOMAIN}
+      INTEGRATIONS_DOMAIN: ${INTEGRATIONS_DOMAIN:-}
       CORS_ORIGINS: ${CORS_ORIGINS}
       CORS_HEADERS: ${CORS_HEADERS:-Origin,Content-Type,Accept,Authorization}
       CORS_METHODS: ${CORS_METHODS:-GET,POST,PUT,PATCH,DELETE,OPTIONS}
+      SIGNING_KEY: ${SIGNING_KEY}
+      MAIL_SIGNING_KEY: ${MAIL_SIGNING_KEY}
       ACCESS_TOKEN_EXPIRATION_DURATION: ${ACCESS_TOKEN_EXPIRATION_DURATION:-}
       REFRESH_TOKEN_EXPIRATION_DURATION: ${REFRESH_TOKEN_EXPIRATION_DURATION:-}
       SESSION_REFRESH_TOKEN_EXPIRATION_DURATION: ${SESSION_REFRESH_TOKEN_EXPIRATION_DURATION:-}
+      SESSION_MAX_LIFETIME: ${SESSION_MAX_LIFETIME:-}
       MAIL_RESET_EXPIRATION_DURATION: ${MAIL_RESET_EXPIRATION_DURATION:-}
-      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
-    volumes: *certs
+    volumes:
+      - *certs-mount
+      # uploads spill here; a disk volume, so they don't count against mem_limit
+      - type: volume
+        target: /tmp
     depends_on: *depends-data
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "wget",
-          "-q",
-          "-O",
-          "/dev/null",
-          "-T",
-          "5",
-          "http://127.0.0.1:8000/api/v1/healthcheck",
-        ]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
   connector:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./connector"]
-    stop_grace_period: 30s
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "connector"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${CONNECTOR_MEM_LIMIT:-512m}
+    tmpfs: ["/tmp:size=64m"]
     environment:
       <<: [*env-core, *env-http]
-      LISTEN_PORT: "8001"
+      CONNECTOR_LISTEN_PORT: "8001"
     volumes: *certs
     depends_on: *depends-data
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${CONNECTOR_PORT:-8001}:8001"
-    healthcheck:
-      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8001"]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
-  outbox_worker:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./outbox_worker"]
-    stop_grace_period: 30s
+  # provider webhooks: /webhooks/<type>/<token>. The ADAPTER_*_PORT mappings keep 1.7 proxy configs
+  # working (each 1.7 adapter had its own port); removed in the first release after 2027-12-31.
+  webhooks:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "webhooks"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
-    environment:
-      <<: [*env-core, *env-s3, *env-mail]
-      OUTBOX_RETENTION: ${OUTBOX_RETENTION:-}
-      ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-true}
-    volumes: *certs
-    depends_on: *depends-data
-    networks:
-      - data
-      - internal
-
-  import_worker:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./import_worker"]
-    stop_grace_period: 30s
-    restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
-    environment:
-      <<: [*env-core, *env-s3, *env-import]
-      DB_MAX_CONNS: 6
-    volumes: *certs
-    depends_on: *depends-data
-    networks:
-      - data
-      - internal
-
-  # adapters — only start when their type is listed in COMPOSE_PROFILES
-  adapter_mailgun:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./adapter_mailgun"]
-    stop_grace_period: 30s
-    profiles: ["mailgun"]
-    restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
-    environment:
-      <<: [*env-core, *env-http]
-      LISTEN_PORT: "8002"
-    volumes: *certs
-    depends_on: *depends-data
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_MAILGUN_PORT:-8002}:8002"
-    healthcheck:
-      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8002"]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
-    networks:
-      - data
-      - internal
-
-  adapter_voiso:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./adapter_voiso"]
-    stop_grace_period: 30s
-    profiles: ["voiso"]
-    restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${WEBHOOKS_MEM_LIMIT:-256m}
+    tmpfs: ["/tmp:size=64m"]
     environment:
       <<: [*env-core, *env-http, *env-s3]
-      LISTEN_PORT: "8003"
+      WEBHOOKS_LISTEN_PORT: "8002"
     volumes: *certs
     depends_on: *depends-data
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_VOISO_PORT:-8003}:8003"
-    healthcheck:
-      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8003"]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
+      - "${BIND_ADDRESS:-127.0.0.1}:${WEBHOOKS_PORT:-8002}:8002"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_VOISO_PORT:-8003}:8002"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_SMS_RETAIL_PORT:-8004}:8002"
+      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_INTERCOM_PORT:-8005}:8002"
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
-  adapter_sms_retail:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./adapter_sms_retail"]
-    stop_grace_period: 30s
-    profiles: ["sms-retail"]
+  # outbox sends, adapter polling and reconciliation, background sweepers
+  worker:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "worker"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${WORKER_MEM_LIMIT:-512m}
+    tmpfs: ["/tmp:size=64m"]
     environment:
-      <<: [*env-core, *env-http]
-      LISTEN_PORT: "8004"
+      <<: [*env-core, *env-s3, *env-mail, *env-adapters]
+      OUTBOX_RETENTION: ${OUTBOX_RETENTION:-}
     volumes: *certs
     depends_on: *depends-data
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_SMS_RETAIL_PORT:-8004}:8004"
-    healthcheck:
-      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8004"]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
-  adapter_intercom:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./adapter_intercom"]
-    stop_grace_period: 30s
-    profiles: ["intercom"]
+  import:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "import"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${IMPORT_MEM_LIMIT:-1g}
     environment:
-      <<: [*env-core, *env-http]
-      LISTEN_PORT: "8005"
-    volumes: *certs
+      <<: [*env-core, *env-s3, *env-import]
+    volumes:
+      - *certs-mount
+      # spreadsheets are unpacked here; a disk volume, so they don't count against mem_limit
+      - type: volume
+        target: /tmp
     depends_on: *depends-data
-    ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${ADAPTER_INTERCOM_PORT:-8005}:8005"
-    healthcheck:
-      test: ["CMD", "nc", "-z", "-w", "5", "127.0.0.1", "8005"]
-      interval: 10s
-      timeout: 6s
-      retries: 6
-      start_period: 30s
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
-  adapter_whatsapp:
-    image: ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.6.0
-    command: ["./adapter_whatsapp"]
-    stop_grace_period: 30s
-    profiles: ["whatsapp"]
+  # WhatsApp sessions; connects to the database as pp_whatsapp
+  whatsapp:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "whatsapp"]
     restart: unless-stopped
-    logging: *logging
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
+    mem_limit: ${WHATSAPP_MEM_LIMIT:-1g}
     environment:
       <<: [*env-core, *env-s3]
-      APP_PRODUCTION: ${APP_PRODUCTION:-true}
       WHATSAPP_PGX_DATABASE: postgresql://pp_whatsapp:${DB_WHATSAPP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?search_path=whatsapp&sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
       WHATSAPP_DB_MAX_CONNS: ${WHATSAPP_DB_MAX_CONNS:-}
       WHATSAPP_DEVICE_NAME: ${WHATSAPP_DEVICE_NAME:-}
@@ -360,16 +304,22 @@ services:
       WHATSAPP_MEDIA_WORKERS: ${WHATSAPP_MEDIA_WORKERS:-}
       WHATSAPP_HISTORY_WORKERS: ${WHATSAPP_HISTORY_WORKERS:-}
       WHATSAPP_MEDIA_MAX_MB: ${WHATSAPP_MEDIA_MAX_MB:-}
-    volumes: *certs
+    volumes:
+      - *certs-mount
+      # media spills here; a disk volume, so it doesn't count against mem_limit
+      - type: volume
+        target: /tmp
     depends_on: *depends-data
+    healthcheck: *app-healthcheck
     networks:
       - data
       - internal
 
-  # frontend
+  # frontends
   frontend:
-    image: ghcr.io/moai-team-llc/player-pulse-frontend-on-premise:1.6.0
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-frontend-on-premise:1.8.0
     restart: unless-stopped
+    mem_limit: ${FRONTEND_MEM_LIMIT:-64m}
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -385,8 +335,9 @@ services:
       - internal
 
   superadmin:
-    image: ghcr.io/moai-team-llc/player-pulse-super-admin-on-premise:1.3.0
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-super-admin-on-premise:1.8.0
     restart: unless-stopped
+    mem_limit: ${SUPERADMIN_MEM_LIMIT:-64m}
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -401,12 +352,13 @@ services:
     networks:
       - internal
 
-  # bundled infrastructure, for evaluation: no backups, no high availability
+  # bundled infrastructure, for evaluation: no high availability
   postgres:
-    image: postgres:18-alpine
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/postgres:18.7-alpine
     profiles: ["bundled-db"]
     stop_grace_period: 60s
     restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     command:
@@ -432,37 +384,177 @@ services:
     networks:
       - data
 
-  redis:
-    image: redis:8-alpine
+  # Valkey, in the profile that ran Redis up to 1.7, so a rollback to 1.7 finds the profile it expects
+  valkey:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/valkey:9.2.1-alpine
     profiles: ["bundled-redis"]
     stop_grace_period: 30s
     restart: unless-stopped
+    mem_limit: ${VALKEY_MEM_LIMIT:-512m}
     logging: *logging
     security_opt: ["no-new-privileges:true"]
     command: >
       sh -c '
-        mkdir -p /usr/local/etc/redis &&
-        printf "bind 0.0.0.0\nappendonly yes\nappendfsync everysec\ndir /data\nmaxmemory $$REDIS_MAX_MEMORY\nmaxmemory-policy allkeys-lru\n" > /usr/local/etc/redis/redis.conf &&
-        printf "user default on >%s ~* &* +@all\n" "$$REDIS_PASSWORD" > /usr/local/etc/redis/users.acl &&
-        redis-server /usr/local/etc/redis/redis.conf --aclfile /usr/local/etc/redis/users.acl
+        mkdir -p /usr/local/etc/valkey &&
+        printf "bind 0.0.0.0\nappendonly yes\nappendfsync everysec\ndir /data\nmaxmemory $$REDIS_MAX_MEMORY\nmaxmemory-policy allkeys-lru\n" > /usr/local/etc/valkey/valkey.conf &&
+        printf "user default on >%s ~* &* +@all\n" "$$REDIS_PASSWORD" > /usr/local/etc/valkey/users.acl &&
+        exec valkey-server /usr/local/etc/valkey/valkey.conf --aclfile /usr/local/etc/valkey/users.acl
       '
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
       REDIS_MAX_MEMORY: ${REDIS_MAX_MEMORY:-256mb}
       REDISCLI_AUTH: ${REDIS_PASSWORD}
     volumes:
-      - redis_data:/data
+      - valkey_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
     networks:
       - data
 
+  # monitoring (profile monitoring); the configuration files live in ./monitoring
+  victoriametrics:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/victoria-metrics:v1.157.0
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    mem_limit: ${VICTORIAMETRICS_MEM_LIMIT:-512m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command:
+      - "-storageDataPath=/storage"
+      - "-retentionPeriod=30d"
+      - "-httpListenAddr=:8428"
+      - "-promscrape.config=/etc/vm/scrape.yml"
+    volumes:
+      - ./monitoring/victoriametrics/scrape.yml:/etc/vm/scrape.yml:ro
+      - victoriametrics_data:/storage
+    networks:
+      - internal
+
+  victorialogs:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/victoria-logs:v1.55.0
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    mem_limit: ${VICTORIALOGS_MEM_LIMIT:-512m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command:
+      - "-storageDataPath=/vlogs"
+      - "-retentionPeriod=14d"
+      - "-httpListenAddr=:9428"
+    volumes:
+      - victorialogs_data:/vlogs
+    networks:
+      - internal
+
+  # served under the admin hostname at /grafana/
+  grafana:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/grafana:13.2.7
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    mem_limit: ${GRAFANA_MEM_LIMIT:-256m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      GF_PATHS_PLUGINS: /etc/grafana/plugins
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_SERVER_ROOT_URL: https://${SUPER_ADMIN_DOMAIN}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      # no phone-home
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_ANALYTICS_FEEDBACK_LINKS_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # alert email: ALERT_SMTP_* when set, otherwise the install's SMTP_*
+      GF_SMTP_ENABLED: ${ALERT_SMTP_ENABLED:-false}
+      GF_SMTP_HOST: ${ALERT_SMTP_HOST:-${SMTP_HOST:-}}:${ALERT_SMTP_PORT:-${SMTP_PORT:-587}}
+      GF_SMTP_USER: ${ALERT_SMTP_USER:-${SMTP_USERNAME:-}}
+      GF_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-${SMTP_PASSWORD:-}}
+      GF_SMTP_FROM_ADDRESS: ${MAIL_SENDER_EMAIL}
+      ALERT_EMAIL: ${ALERT_EMAIL:-}
+      # unset: a closed local address, so Grafana only logs the failed pings
+      WATCHDOG_URL: ${WATCHDOG_URL:-http://127.0.0.1:9/watchdog-not-configured}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - ./monitoring/grafana/plugins:/etc/grafana/plugins:ro
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3002}:3000"
+    networks:
+      - internal
+
+  # tails this project's container logs (json-file) into VictoriaLogs; root to read Docker's root-owned log files
+  fluentbit:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/fluent-bit:5.2.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    user: "0:0"
+    read_only: true
+    mem_limit: ${FLUENTBIT_MEM_LIMIT:-96m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command: ["-c", "/fluent-bit/etc/fluent-bit.yaml"]
+    environment:
+      COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-}
+    volumes:
+      - ${DOCKER_ROOT_DIR:-/var/lib/docker}/containers:/var/lib/docker/containers:ro
+      - ./monitoring/fluent-bit:/fluent-bit/etc:ro
+      - fluentbit_state:/state
+    networks:
+      - internal
+
+  node_exporter:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/node-exporter:v1.13.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    pid: host
+    read_only: true
+    mem_limit: ${NODE_EXPORTER_MEM_LIMIT:-48m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command: ["--path.rootfs=/host"]
+    volumes:
+      - /:/host:ro,rslave
+    networks:
+      - internal
+
+  # connects as pp_monitor (pg_monitor only); working_dir /app so DB_CA_CERT=certs/<file> resolves
+  postgres_exporter:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/postgres-exporter:v0.21.1
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    read_only: true
+    working_dir: /app
+    mem_limit: ${POSTGRES_EXPORTER_MEM_LIMIT:-64m}
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      DATA_SOURCE_NAME: postgresql://pp_monitor:${DB_MONITOR_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
+    volumes: *certs
+    networks:
+      - data
+      - internal
+
 volumes:
   postgres_data:
+  valkey_data:
+  # 1.7's Redis data, unused since 1.8.0: update.sh removes it after a healthy switch.
+  # Dropped from this file in the first release after 2027-12-31.
   redis_data:
+  victoriametrics_data:
+  victorialogs_data:
+  grafana_data:
+  fluentbit_state:
 
 networks:
   data:

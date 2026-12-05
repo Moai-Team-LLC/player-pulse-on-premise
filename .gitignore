@@ -10,3 +10,10 @@ initial-admin-password
 certs/
 .idea
 *.override.yml
+backups/
+.update/
+.update_log
+.env.pre-*
+.env_copy_confirmed
+proxy/player-pulse.nginx.conf
+monitoring/grafana/plugins/*/
