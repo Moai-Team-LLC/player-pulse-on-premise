@@ -15,5 +15,6 @@ backups/
 .update_log
 .env.pre-*
 .env_copy_confirmed
+.install_mode
 proxy/player-pulse.nginx.conf
 monitoring/grafana/plugins/*/

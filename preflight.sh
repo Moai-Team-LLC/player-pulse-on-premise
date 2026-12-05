@@ -108,8 +108,11 @@ tcp_reachable() {
 }
 
 # Prints the HTTP status of URL $1, or 000 when it can't be reached.
+#   curl prints 000 itself when it fails, so its exit status is ignored here.
 http_status() {
-  curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null || echo 000
+  local status
+  status="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$1" 2>/dev/null)" || true
+  echo "${status:-000}"
 }
 
 resolve() {
@@ -315,8 +318,15 @@ BIND_ADDRESS="$(env_value BIND_ADDRESS)"
 BIND_ADDRESS="${BIND_ADDRESS:-127.0.0.1}"
 case "$BIND_ADDRESS" in
   127.0.0.1) pass "App ports listen on 127.0.0.1 only — reachable just through your reverse proxy" ;;
-  0.0.0.0) warn "BIND_ADDRESS=0.0.0.0 publishes every app port to the internet, past ufw/firewalld — use 127.0.0.1, or this server's private IP for a reverse proxy on another machine" ;;
-  *) warn "App ports listen on $BIND_ADDRESS — Docker opens them past ufw/firewalld, so make sure only your reverse proxy can reach that address" ;;
+  0.0.0.0|::) warn "BIND_ADDRESS=$BIND_ADDRESS publishes every app port to the internet, past ufw/firewalld — use 127.0.0.1, or this server's private IP for a reverse proxy on another machine" ;;
+  *)
+    # An address from another server (a saved .env) makes every container fail to start.
+    if command -v ip >/dev/null 2>&1 && ! ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$BIND_ADDRESS"; then
+      fail "BIND_ADDRESS=$BIND_ADDRESS is not an address of this server — the containers can't start on it. Set BIND_ADDRESS in ${ENV_FILE} to 127.0.0.1, or to this server's private IP (ip -o addr)"
+    else
+      warn "App ports listen on $BIND_ADDRESS — Docker opens them past ufw/firewalld, so make sure only your reverse proxy can reach that address"
+    fi
+    ;;
 esac
 
 if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then

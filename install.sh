@@ -16,6 +16,7 @@ BUNDLE_VERSION="1.8.0"
 COMPOSE_FILE="docker-compose.on-premise.yml"
 ENV_FILE=".env"
 ENV_CONFIRMED_FILE=".env_copy_confirmed"
+INSTALL_MODE_FILE=".install_mode"   # "dead-server" after an --existing-env copy
 ADMIN_PASSWORD_FILE="initial-admin-password"
 MIN_COMPOSE_VERSION="2.20"
 DB_CA_FILE="certs/db-ca.crt"
@@ -332,6 +333,14 @@ if [ "$RESUME" = true ]; then
   fi
   MODE=resume
 fi
+# Dead-server behaviour (steps 2, 10, 12, 13, 15) also holds when a failed --existing-env run is
+# resumed: the copy step records it in INSTALL_MODE_FILE.
+DEAD_SERVER=false
+if [ "$MODE" = dead-server ]; then
+  DEAD_SERVER=true
+elif [ "$MODE" = resume ] && [ "$(cat "$INSTALL_MODE_FILE" 2>/dev/null || true)" = dead-server ]; then
+  DEAD_SERVER=true
+fi
 if [ -n "$MONITORING" ] && [[ ! "$MONITORING" =~ ^(yes|no)$ ]]; then
   echo "--monitoring must be yes or no, got '${MONITORING}'. Nothing was changed." >&2
   exit 1
@@ -386,6 +395,20 @@ if [ "$MODE" = dead-server ]; then
     echo "available with the restore command (coming)." >&2
     exit 1
   fi
+  # Keys every 1.8 .env has. A file saved before 1.8 lacks them: its server never ran 1.8.
+  missing_keys=()
+  for key in DB_MONITOR_PASSWORD INTEGRATIONS_DOMAIN GRAFANA_ADMIN_PASSWORD; do
+    [ -n "$(env_value "$key" "$EXISTING_ENV")" ] || missing_keys+=("$key")
+  done
+  if [ "${#missing_keys[@]}" -gt 0 ]; then
+    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}. Nothing was changed." >&2
+    echo "--existing-env takes the .env of a server that ran ${BUNDLE_VERSION}. For an older one, add to the saved file:" >&2
+    echo "  DB_MONITOR_PASSWORD and GRAFANA_ADMIN_PASSWORD: KEY=<value from: openssl rand -hex 32>" >&2
+    echo "  INTEGRATIONS_DOMAIN: the integrations hostname (see .env.example)" >&2
+    echo "and remove DB_MAX_CONNS and the adapter profiles (mailgun, voiso, sms-retail, intercom, whatsapp) from COMPOSE_PROFILES." >&2
+    exit 1
+  fi
+  unset missing_keys key
 fi
 
 # ── 1. Prerequisites ──────────────────────────────────────────────────────────
@@ -418,6 +441,12 @@ case "$MODE" in
     )
     ;;
   dead-server) preflight_args+=(--env-file="$EXISTING_ENV") ;;
+  resume)
+    # An offline install has no registry to check; step 6 uses the images already loaded.
+    if [ -z "$OFFLINE_FILE" ] && [ "$(env_value RELEASE_CHECK)" = off ]; then
+      preflight_args+=(--offline)
+    fi
+    ;;
 esac
 
 if ! ./preflight.sh ${preflight_args[@]+"${preflight_args[@]}"}; then
@@ -438,7 +467,9 @@ echo "Prerequisites OK."
 echo
 
 # ── 2. The .env copy confirmation can't be asked without a terminal ──────────
-if [ "$MODE" != dead-server ] && [ "$NON_INTERACTIVE" = true ] && [ "$ENV_COPIED" != true ] && [ ! -f "$ENV_CONFIRMED_FILE" ]; then
+# Only a resumed install counts an existing confirmation: a new one writes a new .env.
+if [ "$DEAD_SERVER" != true ] && [ "$NON_INTERACTIVE" = true ] && [ "$ENV_COPIED" != true ] \
+  && { [ "$MODE" = new ] || [ ! -f "$ENV_CONFIRMED_FILE" ]; }; then
   echo "A run without questions needs --env-copied: the install ends by confirming that .env," >&2
   echo "which holds every key and password, is copied off this server. Nothing was changed." >&2
   echo "Re-run with --env-copied, and copy .env off this server right after the install." >&2
@@ -482,7 +513,18 @@ elif [ "$MODE" = dead-server ]; then
   # ── Dead server: the saved .env, unchanged ──────────────────────────────────
   cp "$EXISTING_ENV" "$ENV_FILE"
   chmod 600 "$ENV_FILE"
+  # Recorded now, so ./install.sh --resume after a later failure keeps dead-server behaviour.
+  echo dead-server > "$INSTALL_MODE_FILE"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "installed from the saved copy (--existing-env)" > "$ENV_CONFIRMED_FILE"
   echo "${ENV_FILE} copied from ${EXISTING_ENV} (readable only by you); no secret was generated or changed."
+  # Docker's data directory is this host's: monitoring reads container logs from it.
+  old_docker_root="$(env_value DOCKER_ROOT_DIR)"
+  new_docker_root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  if [ -n "$new_docker_root" ] && [ "$old_docker_root" != "$new_docker_root" ]; then
+    set_env_key DOCKER_ROOT_DIR "$new_docker_root"
+    echo "DOCKER_ROOT_DIR changed from ${old_docker_root:-<unset>} (the old server's) to ${new_docker_root} (this server's)."
+  fi
+  unset old_docker_root new_docker_root
   echo
 else
   # ── 3. Interactive prompts (skipped if already set via flag) ─────────────────
@@ -960,6 +1002,8 @@ DOCKER_ROOT_DIR=${DOCKER_ROOT_DIR}
 ${RELEASE_CHECK_BLOCK}
 EOF
 
+  # A confirmation (or mode) left by an earlier install is about another .env: the new one must be copied too.
+  rm -f "$ENV_CONFIRMED_FILE" "$INSTALL_MODE_FILE"
   echo ".env written (readable only by you)."
   echo
 fi
@@ -1085,7 +1129,7 @@ if [ -z "$TRUSTED_PROXIES_VALUE" ]; then
   else
     echo "Warning: could not detect the Docker network gateway — set TRUSTED_PROXIES by hand, see the setup guide." >&2
   fi
-elif [ "$MODE" = dead-server ] && [ -n "$GATEWAY" ] && [ "$TRUSTED_PROXIES_VALUE" != "${GATEWAY}/32" ] \
+elif [ "$DEAD_SERVER" = true ] && [ -n "$GATEWAY" ] && [ "$TRUSTED_PROXIES_VALUE" != "${GATEWAY}/32" ] \
   && [[ "$TRUSTED_PROXIES_VALUE" =~ ^(172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.1/32$ ]]; then
   # The old server's Docker gateway: this server's differs.
   set_env_key TRUSTED_PROXIES "${GATEWAY}/32"
@@ -1111,7 +1155,7 @@ echo "All services are healthy."
 # with a new random value. Bootstrap only runs while super_admins is empty, so the empty value
 # is never read. migrate ran with run --rm, so no container keeps the password. A dead-server
 # install changes no secret in .env.
-if [ "$MODE" != dead-server ]; then
+if [ "$DEAD_SERVER" != true ]; then
   BOOTSTRAP_PASSWORD_VALUE="$(env_value BOOTSTRAP_SUPER_ADMIN_PASSWORD)"
   if [ -n "$BOOTSTRAP_PASSWORD_VALUE" ]; then
     if ! { printf '%s\n' "$BOOTSTRAP_PASSWORD_VALUE" > "$ADMIN_PASSWORD_FILE" && chmod 600 "$ADMIN_PASSWORD_FILE"; }; then
@@ -1134,7 +1178,7 @@ fi
 CONFIRMED_HOW=""
 if [ -f "$ENV_CONFIRMED_FILE" ]; then
   CONFIRMED_HOW="kept"
-elif [ "$MODE" = dead-server ]; then
+elif [ "$DEAD_SERVER" = true ]; then
   CONFIRMED_HOW="installed from the saved copy (--existing-env)"
 elif [ "$ENV_COPIED" = true ]; then
   CONFIRMED_HOW="--env-copied"
@@ -1187,7 +1231,7 @@ echo "########################################################################"
 echo "# Installation complete (bundle ${BUNDLE_VERSION})"
 echo "########################################################################"
 echo
-if [ "$MODE" = dead-server ]; then
+if [ "$DEAD_SERVER" = true ]; then
   echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran, or newer."
   echo "The database and files are the existing ones. Point DNS or your reverse proxy at this server."
   echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
@@ -1203,7 +1247,7 @@ echo "  ${BASE_DOMAIN}  CRM: your staff; may be VPN-only"
 echo "  ${INTEGRATIONS_DOMAIN:-<INTEGRATIONS_DOMAIN not set>}  integrations: the Connector API and /webhooks/; public or allow-listed"
 echo "  ${SUPER_ADMIN_DOMAIN}  admin: the super admin panel and Grafana; internal only"
 echo
-if [ "$MODE" != dead-server ]; then
+if [ "$DEAD_SERVER" != true ]; then
   echo "First login, once the reverse proxy is ready: https://${SUPER_ADMIN_DOMAIN}"
   echo "  Email:    ${BOOTSTRAP_SUPER_ADMIN_EMAIL}"
   if [ -f "$ADMIN_PASSWORD_FILE" ]; then
@@ -1233,7 +1277,7 @@ echo "Next steps (details in docs/setup-guide.md):"
 echo "  - Write your nginx config: ./proxy/render-nginx.sh"
 echo "  - Get certificates for the three hostnames (certbot): ${BASE_DOMAIN}, ${INTEGRATIONS_DOMAIN:-<integrations>}, ${SUPER_ADMIN_DOMAIN}"
 echo "  - Turn on a firewall that allows only SSH, 80 and 443 from the internet"
-if [ "$MODE" != dead-server ]; then
+if [ "$DEAD_SERVER" != true ]; then
   echo "  - Create your tenant in the super admin panel (https://${SUPER_ADMIN_DOMAIN})."
   echo "    For a single-tenant install, set its domain to ${BASE_DOMAIN}: no tenant DNS or proxy block"
   echo "    is needed for it; more tenants need their own subdomain."
