@@ -1,0 +1,8 @@
+# Trivy findings we accept for now, read by the mirror-images and weekly-scan workflows (--ignorefile).
+# Every entry carries the reason and an expiry date; after expired_at the finding gates again.
+#
+# vulnerabilities:
+#   - id: CVE-2026-12345
+#     statement: "only reachable through <feature>, which the bundle doesn't use; upstream fix expected in <version>"
+#     expired_at: 2027-01-31
+vulnerabilities: []

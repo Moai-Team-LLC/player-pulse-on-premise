@@ -98,6 +98,41 @@ jobs:
           fi
           echo "compose secrets, networks and hardening OK"
 
+      # Every third-party/<name>:<tag> the compose file pulls is mirrored from a third-party.lock line, and every lock
+      # line is used: otherwise a release names an image the mirror never copied, or the mirror copies a stray one.
+      - name: third-party images match third-party.lock
+        run: |
+          set -euo pipefail
+          compose_refs="$(env -u REGISTRY docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images \
+            | sed -n 's|^.*/\(third-party/[^/]*\)$|\1|p' | sort -u)"
+          failed=0
+          lock_refs=""
+          while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in '' | '#'*) continue ;; esac
+            read -r name source tag extra <<<"$line"
+            if [ -n "${extra:-}" ] || ! [[ "$name" =~ ^[a-z0-9-]+$ && "$source" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ && "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "third-party.lock: '$line' is not '<name> <source ref>@sha256:<digest> <target tag>'"
+              failed=1
+              continue
+            fi
+            lock_refs+="third-party/${name}:${tag}"$'\n'
+          done <third-party.lock
+          lock_refs="$(printf '%s' "$lock_refs" | sort -u)"
+          missing="$(comm -23 <(echo "$compose_refs") <(echo "$lock_refs"))"
+          unused="$(comm -13 <(echo "$compose_refs") <(echo "$lock_refs"))"
+          if [ -n "$missing" ]; then
+            echo "docker-compose.on-premise.yml uses images with no third-party.lock line:"
+            echo "$missing"
+            failed=1
+          fi
+          if [ -n "$unused" ]; then
+            echo "third-party.lock lines no service uses:"
+            echo "$unused"
+            failed=1
+          fi
+          [ "$failed" -eq 0 ]
+          echo "third-party images match third-party.lock ($(echo "$lock_refs" | wc -l | tr -d ' ') images)"
+
       # release.env, install.sh and update.sh name the same version. update.sh must keep the exact line
       # SCRIPT_BUNDLE_VERSION="<v>": the 1.7.0 update.sh hands off to the new one only when it finds it.
       - name: bundle version and release manifest
