@@ -67,10 +67,14 @@ A pre-update dump goes back together with the version it was taken on: the
 `<from>` in its file name. `update.sh` prints these steps itself when an
 update leaves the database between two versions.
 
-1. Stop the app services:
+1. Stop the app services. Use the `stop` line `update.sh` printed: it names
+   the services of the version that is installed, which after a stopped
+   update is still the old one (1.7's services have other names than
+   1.8's). If you don't have that line, this stops every service except the
+   database, whatever the installed version:
 
    ```bash
-   docker compose -f docker-compose.on-premise.yml stop api connector webhooks worker import whatsapp
+   docker compose -f docker-compose.on-premise.yml config --services | grep -vxE 'postgres|migrations|migrate' | xargs docker compose -f docker-compose.on-premise.yml stop
    ```
 
 2. Replace the database with the dump. The database is dropped and created
@@ -282,9 +286,17 @@ A backup you've never restored is a hope. Twice a year, restore into an
       so the copy never contacts a player or pushes anything.
 - [ ] The database restored from your real backups: a PITR restore into a new
       instance, or a disk snapshot / pre-update dump.
-- [ ] The install set up from your saved copy of `.env`
-      (`./install.sh --existing-env=<file>` for an external database), of the
-      same version.
+- [ ] A **copy** of your saved `.env` for the rehearsal, never the original.
+      In the copy only, point `DB_HOST` and `DB_PORT` (and `DB_CA_CERT`) at
+      the restored database, and give the `S3_*` settings a read-only key or
+      a copy of the bucket. The saved `.env` names your production database
+      and bucket: an install started from it unchanged runs its migrations
+      against production and starts a second set of workers on live data.
+- [ ] Check from the VM that the production database is **not** reachable
+      (for example `nc -zv <production DB_HOST> 5432` fails).
+- [ ] The install set up from that copy
+      (`./install.sh --existing-env=<the copy>` for an external database), of
+      the same version.
 - [ ] Log in, open a few players: names and phone numbers show, so the keys
       in the saved `.env` match the data.
 - [ ] Open a few uploaded files (logos, an import report): the bucket is

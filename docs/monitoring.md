@@ -51,6 +51,12 @@ To turn it on later:
    ./proxy/render-nginx.sh
    ```
 
+   Pass the same options as last time (`--tenant-domain=` …), and run the
+   three steps of section 6 after it, `certbot` included. If nginx still runs
+   the config you wrote for 1.7, do
+   [First rendered config on an install updated from 1.7](setup-guide.md#first-rendered-config-on-an-install-updated-from-17)
+   instead.
+
 To turn it off, remove `monitoring` from `COMPOSE_PROFILES`, then remove its
 containers (their data volumes stay, for when you turn it on again):
 

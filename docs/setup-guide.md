@@ -823,12 +823,49 @@ Before then, move your providers to the integrations hostname:
    docker compose -f docker-compose.on-premise.yml up -d
    ```
 
-3. Render and install the nginx config as above (`./proxy/render-nginx.sh`
-   and the three steps).
+3. Render and install the nginx config: the first time on an install
+   updated from 1.7, follow
+   [First rendered config on an install updated from 1.7](#first-rendered-config-on-an-install-updated-from-17)
+   below.
 4. In each provider's dashboard, change the webhook URL to the one the CRM
    now shows: the same path, on the integrations hostname. If the
    integrations hostname is new, also give your game platform the new
    Connector API address.
+
+### First rendered config on an install updated from 1.7
+
+On 1.7 you wrote the nginx config yourself. The first time you replace it
+with the rendered one:
+
+1. Set `INTEGRATIONS_DOMAIN` in `.env` and point its DNS at the server, as
+   in step 1 of [Old webhook URLs](#old-webhook-urls). An update from 1.7
+   leaves it empty, and `render-nginx.sh` refuses to run while it is. Then
+   start the services again
+   (`docker compose -f docker-compose.on-premise.yml up -d`).
+2. Render the config with **every tenant domain your old config served**.
+   Before 1.8.0 each tenant is on a domain of its own (section 9). Pass
+   `--tenant-domain=` for a tenant that keeps its domain, or
+   `--redirect-from=` for one you're moving onto the CRM hostname
+   (section 9, "Moving a single-tenant install onto the main domain"). A
+   domain you leave out is not served, and that tenant's staff can't sign in.
+
+   ```bash
+   ./proxy/render-nginx.sh --tenant-domain=royal.yourcompany.com
+   ```
+
+3. Take the old site file out of nginx, keeping a copy. Otherwise nginx sees
+   the CRM, admin and Connector hostnames twice: it warns about a
+   "conflicting server name", serves only the first block, and certbot may
+   edit the wrong one. nginx keeps serving the old config until the reload
+   in the next step.
+
+   ```bash
+   sudo mv /etc/nginx/conf.d/<your old file>.conf /root/player-pulse-1.7.nginx.conf.bak
+   ```
+
+   (If it's a link in `sites-enabled/`, remove the link instead.)
+4. Run the three steps of [nginx](#nginx) above, `certbot` included: the
+   line the script printed names every hostname, the tenant domains too.
 
 ### `TRUSTED_PROXIES`
 
@@ -1035,7 +1072,8 @@ to move it. To move it onto the CRM hostname:
 1. In the super admin panel, open the tenant and set its custom domain to
    `BASE_DOMAIN`.
 2. Right away, render the nginx config with a redirect from the old tenant
-   domain, and install it:
+   domain (and `--tenant-domain=` for any other tenant that keeps its own
+   domain), and install it with all three steps:
 
    ```bash
    ./proxy/render-nginx.sh --redirect-from=royal.yourcompany.com
@@ -1043,8 +1081,14 @@ to move it. To move it onto the CRM hostname:
    sudo nginx -t && sudo systemctl reload nginx
    ```
 
-3. Run `certbot` for `BASE_DOMAIN` (and the other hostnames) if it has no
-   certificate yet: the line the script printed.
+   If nginx still runs the config you wrote for 1.7, this is its first
+   rendered config: do
+   [First rendered config on an install updated from 1.7](#first-rendered-config-on-an-install-updated-from-17)
+   instead, with the `--redirect-from=` above.
+3. Run the `certbot` line the script printed, every time: the copy in step 2
+   drops the HTTPS lines certbot added, and this line puts them back for
+   every hostname and adds the old tenant domain. Until it runs, every
+   hostname is on plain HTTP.
 4. Tell your staff the new address. They sign in once more there: sign-ins
    belong to a hostname.
 
@@ -1258,7 +1302,9 @@ The update from 1.7.x runs as above. It also:
   `intercom`, `whatsapp`) from `COMPOSE_PROFILES`: every integration now runs
   in the app's own services;
 - sets `WEBHOOKS_PORT` to the old Mailgun port, so your reverse proxy config
-  keeps working (section 6, "Old webhook URLs");
+  keeps working (section 6, "Old webhook URLs"). To move to the rendered
+  nginx config later, see
+  [First rendered config on an install updated from 1.7](#first-rendered-config-on-an-install-updated-from-17);
 - replaces the bundled Redis with Valkey, which starts empty; the old Redis
   data (caches only) is removed after a healthy start;
 - on an external database, asks for the `DB_ADMIN_USER` password, because the
