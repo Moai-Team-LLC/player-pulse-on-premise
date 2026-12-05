@@ -61,7 +61,7 @@ point_at_stubs() {
 }
 
 # A stub answers "200 <name> …" on every path, 502 on /fail502 and 404 on /notfound.
-# The body echoes the upgrade headers it received, for the websocket assertion.
+# The body echoes the upgrade and X-Forwarded-Host headers it received, for the header assertions.
 start_stub() {
   local name="$1"
   cat > "$TMP/stub-$name.conf" <<EOF
@@ -70,7 +70,7 @@ server {
     default_type text/plain;
     location = /fail502 { return 502 "$name fail502\n"; }
     location = /notfound { return 404 "$name notfound\n"; }
-    location / { return 200 "$name upgrade=\$http_upgrade connection=\$http_connection\n"; }
+    location / { return 200 "$name upgrade=\$http_upgrade connection=\$http_connection xfh=\$http_x_forwarded_host\n"; }
 }
 EOF
   # nginx runs as a daemon beside a placeholder PID 1, so stub_down/stub_up stop and start the upstream
@@ -257,10 +257,18 @@ expect_stub crm.test /grafana/ frontend
 
 # Websocket upgrade reaches api with the upgrade headers.
 fetch proxy crm.test /api/v1/ws -H 'Upgrade: websocket' -H 'Connection: Upgrade'
-if [ "$STATUS" = 200 ] && printf '%s' "$BODY" | grep -qi '^api upgrade=websocket connection=upgrade$'; then
+if [ "$STATUS" = 200 ] && printf '%s' "$BODY" | grep -qi '^api upgrade=websocket connection=upgrade xfh=crm\.test$'; then
   pass "crm.test/api/v1/ws with Upgrade: websocket → api with the upgrade headers"
 else
   fail "crm.test/api/v1/ws with Upgrade: websocket → api with the upgrade headers" "got status '$STATUS', body '$BODY'"
+fi
+
+# A client-sent X-Forwarded-Host is overwritten with the requested host, so a CRM request can't pass as admin.
+fetch proxy crm.test /api/v1/x -H 'X-Forwarded-Host: admin.test'
+if [ "$STATUS" = 200 ] && printf '%s' "$BODY" | grep -q '^api .* xfh=crm\.test$'; then
+  pass "crm.test/api/v1/x with X-Forwarded-Host: admin.test → api sees crm.test"
+else
+  fail "crm.test/api/v1/x with X-Forwarded-Host: admin.test → api sees crm.test" "got status '$STATUS', body '$BODY'"
 fi
 
 # ── Retryable 503 on the integrations hostname ───────────────────────────────

@@ -34,6 +34,7 @@ ENV_FILE="$INSTALL_DIR/.env"
 OUTPUT="$PROXY_DIR/player-pulse.nginx.conf"
 TENANT_DOMAINS=()
 REDIRECT_FROM=()
+ARGS="$*"
 
 fail() {
   echo "Error: $1" >&2
@@ -89,6 +90,14 @@ admin_domain="$(host_from_env SUPER_ADMIN_DOMAIN)"
 
 for host in ${TENANT_DOMAINS[@]+"${TENANT_DOMAINS[@]}"} ${REDIRECT_FROM[@]+"${REDIRECT_FROM[@]}"}; do
   valid_host "$host" || fail "'$host' is not a hostname (letters, digits, dots, dashes)." "fix the --tenant-domain / --redirect-from value"
+done
+
+# nginx keeps only the first server block for a repeated hostname and just warns, so refuse it here.
+seen=" "
+for host in "$crm_domain" "$integrations_domain" "$admin_domain" ${TENANT_DOMAINS[@]+"${TENANT_DOMAINS[@]}"} ${REDIRECT_FROM[@]+"${REDIRECT_FROM[@]}"}; do
+  lower="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  [[ "$seen" != *" $lower "* ]] || fail "'$host' is used twice among BASE_DOMAIN, INTEGRATIONS_DOMAIN, SUPER_ADMIN_DOMAIN, --tenant-domain and --redirect-from; nginx would serve only one of them." "give each a distinct hostname, then rerun ./proxy/render-nginx.sh"
+  seen+="$lower "
 done
 
 api_port="$(port_from_env API_PORT 8000)"
@@ -171,9 +180,12 @@ Wrote $OUTPUT
   Admin:        $admin_domain$([ "$monitoring" = true ] && printf ' (with /grafana/)')
   Upstream:     $upstream_host
 
-Next steps on the nginx host:
+Next steps on the nginx host, one right after another (step 1 drops the HTTPS lines certbot added
+on an earlier run, step 3 puts them back):
   1. sudo cp $OUTPUT /etc/nginx/conf.d/player-pulse.conf
   2. sudo nginx -t && sudo systemctl reload nginx
-  3. sudo certbot --nginx --redirect$(for h in $all_hosts ${REDIRECT_FROM[@]+"${REDIRECT_FROM[@]}"}; do printf ' -d %s' "$h"; done)
+  3. sudo certbot --nginx --redirect --keep-until-expiring$(for h in $all_hosts ${REDIRECT_FROM[@]+"${REDIRECT_FROM[@]}"}; do printf ' -d %s' "$h"; done)
 The admin hostname should be internal only: see the allow/deny lines in its server block.
+Keep this command for the next run: hosts not passed again are dropped from the config.
+  ./proxy/render-nginx.sh${ARGS:+ $ARGS}
 EOF
