@@ -530,7 +530,7 @@
                   "type": "prometheus",
                   "uid": "victoriametrics"
                 },
-                "expr": "sum(pg_stat_activity_count) / pg_settings_max_connections > 0.8",
+                "expr": "sum(pg_stat_activity_count) / scalar(max(pg_settings_max_connections)) > 0.8",
                 "instant": true,
                 "range": false,
                 "editorMode": "code",

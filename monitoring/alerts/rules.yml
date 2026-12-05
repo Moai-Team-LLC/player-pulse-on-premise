@@ -106,7 +106,7 @@ groups:
           what_to_do: "An update did not finish: run `docker compose ps` to see the image of each role, then run ./update.sh again or ./update.sh --rollback."
 
       - alert: DBConnectionsHigh
-        expr: sum(pg_stat_activity_count) / pg_settings_max_connections > 0.8
+        expr: sum(pg_stat_activity_count) / scalar(max(pg_settings_max_connections)) > 0.8
         for: 10m
         labels:
           severity: warning
