@@ -5,52 +5,70 @@ install, check and update it. The application itself ships as public, pre-built 
 
 ## What you need
 
-- A Linux server with Docker, Docker Compose 2.20 or newer, curl, openssl and python3
+- A Linux x86_64 server (tested on Ubuntu 22.04 / 24.04, Debian 12, Rocky / AlmaLinux 9) with Docker Engine 24+,
+  Docker Compose 2.20+, curl, openssl, tar and sha256sum
 - Your license key (sent at contract signing)
-- A managed Postgres 17 or newer (DigitalOcean, AWS RDS, Google Cloud SQL, Azure, ...), which keeps your backups.
-  For evaluation only, the bundled Postgres container works too: it has no backups and no high availability
-- Domains for the CRM and the super admin panel, and a reverse proxy with TLS in front of them
+- An external Postgres 17 or newer (managed by your cloud provider, or your own), which keeps your backups. For pilots
+  and evaluation, the bundled Postgres container works too: one copy of the data, on one disk
+- Three hostnames (CRM, integrations, admin) and a reverse proxy with TLS in front of them; an nginx config ships in
+  `proxy/`
 - An S3-compatible bucket for uploaded files, and Mailgun or SMTP for email
 
-Redis runs in a bundled container by default; a managed Redis or Valkey works too. The full list is in
-[Prerequisites](docs/setup-guide.md#2-prerequisites).
+Valkey runs in a bundled container by default; your own Redis 7.2+ or Valkey works too. The full support matrix is
+in the [setup guide](docs/setup-guide.md#2-support-matrix-and-prerequisites); server sizes in
+[Sizing](docs/sizing.md); a pilot within an hour in the [pilot checklist](docs/pilot-checklist.md).
 
 ## Install
 
+Download the release archive and its checksum from the
+[releases page](https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases), check it, extract it into the
+install directory and run the installer:
+
 ```bash
-git clone https://github.com/Moai-Team-LLC/player-pulse-on-premise.git
-cd player-pulse-on-premise
-./preflight.sh           # optional: read-only server checks, install.sh runs them too
+VERSION=1.8.0
+curl -fLO "https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/download/v${VERSION}/player-pulse-${VERSION}.tar.gz"
+curl -fLO "https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/download/v${VERSION}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo mkdir -p /opt/player-pulse && sudo chown "$USER" /opt/player-pulse
+tar -xzf "player-pulse-${VERSION}.tar.gz" --strip-components=1 -C /opt/player-pulse
+cd /opt/player-pulse
 ./install.sh
 ```
 
-`install.sh` asks for your managed database (or the bundled one), then everything else, and stops before changing
-anything if the server isn't ready. Then follow the [setup guide](docs/setup-guide.md) from section 5: post-install
-steps, reverse proxy and firewall.
+`install.sh` checks the server first and stops before changing anything if it isn't ready. Then follow the
+[setup guide](docs/setup-guide.md) from section 5: post-install steps, reverse proxy and firewall. No internet on the
+server? Use the offline bundle: [Distribution](docs/distribution.md#offline-installs-and-updates).
 
 ## Update
 
 ```bash
 ./update.sh --check      # read-only: installed version and the latest release
-./update.sh <version>    # asks you to confirm a database snapshot, then updates
+./update.sh <version>    # takes a restore point, migrates, switches; rolls back by itself if unhealthy
+./update.sh --rollback   # one step back
 ```
 
-See [Updating](docs/setup-guide.md#10-updating). On a bundle older than 1.7.0? Follow
-[Upgrading to 1.7](docs/upgrading-to-1.7.md) once instead.
+See [Updating](docs/setup-guide.md#10-updating). To hear about new versions: GitHub → Watch → Custom → Releases.
+What changed in each version: [CHANGELOG.md](CHANGELOG.md) and the
+[releases](https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases).
 
-What changed in each version: [releases](https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases).
+## What's in the bundle
 
-## What's in this repository
-
-| File                            | What it is                                                      |
-| ------------------------------- | --------------------------------------------------------------- |
-| `docker-compose.on-premise.yml` | The services and the image versions of this bundle              |
-| `install.sh`                    | First-time setup: writes `.env`, creates the database roles     |
-| `update.sh`                     | Moves an installation to another bundle version                 |
-| `preflight.sh`                  | Read-only server checks, also run by `install.sh`               |
-| `postgres/`                     | Database roles and access rules, applied by the scripts above   |
-| `certs/`                        | Created by the scripts: your database and Redis CA certificates |
-| `docs/`                         | Setup guide and the upgrade page for older bundles, EN and RU   |
+| File                            | What it is                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------ |
+| `docker-compose.on-premise.yml` | The services and the image versions of this bundle                             |
+| `.env.example`                  | Every setting, with comments; `install.sh` writes your `.env` from it          |
+| `release.env`                   | The release manifest `update.sh` reads (versions it updates from, stopped migrations) |
+| `install.sh`                    | First-time setup: writes `.env`, creates the database roles, migrates, starts  |
+| `update.sh`                     | Moves an installation to another bundle version, or one step back              |
+| `preflight.sh`                  | Read-only server checks, also run by `install.sh`                              |
+| `postgres/`                     | Database roles and access rules, applied by the scripts above                  |
+| `proxy/`                        | The nginx config for the three hostnames (`render-nginx.sh`), Caddy and Traefik examples |
+| `monitoring/`                   | The monitoring profile: scrape config, Fluent Bit, Grafana dashboards and alert rules |
+| `docs/`                         | [Setup guide](docs/setup-guide.md), [sizing](docs/sizing.md), [pilot checklist](docs/pilot-checklist.md), [backups and restore](docs/backups.md), [monitoring](docs/monitoring.md), [distribution](docs/distribution.md); EN and RU |
+| `THIRD_PARTY.md`                | The open-source images the bundle runs, their licences and sources             |
+| `third-party.lock`              | The exact digests of those images                                              |
+| `CHANGELOG.md`                  | What changed in each version, with the upgrade notes                           |
+| `certs/`                        | Created by the scripts: your database and Redis CA certificates                |
 
 ## Support
 
