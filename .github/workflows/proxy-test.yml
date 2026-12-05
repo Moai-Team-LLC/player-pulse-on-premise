@@ -1,0 +1,21 @@
+name: Proxy test
+
+# Renders the shipped nginx config from a fixture .env and checks, in throwaway nginx containers,
+# that every hostname and path reaches the right upstream (proxy/test/run.sh).
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  nginx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: proxy/test/run.sh
+        run: bash proxy/test/run.sh
