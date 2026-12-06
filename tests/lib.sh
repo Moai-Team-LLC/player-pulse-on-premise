@@ -419,7 +419,7 @@ extract_bundle() {
 }
 
 # The flags of a non-interactive install of this harness, for project $P (monitoring yes|no in $1).
-# --mail-sender is a bare address: grafana refuses "Name <addr>" as GF_SMTP_FROM_ADDRESS and restarts forever.
+# --mail-sender is the documented "Name <addr>" form: install.sh gives grafana the bare address (ALERT_SMTP_FROM).
 # The secret values go in a 0600 file (--secrets-file), never on install.sh's command line.
 install_flags() {
   INSTALL_SECRETS="${PP_TEST_WORK}/${P}.install-secrets"
@@ -432,7 +432,7 @@ install_flags() {
     --domain="$CRM_HOST" --super-admin-domain="$ADMIN_HOST" --integrations-domain="$INT_HOST"
     --secrets-file="$INSTALL_SECRETS"
     --mail-provider=smtp --smtp-host="$GW" --smtp-port=1 --smtp-username=pp-test
-    --mail-sender="noreply@${CRM_HOST}" --super-admin-email="$SUPER_ADMIN_EMAIL"
+    --mail-sender="Player Pulse <noreply@${CRM_HOST}>" --super-admin-email="$SUPER_ADMIN_EMAIL"
     --s3-endpoint="http://${GW}:${S3_PORT}" --s3-region="$S3_REGION" --s3-bucket=pp-test
     --s3-access-key="$S3_ACCESS_KEY"
     --redis=bundled --monitoring="$1" --alert-email="alerts@${CRM_HOST}"

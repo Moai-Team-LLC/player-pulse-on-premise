@@ -557,6 +557,18 @@ step_1_8_0_webhooks_port() {
   say "Set WEBHOOKS_PORT=${mailgun_port} in .env (the old Mailgun adapter port), so your reverse proxy config keeps working."
 }
 
+# Added in 1.8.0, phase pre: Grafana refuses "Name <addr>" as its sender and restarts forever, so an install
+# whose MAIL_SENDER_EMAIL has a display name gets the bare address in ALERT_SMTP_FROM (install.sh does the same).
+step_1_8_0_alert_from() {
+  local sender
+  [ -z "$(env_value ALERT_SMTP_FROM)" ] || return 0
+  sender="$(env_value MAIL_SENDER_EMAIL)"
+  if [[ "$sender" =~ \<([^\<\>]+)\>[[:space:]]*$ ]]; then
+    set_env_value ALERT_SMTP_FROM "${BASH_REMATCH[1]}"
+    say "Set ALERT_SMTP_FROM=${BASH_REMATCH[1]} in .env: Grafana needs the sender as a bare address."
+  fi
+}
+
 # Added in 1.8.0, phase pre (D-66): .env holds the keys without which player data can't be decrypted; it
 # must exist somewhere other than this server.
 step_1_8_0_env_copy() {
@@ -628,6 +640,7 @@ run_pre_steps() {
 
 run_pre_env_steps() {
   step_1_8_0_webhooks_port
+  step_1_8_0_alert_from
 }
 
 run_switch_steps() {

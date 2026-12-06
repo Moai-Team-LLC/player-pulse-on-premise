@@ -527,6 +527,10 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 `--registry` is for a registry mirror of your own: see
 [Distribution](distribution.md#images-and-registry-mirrors).
 
+`--mail-sender` may carry a display name (`"Your Company <noreply@yourcompany.com>"`).
+Grafana's alert email accepts only a bare address, so the installer writes the
+part inside `<...>` to `ALERT_SMTP_FROM` in `.env` and Grafana uses that.
+
 Example, fully non-interactive:
 
 ```bash

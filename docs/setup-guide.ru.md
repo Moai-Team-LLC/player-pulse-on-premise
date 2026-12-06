@@ -543,6 +543,11 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 `--registry` — для вашего собственного зеркала реестра: см.
 [Распространение](distribution.ru.md#образы-и-зеркала-реестра).
 
+В `--mail-sender` можно указать отображаемое имя (`"Your Company <noreply@yourcompany.com>"`).
+Письма-оповещения Grafana принимают только чистый адрес, поэтому установщик
+записывает то, что внутри `<...>`, в `ALERT_SMTP_FROM` в `.env`, и Grafana
+использует его.
+
 Пример полностью неинтерактивного запуска:
 
 ```bash

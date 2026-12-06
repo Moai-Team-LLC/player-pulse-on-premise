@@ -487,7 +487,10 @@ services:
       GF_SMTP_HOST: ${ALERT_SMTP_HOST:-${SMTP_HOST:-}}:${ALERT_SMTP_PORT:-${SMTP_PORT:-587}}
       GF_SMTP_USER: ${ALERT_SMTP_USER:-${SMTP_USERNAME:-}}
       GF_SMTP_PASSWORD: ${ALERT_SMTP_PASSWORD:-${SMTP_PASSWORD:-}}
-      GF_SMTP_FROM_ADDRESS: ${MAIL_SENDER_EMAIL}
+      # Grafana accepts only a bare address here ("Name <addr>" makes it restart forever): install.sh fills
+      # ALERT_SMTP_FROM from the <...> part of the sender; empty falls back to MAIL_SENDER_EMAIL as is
+      GF_SMTP_FROM_ADDRESS: ${ALERT_SMTP_FROM:-${MAIL_SENDER_EMAIL}}
+      GF_SMTP_FROM_NAME: Player Pulse
       # unset: a placeholder, because Grafana refuses to start when the email contact point has no address
       ALERT_EMAIL: ${ALERT_EMAIL:-alerts-not-configured@example.invalid}
       # unset: a closed local address, so Grafana only logs the failed pings
@@ -497,6 +500,13 @@ services:
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
       - ./monitoring/grafana/plugins:/etc/grafana/plugins:ro
+    healthcheck:
+      test:
+        ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:3000/grafana/api/health"]
+      interval: 15s
+      timeout: 6s
+      retries: 6
+      start_period: 60s
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${GRAFANA_PORT:-3002}:3000"
     networks:

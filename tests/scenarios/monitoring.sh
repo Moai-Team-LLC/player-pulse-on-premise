@@ -25,12 +25,12 @@ internal_get() {
   docker run --rm --label "pp-test.project=${P}" --network "${P}_internal" "$CURL_IMAGE" -sS -G "$1" "${@:2}"
 }
 
-step "Grafana health (up to 180 s: grafana has no healthcheck, and its first start migrates its own DB)"
-for _ in $(seq 1 60); do
-  curl -sS "${GRAFANA}/api/health" 2>/dev/null | jq -e '.database == "ok"' >/dev/null 2>&1 && break
-  sleep 3
-done
+step "Grafana health (its healthcheck, and the sender form: the install passed \"Name <addr>\")"
+check "grafana has a healthcheck and is healthy" test "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$(container_of "$P" grafana)")" = "healthy"
 check "/grafana/api/health is ok" bash -c "curl -sS '${GRAFANA}/api/health' | jq -e '.database == \"ok\"'"
+check_eq "ALERT_SMTP_FROM in .env is the bare address" "$(env_value ALERT_SMTP_FROM "${DIR}/.env")" "noreply@${CRM_HOST}"
+check_eq "grafana's GF_SMTP_FROM_ADDRESS is the bare address" \
+  "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(container_of "$P" grafana)" | sed -n 's/^GF_SMTP_FROM_ADDRESS=//p')" "noreply@${CRM_HOST}"
 
 step "alert rules provisioned"
 expected="$( {

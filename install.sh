@@ -247,6 +247,7 @@ ALERT_SMTP_HOST=""
 ALERT_SMTP_PORT=""
 ALERT_SMTP_USER=""
 ALERT_SMTP_PASSWORD=""
+ALERT_SMTP_FROM=""
 OFFLINE_FILE=""
 EXISTING_ENV=""
 SECRETS_FILE=""
@@ -906,6 +907,11 @@ REGISTRY=${REGISTRY}
   fi
   MONITORING_BLOCK=""
   if [ "$MONITORING" = yes ]; then
+    # Grafana refuses "Name <addr>" as its sender and restarts forever: give it the bare address
+    ALERT_SMTP_FROM="$MAIL_SENDER_EMAIL"
+    if [[ "$MAIL_SENDER_EMAIL" =~ \<([^\<\>]+)\>[[:space:]]*$ ]]; then
+      ALERT_SMTP_FROM="${BASH_REMATCH[1]}"
+    fi
     MONITORING_BLOCK="# Grafana at https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin). Alert email: ALERT_SMTP_ENABLED;
 # empty ALERT_SMTP_* reuse SMTP_*. See .env.example.
 GRAFANA_PORT=${GRAFANA_PORT}
@@ -915,6 +921,7 @@ ALERT_SMTP_HOST=${ALERT_SMTP_HOST}
 ALERT_SMTP_PORT=${ALERT_SMTP_PORT}
 ALERT_SMTP_USER=${ALERT_SMTP_USER}
 ALERT_SMTP_PASSWORD=${ALERT_SMTP_PASSWORD}
+ALERT_SMTP_FROM=${ALERT_SMTP_FROM}
 WATCHDOG_URL=${WATCHDOG_URL}
 "
   fi
