@@ -26,6 +26,11 @@ Fluent Bit runs as root: Docker's log files are readable only by root. It
 reads them read-only, with no Linux capabilities, and only this install's
 containers. `docker compose logs` keeps working as before.
 
+`postgres_exporter` connects with the same `DB_SSLMODE` and `DB_CA_CERT` as the
+app. `DB_CA_CERT=system` (the provider's certificate chains to a public CA)
+works there too, but only with `DB_SSLMODE=verify-full`: the exporter refuses
+`sslrootcert=system` with any weaker mode and shows no database metrics.
+
 ## Turning it on or off
 
 **On by default at install.** `install.sh` asks "Turn on monitoring?
