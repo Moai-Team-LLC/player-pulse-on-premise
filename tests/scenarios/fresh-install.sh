@@ -120,4 +120,7 @@ for key in DB_OWNER_PASSWORD DB_APP_PASSWORD DB_WHATSAPP_PASSWORD DB_MONITOR_PAS
 done
 say "ok  no role password in the install output or docker compose logs"
 
+step "no container restarted or OOM-killed, the monitoring ones included (W21)"
+assert_no_restarts "$P"
+
 scenario_end

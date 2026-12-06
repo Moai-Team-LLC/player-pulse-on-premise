@@ -257,6 +257,23 @@ wait_healthy() {
   done
 }
 
+# assert_no_restarts <project>: no container of the project was OOM-killed or restarted by its restart policy.
+# wait_healthy passes a container that has no healthcheck (victoriametrics, victorialogs, fluentbit,
+# node_exporter, postgres_exporter) as soon as it is `running`, which a crash loop is for part of every cycle;
+# this catches the loop afterwards. Call it at the end of a scenario that has no restart on purpose.
+assert_no_restarts() {
+  local p="$1" ids line bad=""
+  ids="$(docker ps -aq --filter "label=com.docker.compose.project=${p}" --filter "label=com.docker.compose.oneoff=False")"
+  [ -n "$ids" ] || fail "no containers in project ${p}"
+  # shellcheck disable=SC2086
+  while read -r line; do
+    set -- $line
+    [ "$2" = "false" ] && [ "$3" = "0" ] || bad="${bad} $1(oom=$2,restarts=$3)"
+  done < <(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.OOMKilled}} {{.RestartCount}}' $ids)
+  [ -z "$bad" ] || fail "containers OOM-killed or restarted:${bad}"
+  say "ok  no container of ${p} was OOM-killed or restarted"
+}
+
 # Runs SQL $2 against the install in directory $1 and prints the result (unaligned, tuples only).
 # Bundled DB: through the project's postgres container. Managed: through $EXT_PG_CONTAINER.
 db_sql() {

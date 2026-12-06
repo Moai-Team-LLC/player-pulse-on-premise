@@ -109,5 +109,7 @@ took=$((SECONDS - t0))
 [[ "$state" == *Alerting* || "$state" == *firing* ]] || fail "ProcessDown didn't fire within 240 s (state: ${state:-none})"
 check "ProcessDown fired within 180 s (took ${took} s)" test "$took" -le 180
 check "grafana not OOM-killed" test "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' "$gid")" = "false 0"
+# every container (victoriametrics, victorialogs, fluentbit and the exporters have no healthcheck): W21
+assert_no_restarts "$P"
 
 scenario_end

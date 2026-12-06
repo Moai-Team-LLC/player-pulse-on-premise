@@ -49,6 +49,7 @@ done
 say "ok  every image of the bundle is loaded"
 check_eq "RELEASE_CHECK in .env" "$(env_value RELEASE_CHECK "${DIR}/.env")" "off"
 check "all containers healthy" wait_healthy "$P" 300
+assert_no_restarts "$P"
 check "no extracted bundle left in the install directory" bash -c "! ls -d '${DIR}'/.offline.* >/dev/null 2>&1"
 
 step "offline install with a REGISTRY mirror: the loaded images get the mirror's names (W15)"
