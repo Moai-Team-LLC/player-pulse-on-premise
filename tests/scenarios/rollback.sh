@@ -23,6 +23,19 @@ rollback_variant() {
   check "1.8.0-test: create tenant pp-test-after" create_tenant pp-test-after
   before="$(db_version "$DIR")"
 
+  if [ "$mode" = live ]; then
+    # W12: an override written for 1.8.0-test's services (webhooks doesn't exist in 1.7.0) is refused before
+    # anything is stopped or changed, not read as "no services to start" halfway through
+    printf 'services:\n  webhooks:\n    environment:\n      PP_TEST_OVERRIDE: "1"\n' >"${DIR}/docker-compose.pp-test.override.yml"
+    if run_update "$DIR" "${PP_TEST_WORK}/${P}.rollback-override.log" --rollback --yes; then
+      fail "--rollback went on with an override that doesn't fit 1.7.0" "${PP_TEST_WORK}/${P}.rollback-override.log"
+    fi
+    check "the message names the override" grep -q "doesn't fit the services of ${LEGACY_VERSION}" "${PP_TEST_WORK}/${P}.rollback-override.log"
+    check_eq ".bundle_version unchanged by the refused rollback" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
+    check "1.8.0-test still healthy" wait_healthy "$P" 60
+    rm -f "${DIR}/docker-compose.pp-test.override.yml"
+  fi
+
   log="${PP_TEST_WORK}/${P}.rollback.log"
   since="$(date +%s)"
   if ! run_update "$DIR" "$log" --rollback --yes; then

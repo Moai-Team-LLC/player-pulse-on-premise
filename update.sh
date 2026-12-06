@@ -971,7 +971,7 @@ rollback_db_down() {
 
 rollback() {
   local last current history_count mode result to from stop_roles stop_from migrate_s restore target
-  local version_line n dirty k db_after="-" roles=() role db_before
+  local version_line n dirty k db_after="-" roles=() role db_before check_out
   current="$(installed_version)"
   ROLLBACK_CURRENT="$current"
   last="$(tail -n1 "$UPDATE_LOG" 2>/dev/null || true)"
@@ -1040,6 +1040,15 @@ rollback() {
     die "The last line of ${UPDATE_LOG} has no stop_from or stop_roles. Nothing was changed; contact support."
   fi
 
+  # An override written for ${current}'s services breaks every compose call of ${target}: with no service list
+  # the rollback would start nothing. Check before anything is stopped.
+  if [ ${#OVERRIDE_ARGS[@]} -gt 0 ] && ! check_out="$(compose_prev --profile '*' config -q 2>&1)"; then
+    err "$check_out"
+    die "Your ${OVERRIDE_ARGS[1]} doesn't fit the services of ${target} (see the error above), so ${target} can't be started with it." \
+      "Move it out of this directory for the rollback (it is added to every compose call), then re-run: ./update.sh --rollback" \
+      "Nothing was changed."
+  fi
+
   say "Rolling back from ${current} to ${target}."
   if [ "$mode" = "stopped" ]; then
     if [ "$stop_roles" = "all" ]; then
@@ -1082,18 +1091,21 @@ rollback() {
 # Removes our images (${REGISTRY}/player-pulse-*, ${REGISTRY}/third-party/*) that neither the current nor the
 # previous compose file uses, and the upstream images of 1.7 when nothing uses them. Never touches other images.
 clean_images() {
-  local keep registry ref
+  local keep keep_prev="" registry ref
   registry="$(env_value REGISTRY)"
   registry="${registry:-$DEFAULT_REGISTRY}"
-  keep="$(
-    compose_cur --profile '*' config --images 2>/dev/null || true
-    if [ -f "${PREVIOUS_DIR}/${COMPOSE_FILE}" ]; then
-      compose_prev --profile '*' config --images 2>/dev/null || true
-    fi
-  )"
-  if [ -z "$keep" ]; then
+  # either listing failing (an override that fits one version only, say) means "remove nothing": the images of
+  # the version that couldn't be listed may be the ones a rollback needs
+  if ! keep="$(compose_cur --profile '*' config --images 2>/dev/null)" || [ -z "$keep" ]; then
     err "Warning: couldn't list the images in use; no image was removed."
     return 0
+  fi
+  if [ -f "${PREVIOUS_DIR}/${COMPOSE_FILE}" ]; then
+    if ! keep_prev="$(compose_prev --profile '*' config --images 2>/dev/null)" || [ -z "$keep_prev" ]; then
+      err "Warning: couldn't list the images of the previous version; no image was removed."
+      return 0
+    fi
+    keep="${keep}"$'\n'"${keep_prev}"
   fi
   while IFS= read -r ref; do
     case "$ref" in
