@@ -43,6 +43,9 @@ BUNDLE_VERSION_FILE=".bundle_version"
 VERSION_HISTORY_FILE=".version_history"
 UPDATE_LOG=".update_log"
 UPDATE_DIR=".update"
+# curl never waits forever on a server that accepts nothing (a firewall that drops packets) or stalls mid-download
+CURL_CONNECT_OPTS=(--connect-timeout 15)
+CURL_DOWNLOAD_OPTS=(--connect-timeout 15 --speed-limit 1024 --speed-time 60)
 # the previous version's files, for --rollback; its .bundle_version names that version. Built in
 # .update/previous.new and swapped in whole, so a stop never leaves it half-written.
 PREVIOUS_DIR=".update/previous"
@@ -773,9 +776,10 @@ run_post_steps() {
 check_for_update() {
   local current latest
   current="$(installed_version)"
-  latest="$(curl -sf "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)"
+  latest="$(curl -sf "${CURL_CONNECT_OPTS[@]}" --max-time 15 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)"
   if [ -z "$latest" ] || ! valid_version "$latest"; then
-    die "Could not reach GitHub to check the latest release. Nothing was changed."
+    die "Could not reach GitHub to check the latest release (gave up after 15 s). Nothing was changed." \
+      "Check that this server may reach api.github.com (firewall, proxy). Without internet, watch the releases from another machine and update with --offline."
   fi
   if [ -z "$current" ]; then
     say "Can't tell which bundle is installed: there is no ${BUNDLE_VERSION_FILE}. The latest release is ${latest}."
@@ -849,8 +853,8 @@ fetch_stage() {
     [ -e "${STAGE}/${archive}" ] || { err "The offline bundle has no ${archive}: it isn't the bundle of ${VERSION}."; return 1; }
   else
     say "Downloading the ${VERSION} release archive..."
-    curl -fsSL --retry 3 -o "${STAGE}/${archive}" "${base}/${archive}" || { err "Download of ${base}/${archive} failed."; return 1; }
-    curl -fsSL --retry 3 -o "${STAGE}/SHA256SUMS" "${base}/SHA256SUMS" || { err "Download of ${base}/SHA256SUMS failed."; return 1; }
+    curl -fsSL --retry 3 "${CURL_DOWNLOAD_OPTS[@]}" -o "${STAGE}/${archive}" "${base}/${archive}" || { err "Download of ${base}/${archive} failed."; return 1; }
+    curl -fsSL --retry 3 "${CURL_DOWNLOAD_OPTS[@]}" -o "${STAGE}/SHA256SUMS" "${base}/SHA256SUMS" || { err "Download of ${base}/SHA256SUMS failed."; return 1; }
   fi
   say "Checking checksums..."
   verify_stage || return 1
@@ -1423,7 +1427,8 @@ update() {
         "Check with: df -h . ; if there is room, download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
     fi
     die "Downloading or checking release v${VERSION} failed. ${state:-Nothing was changed.}" \
-      "Check that v${VERSION} exists at https://github.com/${REPO}/releases, then re-run: ./update.sh ${VERSION}"
+      "Check that v${VERSION} exists at https://github.com/${REPO}/releases and that this server may reach github.com (firewall, proxy), then re-run: ./update.sh ${VERSION}" \
+      "Without internet: download player-pulse-${VERSION}-offline.tar on another machine and run: ./update.sh ${VERSION} --offline <file>"
   fi
 
   # 3. hand-off
