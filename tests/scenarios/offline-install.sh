@@ -15,6 +15,12 @@ step "remove the bundle's images from this Docker"
 extract_bundle "$bundle" "$DIR"
 mapfile -t images < <(cd "$DIR" && env -u REGISTRY docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images | sort -u)
 [ "${#images[@]}" -gt 0 ] || fail "the bundle's compose lists no images"
+# only images the harness made (label pp-test.harness=1): a real image of the same name is never removed
+for img in "${images[@]}"; do
+  docker image inspect "$img" >/dev/null 2>&1 || continue
+  [ "$(docker image inspect -f '{{index .Config.Labels "pp-test.harness"}}' "$img")" = 1 ] \
+    || fail "${img} on this Docker wasn't made by the harness; offline-install removes only the harness's own images (run tests/in-dind.sh, or remove that image first)"
+done
 for img in "${images[@]}"; do
   docker image rm "$img" >/dev/null 2>&1 || true
   if docker image inspect "$img" >/dev/null 2>&1; then

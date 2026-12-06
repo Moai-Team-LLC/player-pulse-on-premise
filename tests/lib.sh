@@ -124,7 +124,7 @@ need_tools() {
 
 # ── Secrets of this run ──────────────────────────────────────────────────────
 # The throwaway licence, the S3 secret and the external DB password live in $BUILD_DIR/secrets.env
-# (0600), made by build-images.sh. They are never printed; scripts get them through flags or .env.
+# (0600), made by build-images.sh. They are never printed; scripts get them through install.sh --secrets-file or .env, never argv.
 load_secrets() {
   [ -f "${BUILD_DIR}/secrets.env" ] || fail "${BUILD_DIR}/secrets.env is missing: run tests/build-images.sh first"
   LICENSE_KEY="$(env_value LICENSE_KEY "${BUILD_DIR}/secrets.env")"
@@ -372,20 +372,21 @@ create_tenant() {
 }
 
 # ── Test services ────────────────────────────────────────────────────────────
-# RustFS on the host network (port $S3_PORT) with a bucket, for project $P. The stack reaches it at the
-# host gateway: install.sh and update.sh run compose without override files, so no extra network.
+# RustFS on the host network with a bucket, for project $P, listening only on the default bridge's gateway
+# ($GW:$S3_PORT, never the host's other interfaces). The stack reaches it there: install.sh and update.sh run
+# compose without override files, so no extra network.
 # The keys go to the containers by name from a one-command environment, never exported into the harness's
 # shell: compose prefers the shell over .env, and install.sh resets its own S3_* variables to "" (an exported
 # empty S3_ACCESS_KEY would then reach every container instead of .env's value).
 start_s3() {
   local status
   RUSTFS_SECRET_KEY="$S3_SECRET_KEY" docker run -d --name "${P}-rustfs" --label "pp-test.project=${P}" --network host \
-    -e RUSTFS_ACCESS_KEY="$S3_ACCESS_KEY" -e RUSTFS_SECRET_KEY -e RUSTFS_ADDRESS=":${S3_PORT}" \
+    -e RUSTFS_ACCESS_KEY="$S3_ACCESS_KEY" -e RUSTFS_SECRET_KEY -e RUSTFS_ADDRESS="${GW}:${S3_PORT}" \
     -e RUSTFS_CONSOLE_ENABLE=false -e RUSTFS_VOLUMES=/data \
     "$RUSTFS_IMAGE" >/dev/null || fail "starting ${RUSTFS_IMAGE} failed"
   for _ in $(seq 1 30); do
     status="$(S3_ACCESS_KEY="$S3_ACCESS_KEY" S3_SECRET_KEY="$S3_SECRET_KEY" docker run --rm --label "pp-test.project=${P}" --network host -e S3_ACCESS_KEY -e S3_SECRET_KEY "$CURL_IMAGE" \
-      sh -c "curl -s -o /dev/null -w '%{http_code}' -X PUT --aws-sigv4 'aws:amz:${S3_REGION}:s3' --user \"\$S3_ACCESS_KEY:\$S3_SECRET_KEY\" http://127.0.0.1:${S3_PORT}/pp-test" 2>/dev/null || true)"
+      sh -c "curl -s -o /dev/null -w '%{http_code}' -X PUT --aws-sigv4 'aws:amz:${S3_REGION}:s3' --user \"\$S3_ACCESS_KEY:\$S3_SECRET_KEY\" http://${GW}:${S3_PORT}/pp-test" 2>/dev/null || true)"
     case "$status" in
       200 | 409) say "S3 bucket pp-test ready on ${GW}:${S3_PORT}"; return 0 ;;
     esac
@@ -419,15 +420,21 @@ extract_bundle() {
 
 # The flags of a non-interactive install of this harness, for project $P (monitoring yes|no in $1).
 # --mail-sender is a bare address: grafana refuses "Name <addr>" as GF_SMTP_FROM_ADDRESS and restarts forever.
+# The secret values go in a 0600 file (--secrets-file), never on install.sh's command line.
 install_flags() {
+  INSTALL_SECRETS="${PP_TEST_WORK}/${P}.install-secrets"
+  (
+    umask 077
+    printf 'LICENSE_KEY=%s\nSMTP_PASSWORD=%s\nS3_SECRET_KEY=%s\n' "$LICENSE_KEY" pp-test-smtp-unreachable "$S3_SECRET_KEY" >"$INSTALL_SECRETS"
+  )
   INSTALL_FLAGS=(
     --non-interactive --env-copied
     --domain="$CRM_HOST" --super-admin-domain="$ADMIN_HOST" --integrations-domain="$INT_HOST"
-    --license="$LICENSE_KEY"
-    --mail-provider=smtp --smtp-host="$GW" --smtp-port=1 --smtp-username=pp-test --smtp-password=pp-test-smtp-unreachable
+    --secrets-file="$INSTALL_SECRETS"
+    --mail-provider=smtp --smtp-host="$GW" --smtp-port=1 --smtp-username=pp-test
     --mail-sender="noreply@${CRM_HOST}" --super-admin-email="$SUPER_ADMIN_EMAIL"
     --s3-endpoint="http://${GW}:${S3_PORT}" --s3-region="$S3_REGION" --s3-bucket=pp-test
-    --s3-access-key="$S3_ACCESS_KEY" --s3-secret-key="$S3_SECRET_KEY"
+    --s3-access-key="$S3_ACCESS_KEY"
     --redis=bundled --monitoring="$1" --alert-email="alerts@${CRM_HOST}"
     --api-port="$API_PORT" --connector-port="$CONNECTOR_PORT" --webhooks-port="$WEBHOOKS_PORT"
     --frontend-port="$FRONTEND_PORT" --superadmin-port="$SUPERADMIN_PORT" --grafana-port="$GRAFANA_PORT"
@@ -640,6 +647,14 @@ legacy_upgrade() {
   (cd "$DIR" && ./update.sh "$TEST_VERSION" --offline "$bundle" --yes --env-copied --non-interactive) >"$UPD_LOG" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
+    # The migrate step runs from update.sh's "Running the database migrations" line to its "Database updated"
+    # line; a fast migrate container can come and go between two `docker ps` polls, so either sign counts.
+    if [ "$MIGRATE_SEEN" = false ] && grep -q 'Running the database migrations' "$UPD_LOG" \
+      && ! grep -q 'Database updated in' "$UPD_LOG"; then
+      RUNNING_DURING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+      API_DURING="$(sa_api GET /api/v1/tenants)"
+      grep -q 'Database updated in' "$UPD_LOG" || MIGRATE_SEEN=true
+    fi
     if [ "$MIGRATE_SEEN" = false ]; then
       for id in $(docker ps -q --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=migrate"); do
         cmd="$(docker inspect -f '{{join .Config.Cmd " "}}' "$id" 2>/dev/null || true)"

@@ -27,6 +27,17 @@ rm -rf "$nocopy" "${nocopy}.log"
 step "install"
 fresh_install live yes
 
+step "no secret on install.sh's command line (--secrets-file)"
+argv=" ${INSTALL_FLAGS[*]} "
+for secret_name in LICENSE_KEY S3_SECRET_KEY SMTP_PASSWORD; do
+  secret_value="$(env_value "$secret_name" "$INSTALL_SECRETS")"
+  [ -n "$secret_value" ] || fail "${INSTALL_SECRETS} has no ${secret_name}"
+  [[ "$argv" != *"$secret_value"* ]] || fail "${secret_name}'s value is on install.sh's command line"
+  [ "$(env_value "$secret_name" "${DIR}/.env")" = "$secret_value" ] || fail "${secret_name} in .env isn't the --secrets-file value"
+done
+unset argv secret_value
+say "ok  the licence and passwords reached .env through --secrets-file only"
+
 step "every service healthy"
 check "all containers healthy" wait_healthy "$P" 300
 

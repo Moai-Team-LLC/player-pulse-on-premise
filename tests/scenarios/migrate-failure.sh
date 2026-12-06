@@ -1,23 +1,19 @@
 #!/usr/bin/env bash
 # migrate-failure (spec 07 §3.5): updates from a fresh 1.8.0-test install to test releases whose `migrate up`
 # exits 1 (an extra migration with invalid SQL, added only in the harness's copy of the backend):
-#   live           1.8.1-badmig: the old version still serves, the message has the re-run line
+#   live           1.8.1-badmig: the old version still serves, the message has the re-run line, and that
+#                  re-run, run as written, gets to the migrations again (no "stopped halfway")
 #   stopped        1.8.1-badmigstop, the bad file declared in MIGRATE_STOP_APP: the CRM stays stopped; the
 #                  printed restore commands, run as written, then update.sh --rollback --yes, bring it back
 #   stopped below  1.8.1-badmigbelow, the bad file numbered below the declared one: the old version is
 #                  serving again, and the message says so
+# No case touches schema_migrations by hand: update.sh itself leaves the database clean after each failure.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 scenario_begin migrate-failure
 
 APP_ROLE_LIST=" api connector webhooks worker import whatsapp "
-
-# The failed test migration ran in one transaction, so nothing of it applied; golang-migrate still marks its
-# version dirty. Test plumbing: put the version back before the next case.
-reset_dirty() {
-  db_sql "$DIR" "UPDATE schema_migrations SET version = ${MIGRATION_TOP}, dirty = false" >/dev/null
-}
 
 assert_serving() {
   check "1.8.0-test healthy" wait_healthy "$P" 300
@@ -39,7 +35,20 @@ fi
 check "the message has the re-run line" grep -q 'Re-run the same command' "$log"
 check "the message says the old version still serves" grep -q 'old version is still serving' "$log"
 assert_serving
-reset_dirty
+check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+
+step "live: the re-run the message asks for"
+log="${PP_TEST_WORK}/${P}.badmig.rerun.log"
+if run_update "$DIR" "$log" 1.8.1-badmig --offline "$(bundle_path badmig)" --yes; then
+  fail "the re-run of an update whose migrations fail exited 0" "$log"
+fi
+if grep -q 'stopped halfway' "$log"; then
+  fail "the re-run stopped on a dirty database instead of retrying the migrations" "$log"
+fi
+check "the re-run got to the migrations again" grep -q 'Running the database migrations' "$log"
+check "the re-run's message says the old version still serves" grep -q 'old version is still serving' "$log"
+assert_serving
+check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
 step "stopped, the bad file declared: 1.8.1-badmigstop"
 log="${PP_TEST_WORK}/${P}.badmigstop.log"
@@ -66,10 +75,13 @@ check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")"
 
 step "stopped, the bad file below the declared one: 1.8.1-badmigbelow"
 log="${PP_TEST_WORK}/${P}.badmigbelow.log"
+running_before="$(running_services "$P" | sort | tr '\n' ' ')"
 if run_update "$DIR" "$log" 1.8.1-badmigbelow --offline "$(bundle_path badmigbelow)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
 grep -q "old version is serving again" "$log" || fail "the message doesn't say the old version is serving again" "$log"
 assert_serving
+check_eq "the services running = before the update" "$(running_services "$P" | sort | tr '\n' ' ')" "$running_before"
+check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
 scenario_end

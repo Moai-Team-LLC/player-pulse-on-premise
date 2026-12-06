@@ -184,7 +184,11 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --existing-env=<path>          Dead server: set up this new server from the saved .env of an
                                  install whose database is an external Postgres. No prompts,
                                  and no secret is generated or changed
-  --env-copied                   Confirms that .env is copied off this server (for runs
+  --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
+                                 instead of their flags, which every user on the server can see
+                                 in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
+                                 SMTP_PASSWORD, S3_SECRET_KEY, REDIS_PASSWORD, ALERT_SMTP_PASSWORD
+  --env-copied                  Confirms that .env is copied off this server (for runs
                                  without questions)
   --non-interactive              Never ask; a missing value stops the install
   --resume                       Reuse an existing .env instead of generating a new one
@@ -245,6 +249,7 @@ ALERT_SMTP_USER=""
 ALERT_SMTP_PASSWORD=""
 OFFLINE_FILE=""
 EXISTING_ENV=""
+SECRETS_FILE=""
 ENV_COPIED=false
 NON_INTERACTIVE=false
 RESUME=false
@@ -301,6 +306,7 @@ for arg in "$@"; do
     --alert-smtp-password=*) ALERT_SMTP_PASSWORD="${arg#*=}" ;;
     --offline=*) OFFLINE_FILE="${arg#*=}" ;;
     --existing-env=*) EXISTING_ENV="${arg#*=}" ;;
+    --secrets-file=*) SECRETS_FILE="${arg#*=}" ;;
     --env-copied) ENV_COPIED=true ;;
     --non-interactive) NON_INTERACTIVE=true ;;
     --resume) RESUME=true ;;
@@ -315,6 +321,38 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+# --secrets-file: the secret values by name from a file only its owner reads, so they never sit on the
+# command line, where every user of the server sees them (ps). A value there replaces its flag's.
+if [ -n "$SECRETS_FILE" ]; then
+  SECRETS_FILE="${SECRETS_FILE/#\~/$HOME}"
+  [[ "$SECRETS_FILE" == /* ]] || SECRETS_FILE="${CALLER_DIR}/${SECRETS_FILE}"
+  if [ ! -f "$SECRETS_FILE" ] || [ ! -r "$SECRETS_FILE" ]; then
+    echo "--secrets-file: ${SECRETS_FILE} isn't a readable file. Nothing was changed." >&2
+    exit 1
+  fi
+  if (( 8#$(stat -c %a "$SECRETS_FILE") & 8#077 )); then
+    echo "--secrets-file: other users can read ${SECRETS_FILE}. Nothing was changed. Run: chmod 600 ${SECRETS_FILE}" >&2
+    exit 1
+  fi
+  secrets_line_no=0
+  while IFS= read -r secrets_line || [ -n "$secrets_line" ]; do
+    secrets_line_no=$(( secrets_line_no + 1 ))
+    secrets_line="${secrets_line%$'\r'}"
+    case "$secrets_line" in
+      '' | '#'*) continue ;;
+      LICENSE_KEY=* | MAILGUN_API_KEY=* | SMTP_PASSWORD=* | S3_SECRET_KEY=* | REDIS_PASSWORD=* | ALERT_SMTP_PASSWORD=*)
+        printf -v "${secrets_line%%=*}" '%s' "${secrets_line#*=}"
+        ;;
+      *)
+        # the line itself may be a secret: never print it
+        echo "--secrets-file: line ${secrets_line_no} of ${SECRETS_FILE} isn't KEY=value with one of the keys in ./install.sh --help. Nothing was changed." >&2
+        exit 1
+        ;;
+    esac
+  done < "$SECRETS_FILE"
+  unset secrets_line secrets_line_no
+fi
 
 # No terminal to ask on: the same as --non-interactive.
 [ -t 0 ] || NON_INTERACTIVE=true

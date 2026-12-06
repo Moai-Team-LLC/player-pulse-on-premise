@@ -31,10 +31,11 @@ chmod 600 "${certs}/server.key"
 pg_tag="$(awk '$1 == "postgres" { print $3 }' "${REPO_DIR}/third-party.lock")"
 EXT_PG_CONTAINER="${P}-extpg"
 
+# host network, but listening only on the bridge gateway the stack uses and on loopback (pg_isready, psql)
 POSTGRES_PASSWORD="$EXT_PG_PASSWORD" docker run -d --name "$EXT_PG_CONTAINER" --label "pp-test.project=${P}" --network host \
   -e POSTGRES_PASSWORD -e POSTGRES_DB=player_pulse -v "${certs}:/certs:ro" --entrypoint sh \
   "${IMAGE_PREFIX}/third-party/postgres:${pg_tag}" -c \
-  'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.crt /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -p '"${EXT_PG_PORT}"' -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' \
+  'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.crt /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -p '"${EXT_PG_PORT}"' -c listen_addresses='"${GW}"',127.0.0.1 -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' \
   >/dev/null
 ready=false
 for _ in $(seq 1 60); do

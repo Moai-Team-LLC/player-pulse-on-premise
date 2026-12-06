@@ -5,8 +5,9 @@
 #   Prints "PASS <name>" or "FAIL <name>" per scenario, the wall time, and ends with "ALL PASS" (exit 0)
 #   or exits 1.
 # Env:
-#   PP_TEST_WORK       reuse this work directory (and its build) instead of a new temp dir; kept afterwards
-#   PP_TEST_SKIP_BUILD 1 = don't build; the work directory must hold a finished build
+#   PP_TEST_WORK       reuse this work directory instead of a new temp dir; kept afterwards. Its images are
+#                      reused while current (same backend commits, licence valid > 1 day); bundles always rebuilt
+#   PP_TEST_SKIP_BUILD 1 = never rebuild the images: stop when the work directory's images aren't current
 #   BACKEND_DIR, BACKEND_REF, BACKEND_LEGACY_REF   see tests/build-images.sh
 set -euo pipefail
 
@@ -15,7 +16,7 @@ SCENARIOS=(fresh-install monitoring offline-install upgrade-from-1.7 rollback au
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '/^set -euo/q; 2,$p' "$0" | sed 's/^# \{0,1\}//'
   echo "Scenarios: ${SCENARIOS[*]}"
 }
 
@@ -86,14 +87,11 @@ EOF
 fi
 
 STARTED="$SECONDS"
-if [ "${PP_TEST_SKIP_BUILD:-0}" = 1 ] || [ -f "${PP_TEST_WORK}/build/done" ]; then
-  [ -f "${PP_TEST_WORK}/build/done" ] || { echo "PP_TEST_SKIP_BUILD=1 but ${PP_TEST_WORK}/build has no finished build" >&2; exit 1; }
-  echo "Using the build in ${PP_TEST_WORK}/build"
-else
-  if ! bash "${HARNESS_DIR}/build-images.sh"; then
-    echo "FAIL build"
-    exit 1
-  fi
+# build-images.sh reuses the images of an earlier build in PP_TEST_WORK only while they are current, and
+# rebuilds the bundles (the scripts under test) every time.
+if ! bash "${HARNESS_DIR}/build-images.sh"; then
+  echo "FAIL build"
+  exit 1
 fi
 
 failed=()

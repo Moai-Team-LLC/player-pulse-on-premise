@@ -15,8 +15,9 @@ tests/in-dind.sh all                 # or one or more scenario names
 `in-dind.sh` starts a privileged `docker:29.8.2-dind` container with its own Docker daemon, mounts this
 repository and the backend checkout read-only, installs the test tools in it, and runs `tests/run.sh` there.
 Your own containers, images and the player-pulse dev stack are never touched. With
-`PP_TEST_DIND_VOLUME=<volume>` the inner Docker's data and the build are kept in that volume, so a re-run skips
-the image builds; remove the volume with `docker volume rm <volume>` when done.
+`PP_TEST_DIND_VOLUME=<volume>` the inner Docker's data and the build are kept in that volume, so a re-run reuses
+the images while they are current (see `PP_TEST_WORK` below); remove the volume with `docker volume rm <volume>`
+when done. The inner daemon listens on its unix socket only, never on TCP.
 
 On a Linux Docker host (the W4 CI runner):
 
@@ -25,7 +26,9 @@ tests/run.sh all
 ```
 
 It needs `docker` (Engine 24+, Compose 2.20+), `git`, `curl`, `jq`, `openssl`, GNU `tar`, `sha256sum`,
-`unzip` and `timeout`, and refuses to tag over a real image of the same name. `in-dind.sh` brings all of it.
+`unzip` and `timeout`. Every image it tags carries the label `pp-test.harness=1`: it refuses to tag over an image
+of the same name without that label, and `offline-install` removes only labelled images. `in-dind.sh` brings all
+of it.
 
 Every scenario prints `PASS <name>` or `FAIL <name>` (with the failing command's output), the run prints its
 wall time and ends with `ALL PASS`, or exits 1.
@@ -35,14 +38,14 @@ wall time and ends with `ALL PASS`, or exits 1.
 | `BACKEND_DIR` | `../player-pulse` | the backend checkout the images are built from |
 | `BACKEND_REF` | `dev` | the backend commit of the `1.8.0-test` image |
 | `BACKEND_LEGACY_REF` | `origin/release/1.6.0` | the commit of the 1.7-era backend image |
-| `PP_TEST_WORK` | a new temp dir | keep the work directory (and the build) here and reuse it |
-| `PP_TEST_SKIP_BUILD` | `0` | `1`: use the build already in `PP_TEST_WORK` |
+| `PP_TEST_WORK` | a new temp dir | keep the work directory here. A re-run reuses its images only while they are current: built from the same `BACKEND_REF` and `BACKEND_LEGACY_REF` commits, a licence valid for more than a day, every backend image still on this Docker; otherwise it rebuilds them. The bundles (`install.sh`, `update.sh`, the compose file from the working tree) are rebuilt on every run |
+| `PP_TEST_SKIP_BUILD` | `0` | `1`: never rebuild the images; stop with the reason when the ones in `PP_TEST_WORK` aren't current |
 
 ## What is built (`build-images.sh`)
 
 - A throwaway licence keypair (`cmd/license keygen`, run in the backend Dockerfile's own `deps` stage) and a
-  30-day licence. Kept in the run's work directory only (0600), never printed, passed to the scripts only as
-  their own flags or `.env`.
+  30-day licence. Kept in the run's work directory only (0600), never printed, passed to the scripts only
+  through `install.sh --secrets-file` (a 0600 file) or `.env`, never on a command line.
 - The backend image from `BACKEND_REF` (`git archive`, no worktree), built with the test public key, tagged
   `…/player-pulse-backend-on-premise:1.8.0-test`.
 - The 1.7-era backend from `BACKEND_LEGACY_REF`, tagged `…:1.6.0`, the tag the 1.7.0 compose runs.
@@ -50,8 +53,9 @@ wall time and ends with `ALL PASS`, or exits 1.
   - `1.8.1-broken` / `-brokenstop`: `player-pulse healthcheck` always fails, plus one valid extra migration;
   - `1.8.1-badmig` / `-badmigstop`: an extra migration with invalid SQL;
   - `1.8.1-badmigbelow`: an invalid migration below a valid one.
-- The public frontend 1.6.0 and super-admin 1.3.0 images, retagged per test version; the third-party images
-  from `third-party.lock` (upstream, by digest) under the names the compose file uses.
+- The public frontend 1.6.0 and super-admin 1.3.0 images per test version, and the third-party images from
+  `third-party.lock` (upstream, by digest) under the names the compose file uses: each a one-line `FROM` build
+  with the harness label, never a bare retag.
 - Test bundles from a copy of the working tree (tracked files, uncommitted edits included) with the versions set:
   - `release/package.sh 1.8.0-test --offline`, the full offline bundle;
   - thin variants whose `images.tar` holds only their own product images, for the stopped-mode and failure
@@ -70,7 +74,7 @@ Test-only images, pinned in `lib.sh` and `in-dind.sh`: `rustfs/rustfs:1.0.7` (S3
 | `upgrade-from-1.7` | A 1.7.0 install (v1.7.0 files, adapters `voiso,mailgun`, a tenant) updated by 1.8's `update.sh 1.8.0-test --offline`. Live, stopped (every app role) and stopped (`connector`): healthy, migrations at the top, the tenant kept, the restore-point dump readable, the `.update_log` line, adapter profiles gone, `WEBHOOKS_PORT` = the old Mailgun port, `redis_data` gone, the old Voiso port answering on `webhooks`, the 1.6.0 image kept. Stopped: exactly the stop list down during the migrate step, and in the `connector` variant the API answering. `MIGRATE_STOP_ROLES="no_such_role"` stops with nothing changed. The hand-off is checked statically (`grep -qx` + `bash -n`) |
 | `rollback` | `update.sh --rollback --yes` right after each upgrade variant: 1.7.0 healthy, its `migrations` not run, `.env` and `.bundle_version` restored; live: the DB version unchanged; stopped: the DB at the stop migration − 1, not dirty, tenants made before and after the update kept; a second rollback refused |
 | `auto-rollback` | An update to a backend that never turns healthy: live rolls back by itself ("rolled back", `.update_log`); stopped doesn't (`mode=stopped result=unhealthy`, both ways back printed), and `--rollback` brings 1.8.0-test back |
-| `migrate-failure` | Spec 07 §3.5: a failing `migrate up` leaves the old version serving (live, with the re-run line); in stopped mode the printed restore commands, run as written, and `--rollback` bring it back; a bad file below the declared one restarts the old version |
+| `migrate-failure` | Spec 07 §3.5: a failing `migrate up` leaves the old version serving and the database clean (live, with the re-run line; that re-run, run as written, retries the migrations); in stopped mode the printed restore commands, run as written, and `--rollback` bring it back; a bad file below the declared one restarts the old version. The harness never edits `schema_migrations` |
 | `dead-server` | An install against an external Postgres with TLS (self-signed CA, `verify-full`), then the project destroyed and set up again with `install.sh --existing-env --env-copied`: healthy, the tenant there, `.env` unchanged apart from `TRUSTED_PROXIES`, the time printed |
 
 ## Cleanup guarantee
@@ -88,12 +92,12 @@ removes the whole dind container and its data volume. Images built by the harnes
   test-only `uname` on `PATH` that answers `x86_64` to `uname -m`; the frontends (amd64-only) run emulated.
 - Super admins always get the email step-up at login. The harness's SMTP host is unreachable on purpose, so
   the one-time code is read from the pending login the API stores in Valkey / Redis.
-- RustFS and the external Postgres run on the host network and are reached at the default bridge's gateway:
-  `install.sh` and `update.sh` run compose without override files, so the stack joins no extra network.
+- RustFS and the external Postgres run on the host network and listen only on the default bridge's gateway
+  (Postgres also on loopback), never on the host's other interfaces: `install.sh` and `update.sh` run compose
+  without override files, so the stack joins no extra network.
 - Not covered here: CI wiring and the OS matrix (W4, Manual VM checks), realistic data volumes (W4), the online
   download path from GitHub (W4, against a real pre-release).
 - Installs use a bare `--mail-sender` address: Grafana refuses `Name <addr>` as `GF_SMTP_FROM_ADDRESS` and
   restarts in a loop (a product issue, recorded in spec 07's notes).
-- Known red: the last `migrate-failure` case (stopped update, bad migration below the declared one). A failed
-  `migrate up` leaves the version dirty, so `update.sh` never takes its "old version is serving again" branch
-  and the CRM stays stopped. The harness reports the bug; a fix belongs in `update.sh`.
+- A `PP_TEST_DIND_VOLUME` made before the harness labelled the images it tags holds unlabelled images under
+  the real names, and the build refuses them: remove that volume once.

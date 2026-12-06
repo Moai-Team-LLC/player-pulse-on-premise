@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Builds what the scenarios need, into $PP_TEST_WORK/build and $PP_TEST_WORK/bundles (run.sh calls it once):
+# Builds what the scenarios need, into $PP_TEST_WORK/build and $PP_TEST_WORK/bundles (run.sh calls it once per
+# run). Steps 1-5 (the images) are reused from an earlier build in the same work directory only while they are
+# current: the same backend commits, a licence valid for more than a day, the images still on this Docker.
+# Step 6 (the bundles, which carry install.sh, update.sh and the compose file) is rebuilt on every run.
 #   1. a throwaway licence keypair (cmd/license keygen) and a 30-day licence signed with it: kept in memory and
 #      in the run's secrets file only, never printed
 #   2. the backend image from $BACKEND_DIR at ${BACKEND_REF:-dev} (git archive, no worktree), tagged
@@ -17,6 +20,7 @@
 # Usage: PP_TEST_WORK=<dir> tests/build-images.sh      (tests/run.sh sets it)
 # Env:   BACKEND_DIR (default ../player-pulse), BACKEND_REF (default dev),
 #        BACKEND_LEGACY_REF (default origin/release/1.6.0)
+#        PP_TEST_SKIP_BUILD=1: never rebuild the images; stop when the earlier build isn't current
 set -euo pipefail
 umask 077
 
@@ -34,6 +38,8 @@ BACKEND_LEGACY_REF="${BACKEND_LEGACY_REF:-origin/release/1.6.0}"
 BACKEND_DIR="$(cd "$BACKEND_DIR" && pwd)"
 git -C "$BACKEND_DIR" rev-parse --verify -q "${BACKEND_REF}^{commit}" >/dev/null || fail "${BACKEND_REF} is not a commit in ${BACKEND_DIR}"
 git -C "$BACKEND_DIR" rev-parse --verify -q "${BACKEND_LEGACY_REF}^{commit}" >/dev/null || fail "${BACKEND_LEGACY_REF} is not a commit in ${BACKEND_DIR} (git fetch origin release/1.6.0)"
+BACKEND_COMMIT="$(git -C "$BACKEND_DIR" rev-parse "${BACKEND_REF}^{commit}")"
+LEGACY_COMMIT="$(git -C "$BACKEND_DIR" rev-parse "${BACKEND_LEGACY_REF}^{commit}")"
 
 mkdir -p "$BUILD_DIR" "$BUNDLE_DIR"
 LOG="${BUILD_DIR}/build.log"
@@ -54,6 +60,39 @@ guard_tag() {
   fi
 }
 
+# label_tag <source ref> <target>: <target> is <source> with the harness label (a one-line FROM build), never a
+# bare retag, so guard_tag and offline-install know it as the harness's own.
+label_tag() {
+  local platform
+  guard_tag "$2"
+  platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$1")"
+  printf 'FROM %s\n' "$1" | b docker build --platform "$platform" --label "$HARNESS_LABEL" -t "$2" -
+}
+
+# images_current: the finished image build in $BUILD_DIR can be reused. Otherwise it sets STALE to why not.
+images_current() {
+  local facts="${BUILD_DIR}/facts.env" expires v
+  STALE=""
+  if [ ! -f "${BUILD_DIR}/done" ] || [ ! -f "$facts" ] || [ ! -f "${BUILD_DIR}/secrets.env" ]; then
+    STALE="no finished image build in ${BUILD_DIR}"
+  elif [ "$(env_value BACKEND_COMMIT "$facts")" != "$BACKEND_COMMIT" ]; then
+    STALE="${BACKEND_REF} is now ${BACKEND_COMMIT:0:12}, the images were built from $(env_value BACKEND_COMMIT "$facts" | cut -c1-12)"
+  elif [ "$(env_value LEGACY_COMMIT "$facts")" != "$LEGACY_COMMIT" ]; then
+    STALE="${BACKEND_LEGACY_REF} moved since the images were built"
+  else
+    expires="$(env_value LICENSE_EXPIRES_EPOCH "$facts")"
+    if ! [[ "$expires" =~ ^[0-9]+$ ]] || ((expires < $(date +%s) + 86400)); then
+      STALE="the test licence expires within a day"
+    fi
+  fi
+  if [ -z "$STALE" ]; then
+    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
+      docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
+    done
+  fi
+  [ -z "$STALE" ]
+}
+
 backend_source() { # <ref> <dir>
   rm -rf "$2"
   mkdir -p "$2"
@@ -71,6 +110,92 @@ add_migration() { # <src dir> <number> <up sql> <down sql>
   printf '%s\n' "$3" >"$1/database/migrations/$2_pp_test_marker_$2.up.sql"
   printf '%s\n' "$4" >"$1/database/migrations/$2_pp_test_marker_$2.down.sql"
 }
+
+# ── 6. test bundles (every run) ──────────────────────────────────────────────
+# tree_for <label> <version> <MIGRATE_STOP_APP> <MIGRATE_STOP_ROLES>: a copy of $TREE that is bundle <version>
+tree_for() {
+  local t="${BUILD_DIR}/tree-$1" v="$2"
+  rm -rf "$t"
+  cp -a "$TREE" "$t"
+  sed -i -E "s/^BUNDLE_VERSION=\"[^\"]*\"$/BUNDLE_VERSION=\"${v}\"/" "$t/install.sh"
+  sed -i -E "s/^SCRIPT_BUNDLE_VERSION=\"[^\"]*\"$/SCRIPT_BUNDLE_VERSION=\"${v}\"/" "$t/update.sh"
+  sed -i -E -e "s/^BUNDLE_VERSION=.*/BUNDLE_VERSION=${v}/" -e "s/^MIGRATE_STOP_APP=.*/MIGRATE_STOP_APP=\"$3\"/" \
+    -e "s/^MIGRATE_STOP_ROLES=.*/MIGRATE_STOP_ROLES=\"$4\"/" "$t/release.env"
+  sed -i -E "s#(/player-pulse-[a-z-]+-on-premise):[0-9][^[:space:]\"]*#\1:${v}#" "$t/docker-compose.on-premise.yml"
+  grep -qx "BUNDLE_VERSION=\"${v}\"" "$t/install.sh" || fail "install.sh has no BUNDLE_VERSION line to set"
+  grep -qx "SCRIPT_BUNDLE_VERSION=\"${v}\"" "$t/update.sh" || fail "update.sh has no SCRIPT_BUNDLE_VERSION line to set"
+  [ "$(grep -c "/player-pulse-[a-z-]*-on-premise:${v}\$" "$t/docker-compose.on-premise.yml")" -ge 3 ] \
+    || fail "docker-compose.on-premise.yml: the product images didn't take the tag ${v}"
+  printf '%s' "$t"
+}
+
+# full_bundle <label> <version> <stop app> <stop roles>: release/package.sh --offline (every image)
+full_bundle() {
+  local t
+  t="$(tree_for "$1" "$2" "$3" "$4")"
+  rm -rf "${BUNDLE_DIR:?}/$1"
+  b bash "$t/release/package.sh" "$2" --offline --out "${BUNDLE_DIR}/$1"
+  say "bundle $1: ${BUNDLE_DIR}/$1/player-pulse-$2-offline.tar"
+}
+
+# thin_bundle <label> <version> <stop app> <stop roles>: the archive from release/package.sh, and an
+# images.tar with only this version's product images (the others are already on this Docker).
+thin_bundle() {
+  local t out stage v="$2"
+  t="$(tree_for "$1" "$2" "$3" "$4")"
+  out="${BUNDLE_DIR}/$1"
+  rm -rf "$out"
+  stage="${BUILD_DIR}/stage-$1"
+  rm -rf "$stage"
+  b bash "$t/release/package.sh" "$v" --out "$stage"
+  b docker save -o "$stage/images.tar" "${BACKEND_REPO}:${v}" "${FRONTEND_REPO}:${v}" "${SUPERADMIN_REPO}:${v}"
+  (cd "$stage" && sha256sum "player-pulse-${v}.tar.gz" images.tar >SHA256SUMS)
+  mkdir -p "$out"
+  (cd "$stage" && tar -cf "${out}/player-pulse-${v}-offline.tar" "player-pulse-${v}.tar.gz" images.tar SHA256SUMS)
+  rm -rf "$stage"
+  say "bundle $1 (thin): ${out}/player-pulse-${v}-offline.tar"
+}
+
+# The bundles from the working tree as it is now (uncommitted edits included, tracked files only), so a
+# re-run always tests the current install.sh, update.sh and compose file. Needs MIGRATION_TOP and STOP_FROM.
+build_bundles() {
+  local extra1=$((MIGRATION_TOP + 1)) extra2=$((MIGRATION_TOP + 2))
+  step "build: test bundles"
+  # A checkout's file modes (0644 / 0755), as on the release runner: the archive carries them, and update.sh
+  # copies files from it with their modes (postgres must read postgres/pg_hba.conf).
+  umask 022
+  TREE="${BUILD_DIR}/tree"
+  rm -rf "$TREE" "${BUNDLE_DIR:?}"/*
+  mkdir -p "$TREE"
+  (cd "$REPO_DIR" && git ls-files -z | tar --null -T - -cf -) | tar -xp -C "$TREE"
+  (cd "$TREE" && git init -q && git add -A)
+
+  full_bundle live "$TEST_VERSION" "" ""
+  thin_bundle stopped-all "$TEST_VERSION" "$STOP_FROM" ""
+  thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
+  thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
+  thin_bundle broken 1.8.1-broken "" ""
+  thin_bundle brokenstop 1.8.1-brokenstop "$extra1" ""
+  thin_bundle badmig 1.8.1-badmig "" ""
+  thin_bundle badmigstop 1.8.1-badmigstop "$extra1" ""
+  thin_bundle badmigbelow 1.8.1-badmigbelow "$extra2" ""
+  rm -rf "$TREE" "${BUILD_DIR}"/tree-*
+  say "build took $((SECONDS - STARTED)) s"
+}
+
+# ── reuse the images, or build them (steps 1-5) ──────────────────────────────
+if images_current; then
+  MIGRATION_TOP="$(env_value MIGRATION_TOP "${BUILD_DIR}/facts.env")"
+  STOP_FROM="$(env_value STOP_FROM "${BUILD_DIR}/facts.env")"
+  step "build: reusing the images in ${BUILD_DIR} (backend ${BACKEND_COMMIT:0:12}, licence valid for more than a day)"
+  build_bundles
+  exit 0
+fi
+if [ "${PP_TEST_SKIP_BUILD:-0}" = 1 ]; then
+  fail "PP_TEST_SKIP_BUILD=1, but the images in ${BUILD_DIR} can't be reused: ${STALE}. Nothing was built. Run again without PP_TEST_SKIP_BUILD to rebuild them."
+fi
+[ ! -f "${BUILD_DIR}/done" ] || say "rebuilding the images: ${STALE}"
+rm -f "${BUILD_DIR}/done"
 
 # ── 1. secrets, backend source, migration facts ─────────────────────────────
 step "build: backend source ${BACKEND_REF} from ${BACKEND_DIR}"
@@ -100,7 +225,8 @@ LICENSE_PUBLIC_KEY="$(awk '/=== PUBLIC KEY/ { getline; print; exit }' <<<"$keys"
 unset keys
 [ -n "$LICENSE_PRIVATE_KEY" ] && [ -n "$LICENSE_PUBLIC_KEY" ] || fail "couldn't read the keypair from license keygen"
 export LICENSE_PRIVATE_KEY
-expires="$(date -u -d "@$(($(date +%s) + 30 * 86400))" +%F)"
+expires_epoch=$(($(date +%s) + 30 * 86400))
+expires="$(date -u -d "@${expires_epoch}" +%F)"
 licence_out="$(go_run -e LICENSE_PRIVATE_KEY pp-test-backend-deps:latest go run ./cmd/license issue --slug pp-test --expires "$expires" 2>>"$LOG")" \
   || fail "license issue failed" "$LOG"
 unset LICENSE_PRIVATE_KEY
@@ -118,7 +244,9 @@ unset LICENSE_KEY
   echo "MIGRATION_TOP=${MIGRATION_TOP}"
   echo "STOP_FROM=${STOP_FROM}"
   echo "BACKEND_REF=${BACKEND_REF}"
-  echo "BACKEND_COMMIT=$(git -C "$BACKEND_DIR" rev-parse --short "$BACKEND_REF")"
+  echo "BACKEND_COMMIT=${BACKEND_COMMIT}"
+  echo "LEGACY_COMMIT=${LEGACY_COMMIT}"
+  echo "LICENSE_EXPIRES_EPOCH=${expires_epoch}"
 } >"${BUILD_DIR}/facts.env"
 say "licence issued (expires ${expires}); kept in ${BUILD_DIR}/secrets.env"
 
@@ -166,6 +294,7 @@ broken_wrap "pp-test-backend-brokenstop-base:latest" "${BACKEND_REPO}:1.8.1-brok
 s="$(variant_source badmig)"
 add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmig" "1.8.1-badmig" "$LICENSE_PUBLIC_KEY"
+guard_tag "${BACKEND_REPO}:1.8.1-badmigstop"
 b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigstop"
 
 s="$(variant_source badmigbelow)"
@@ -179,87 +308,23 @@ step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURC
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"
 for v in "${VARIANT_VERSIONS[@]}"; do
-  b docker tag "$FRONTEND_SOURCE_IMAGE" "${FRONTEND_REPO}:${v}"
-  b docker tag "$SUPERADMIN_SOURCE_IMAGE" "${SUPERADMIN_REPO}:${v}"
+  label_tag "$FRONTEND_SOURCE_IMAGE" "${FRONTEND_REPO}:${v}"
+  label_tag "$SUPERADMIN_SOURCE_IMAGE" "${SUPERADMIN_REPO}:${v}"
 done
 
+# the names a real install runs: label_tag refuses to replace a real image of that name on this Docker
 step "build: third-party images from third-party.lock (upstream, by digest)"
 while read -r name ref tag; do
   case "$name" in '' | '#'*) continue ;; esac
   b docker pull "$ref"
-  b docker tag "$ref" "${IMAGE_PREFIX}/third-party/${name}:${tag}"
+  label_tag "$ref" "${IMAGE_PREFIX}/third-party/${name}:${tag}"
   say "${IMAGE_PREFIX}/third-party/${name}:${tag}"
 done <"${REPO_DIR}/third-party.lock"
 for img in "${LEGACY_UPSTREAM_IMAGES[@]}" "$RUSTFS_IMAGE" "$CURL_IMAGE"; do
   b docker pull "$img"
 done
 
-# ── 6. test bundles ──────────────────────────────────────────────────────────
-step "build: test bundles"
-# A checkout's file modes (0644 / 0755), as on the release runner: the archive carries them, and update.sh
-# copies files from it with their modes (postgres must read postgres/pg_hba.conf).
-umask 022
-TREE="${BUILD_DIR}/tree"
-rm -rf "$TREE"
-mkdir -p "$TREE"
-# the working tree as it is (uncommitted edits included), tracked files only
-(cd "$REPO_DIR" && git ls-files -z | tar --null -T - -cf -) | tar -xp -C "$TREE"
-(cd "$TREE" && git init -q && git add -A)
-
-# tree_for <label> <version> <MIGRATE_STOP_APP> <MIGRATE_STOP_ROLES>: a copy of the tree that is bundle <version>
-tree_for() {
-  local t="${BUILD_DIR}/tree-$1" v="$2"
-  rm -rf "$t"
-  cp -a "$TREE" "$t"
-  sed -i -E "s/^BUNDLE_VERSION=\"[^\"]*\"$/BUNDLE_VERSION=\"${v}\"/" "$t/install.sh"
-  sed -i -E "s/^SCRIPT_BUNDLE_VERSION=\"[^\"]*\"$/SCRIPT_BUNDLE_VERSION=\"${v}\"/" "$t/update.sh"
-  sed -i -E -e "s/^BUNDLE_VERSION=.*/BUNDLE_VERSION=${v}/" -e "s/^MIGRATE_STOP_APP=.*/MIGRATE_STOP_APP=\"$3\"/" \
-    -e "s/^MIGRATE_STOP_ROLES=.*/MIGRATE_STOP_ROLES=\"$4\"/" "$t/release.env"
-  sed -i -E "s#(/player-pulse-[a-z-]+-on-premise):[0-9][^[:space:]\"]*#\1:${v}#" "$t/docker-compose.on-premise.yml"
-  grep -qx "BUNDLE_VERSION=\"${v}\"" "$t/install.sh" || fail "install.sh has no BUNDLE_VERSION line to set"
-  grep -qx "SCRIPT_BUNDLE_VERSION=\"${v}\"" "$t/update.sh" || fail "update.sh has no SCRIPT_BUNDLE_VERSION line to set"
-  [ "$(grep -c "/player-pulse-[a-z-]*-on-premise:${v}\$" "$t/docker-compose.on-premise.yml")" -ge 3 ] \
-    || fail "docker-compose.on-premise.yml: the product images didn't take the tag ${v}"
-  printf '%s' "$t"
-}
-
-# full_bundle <label> <version> <stop app> <stop roles>: release/package.sh --offline (every image)
-full_bundle() {
-  local t
-  t="$(tree_for "$1" "$2" "$3" "$4")"
-  rm -rf "${BUNDLE_DIR:?}/$1"
-  b bash "$t/release/package.sh" "$2" --offline --out "${BUNDLE_DIR}/$1"
-  say "bundle $1: ${BUNDLE_DIR}/$1/player-pulse-$2-offline.tar"
-}
-
-# thin_bundle <label> <version> <stop app> <stop roles>: the archive from release/package.sh, and an
-# images.tar with only this version's product images (the others are already on this Docker).
-thin_bundle() {
-  local t out stage v="$2"
-  t="$(tree_for "$1" "$2" "$3" "$4")"
-  out="${BUNDLE_DIR}/$1"
-  rm -rf "$out"
-  stage="${BUILD_DIR}/stage-$1"
-  rm -rf "$stage"
-  b bash "$t/release/package.sh" "$v" --out "$stage"
-  b docker save -o "$stage/images.tar" "${BACKEND_REPO}:${v}" "${FRONTEND_REPO}:${v}" "${SUPERADMIN_REPO}:${v}"
-  (cd "$stage" && sha256sum "player-pulse-${v}.tar.gz" images.tar >SHA256SUMS)
-  mkdir -p "$out"
-  (cd "$stage" && tar -cf "${out}/player-pulse-${v}-offline.tar" "player-pulse-${v}.tar.gz" images.tar SHA256SUMS)
-  rm -rf "$stage"
-  say "bundle $1 (thin): ${out}/player-pulse-${v}-offline.tar"
-}
-
-full_bundle live "$TEST_VERSION" "" ""
-thin_bundle stopped-all "$TEST_VERSION" "$STOP_FROM" ""
-thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
-thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
-thin_bundle broken 1.8.1-broken "" ""
-thin_bundle brokenstop 1.8.1-brokenstop "$EXTRA1" ""
-thin_bundle badmig 1.8.1-badmig "" ""
-thin_bundle badmigstop 1.8.1-badmigstop "$EXTRA1" ""
-thin_bundle badmigbelow 1.8.1-badmigbelow "$EXTRA2" ""
-rm -rf "${BUILD_DIR}"/tree-* "${BUILD_DIR}"/src-*
-
+rm -rf "${BUILD_DIR}"/src-*
 touch "${BUILD_DIR}/done"
-say "build took $((SECONDS - STARTED)) s"
+
+build_bundles
