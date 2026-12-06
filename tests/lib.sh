@@ -270,6 +270,18 @@ db_sql() {
   fi
 }
 
+# db_role_login <dir> <role> <password key>: succeeds when <role> logs in over TCP (scram-sha-256) with the password
+# the install's .env holds under <password key>. The password reaches psql through the environment, never argv.
+db_role_login() {
+  local dir="$1" role="$2" key="$3" env_file="$1/.env" pg pw
+  [ -z "$(env_value DB_HOST "$env_file")" ] || { echo "db_role_login is for the bundled database" >&2; return 1; }
+  pg="$(container_of "$(basename "$dir")" postgres)"
+  [ -n "$pg" ] || { echo "no postgres container in $(basename "$dir")" >&2; return 1; }
+  pw="$(env_value "$key" "$env_file")"
+  [ -n "$pw" ] || { echo "no ${key} in ${env_file}" >&2; return 1; }
+  PGPASSWORD="$pw" docker exec -e PGPASSWORD "$pg" psql -X -q -tA -h 127.0.0.1 -U "$role" -d "$(env_value DB_NAME "$env_file")" -c 'SELECT 1'
+}
+
 # "<version> <t|f>" of the install's schema_migrations.
 db_version() {
   db_sql "$1" "SELECT version || ' ' || dirty::text FROM schema_migrations" | sed -e 's/ true$/ t/' -e 's/ false$/ f/'
@@ -421,11 +433,13 @@ extract_bundle() {
 # The flags of a non-interactive install of this harness, for project $P (monitoring yes|no in $1).
 # --mail-sender is a bare address: grafana refuses "Name <addr>" as GF_SMTP_FROM_ADDRESS and restarts forever.
 # The secret values go in a 0600 file (--secrets-file), never on install.sh's command line.
+# INSTALL_EXTRA_SECRETS (KEY=value lines, set by a scenario before fresh_install) goes in that file too.
 install_flags() {
   INSTALL_SECRETS="${PP_TEST_WORK}/${P}.install-secrets"
   (
     umask 077
     printf 'LICENSE_KEY=%s\nSMTP_PASSWORD=%s\nS3_SECRET_KEY=%s\n' "$LICENSE_KEY" pp-test-smtp-unreachable "$S3_SECRET_KEY" >"$INSTALL_SECRETS"
+    [ -z "${INSTALL_EXTRA_SECRETS:-}" ] || printf '%s\n' "$INSTALL_EXTRA_SECRETS" >>"$INSTALL_SECRETS"
   )
   INSTALL_FLAGS=(
     --non-interactive --env-copied
