@@ -20,7 +20,9 @@
 #      stopped when the release declares a migration that needs it ("stopped"). The restore point is taken
 #      here: before the migrations, and in stopped mode after the app roles stopped, so it holds every write
 #  11. switches to the new files and starts the new version
-#  12. checks every service is healthy; after a live update, a new version that isn't healthy is rolled back
+#  12. checks every service runs the new version
+#  13. when something isn't healthy: after a live update the previous version is rolled back automatically; after a
+#      stopped update nothing is rolled back and the two ways back are printed
 #  14. records the update, runs the one-time steps and removes images neither version uses
 # Nothing the running version uses changes before step 8.
 set -Eeuo pipefail
