@@ -585,6 +585,12 @@ step_1_8_0_env_copy() {
   say "########################################################################"
   if [ "$ENV_COPIED" = false ]; then
     if ! interactive; then
+      if [ -n "${PP_UPDATE_HANDED_OFF:-}" ]; then
+        # the installed update.sh is the older one that handed over: it rejects --env-copied before it hands off
+        err "Copy .env off this server. The update.sh installed here is ${PP_UPDATE_HANDED_OFF}'s and doesn't know --env-copied,"
+        err "so put this release's script in place first: cp -p ${STAGE}/bundle/update.sh update.sh"
+        die "Then re-run with --env-copied: ./update.sh ${VERSION} --env-copied (plus the flags you used). The running version was not touched."
+      fi
       die "Copy .env off this server, then re-run with --env-copied. The running version was not touched."
     fi
     if ! read -r -p "Type \"copied\" once .env is copied off this server: " answer || [ "$answer" != "copied" ]; then

@@ -1352,6 +1352,32 @@ The update from 1.7.x runs as above. It also:
   roles change (the new `pp_monitor`; see "Preparing a managed database" in
   section 2).
 
+**Flags on the first run.** The `update.sh` installed on a 1.7.x server knows
+only `--yes` and `--non-interactive`. It stops with "Unknown option" on
+`--env-copied`, `--own-snapshot` or `--offline` *before* it hands over to the
+1.8.0 script, and changes nothing. So:
+
+- an interactive first run takes no extra flags: `./update.sh 1.8.0`. The
+  1.8.0 script then asks for the `.env` copy and the restore point (answer
+  `own snapshot` there instead of passing `--own-snapshot`);
+- for a run without questions, or to use `--env-copied`, `--own-snapshot` or
+  `--offline`, put the 1.8.0 `update.sh` in place first, then run it with the
+  flags (this is what "Offline updates" above does for `--offline`):
+
+  ```bash
+  cd /opt/player-pulse
+  curl -fsSLO https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/download/v1.8.0/player-pulse-1.8.0.tar.gz
+  tar -xzf player-pulse-1.8.0.tar.gz --strip-components=1 player-pulse-1.8.0/update.sh
+  ./update.sh 1.8.0 --yes --non-interactive --env-copied
+  ```
+
+  (`/opt/player-pulse` stands for your install directory.) A first run that
+  stops asking for `--env-copied` prints the `cp` command that puts the
+  script in place.
+
+After the update, the 1.8.0 `update.sh` is the installed one, and every flag
+works.
+
 Everyone signs in once more after this update: sessions moved to the
 database. Monitoring stays off on an updated install until you turn it on:
 see [Monitoring](monitoring.md).
