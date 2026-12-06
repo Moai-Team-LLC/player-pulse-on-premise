@@ -64,7 +64,7 @@ pulls="$(docker events --since "$since" --until "$((until_ts + 1))" --filter typ
 check_eq "image pulls during the install with a mirror (docker events)" "$pulls" ""
 check_eq "REGISTRY in .env" "$(env_value REGISTRY "${DIR}/.env")" "$mirror"
 check "all containers healthy" wait_healthy "$P" 300
-check_eq "api runs the mirror's image name" "$(service_image "$P" api)" "${mirror}/player-pulse-backend-on-premise:${TEST_VERSION}"
+check_eq "api runs the mirror's image name" "$(docker inspect -f '{{.Config.Image}}' "$(container_of "$P" api)")" "${mirror}/player-pulse-backend-on-premise:${TEST_VERSION}"
 for img in "${images[@]}"; do
   docker image inspect "${mirror}/${img#"${IMAGE_PREFIX}"/}" >/dev/null 2>&1 || fail "${img} has no tag under ${mirror}"
 done
