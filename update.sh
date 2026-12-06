@@ -687,9 +687,22 @@ run_pre_steps() {
   step_1_8_0_env_copy
 }
 
+# Added in 1.8.0, phase pre: Fluent Bit reads container logs from DOCKER_ROOT_DIR. sync_env would add the
+# default /var/lib/docker, which is an empty directory on a server with another data-root, so the key gets this
+# server's value from docker (install.sh does the same).
+step_1_8_0_docker_root() {
+  local root
+  grep -q '^DOCKER_ROOT_DIR=' .env && return 0
+  root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  [ -n "$root" ] || return 0
+  set_env_value DOCKER_ROOT_DIR "$root"
+  say "Set DOCKER_ROOT_DIR=${root} in .env (Docker's data directory, where Fluent Bit reads the container logs)."
+}
+
 run_pre_env_steps() {
   step_1_8_0_webhooks_port
   step_1_8_0_alert_from
+  step_1_8_0_docker_root
 }
 
 run_switch_steps() {

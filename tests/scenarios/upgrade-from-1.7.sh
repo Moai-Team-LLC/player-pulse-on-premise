@@ -42,6 +42,9 @@ assert_upgraded() {
   say "ok  the .env copy is asked after the new keys are in .env"
   check "DB_MONITOR_PASSWORD was added to .env" test -n "$(env_value DB_MONITOR_PASSWORD "${DIR}/.env")"
   check "GRAFANA_ADMIN_PASSWORD was added to .env" test -n "$(env_value GRAFANA_ADMIN_PASSWORD "${DIR}/.env")"
+  # W28: DOCKER_ROOT_DIR comes from docker, not from .env.example's default
+  check_eq "DOCKER_ROOT_DIR = docker's data directory" "$(env_value DOCKER_ROOT_DIR "${DIR}/.env")" "$(docker info -f '{{.DockerRootDir}}')"
+  check "the output says DOCKER_ROOT_DIR was set" grep -q '^ *Set DOCKER_ROOT_DIR=' "$UPD_LOG"
   check "no stale-copy box after a copy confirmed in this run" test ! -e "${DIR}/.update/env-copy-stale"
   if [ "$own" = own-snapshot ]; then
     check_eq ".update_log: restore (--own-snapshot skips the dump)" "$restore" "own-snapshot"
