@@ -27,6 +27,13 @@ rm -rf "$nocopy" "${nocopy}.log"
 step "install"
 fresh_install live yes
 
+# the archive was extracted under umask 077 (extract_bundle): install.sh must open these to the containers (W16)
+for f in monitoring/victoriametrics/scrape.yml monitoring/grafana/provisioning/alerting/policies.yaml monitoring/fluent-bit/fluent-bit.yaml \
+  proxy/nginx.conf.template postgres/roles.sql; do
+  (( 8#$(stat -c %a "${DIR}/${f}") & 8#004 )) || fail "${f} isn't readable by other users after the install (mode $(stat -c %a "${DIR}/${f}"))"
+done
+say "ok  monitoring/, proxy/ and postgres/ files are readable by the containers"
+
 step "no secret on install.sh's command line (--secrets-file)"
 argv=" ${INSTALL_FLAGS[*]} "
 for secret_name in LICENSE_KEY S3_SECRET_KEY SMTP_PASSWORD; do
@@ -112,5 +119,8 @@ for key in DB_OWNER_PASSWORD DB_APP_PASSWORD DB_WHATSAPP_PASSWORD DB_MONITOR_PAS
   fi
 done
 say "ok  no role password in the install output or docker compose logs"
+
+step "no container restarted or OOM-killed, the monitoring ones included (W21)"
+assert_no_restarts "$P"
 
 scenario_end

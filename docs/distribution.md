@@ -53,6 +53,12 @@ At install, pass `--registry=registry.yourcompany.com/player-pulse`. Empty or
 unset means `ghcr.io/moai-team-llc`. `update.sh` pulls the next version's
 images from the same place, so mirror a new version before updating.
 
+With an **offline bundle** and a `REGISTRY` mirror, `images.tar` still holds
+the images under their `ghcr.io/moai-team-llc/...` names. After loading it,
+`install.sh --offline` and `update.sh --offline` tag every image once more
+with the mirror's name (`docker tag`), so compose finds them and pulls
+nothing. The mirror itself isn't contacted.
+
 ### Third-party images
 
 The bundle runs these open-source images: Postgres, Valkey, VictoriaMetrics,

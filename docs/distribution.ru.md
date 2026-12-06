@@ -56,6 +56,12 @@ REGISTRY=registry.yourcompany.com/player-pulse
 загружает образы следующей версии оттуда же, поэтому отзеркальте новую версию
 до обновления.
 
+С **офлайн-бандлом** и зеркалом `REGISTRY` в `images.tar` образы по-прежнему
+лежат под именами `ghcr.io/moai-team-llc/...`. После загрузки
+`install.sh --offline` и `update.sh --offline` ещё раз помечают каждый образ
+именем зеркала (`docker tag`), поэтому compose находит их и ничего не
+загружает. К самому зеркалу обращений нет.
+
 ### Сторонние образы
 
 Бандл запускает такие open-source образы: Postgres, Valkey, VictoriaMetrics,

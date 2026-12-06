@@ -257,6 +257,23 @@ wait_healthy() {
   done
 }
 
+# assert_no_restarts <project>: no container of the project was OOM-killed or restarted by its restart policy.
+# wait_healthy passes a container that has no healthcheck (victoriametrics, victorialogs, fluentbit,
+# node_exporter, postgres_exporter) as soon as it is `running`, which a crash loop is for part of every cycle;
+# this catches the loop afterwards. Call it at the end of a scenario that has no restart on purpose.
+assert_no_restarts() {
+  local p="$1" ids line bad=""
+  ids="$(docker ps -aq --filter "label=com.docker.compose.project=${p}" --filter "label=com.docker.compose.oneoff=False")"
+  [ -n "$ids" ] || fail "no containers in project ${p}"
+  # shellcheck disable=SC2086
+  while read -r line; do
+    set -- $line
+    [ "$2" = "false" ] && [ "$3" = "0" ] || bad="${bad} $1(oom=$2,restarts=$3)"
+  done < <(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.OOMKilled}} {{.RestartCount}}' $ids)
+  [ -z "$bad" ] || fail "containers OOM-killed or restarted:${bad}"
+  say "ok  no container of ${p} was OOM-killed or restarted"
+}
+
 # Runs SQL $2 against the install in directory $1 and prints the result (unaligned, tuples only).
 # Bundled DB: through the project's postgres container. Managed: through $EXT_PG_CONTAINER.
 db_sql() {
@@ -410,7 +427,9 @@ extract_bundle() {
   tmp="$(mktemp -d "${PP_TEST_WORK}/extract.XXXXXX")"
   archive="$(tar -tf "$tarfile" | grep -E '^player-pulse-.*\.tar\.gz$' | head -n1)"
   tar -xf "$tarfile" -C "$tmp" "$archive"
-  tar -xzf "$tmp/$archive" -C "$tmp"
+  # under umask 077 and without the archive's modes, as a hardened host's admin extracts it (W16): install.sh
+  # must make monitoring/, proxy/ and postgres/ readable for the containers
+  (umask 077 && tar -xzf "$tmp/$archive" -C "$tmp" --no-same-permissions)
   rm -f "${tmp:?}/${archive}"
   # the archive's top directory becomes the install directory (its name is the compose project)
   rm -rf "$dir"
@@ -419,7 +438,7 @@ extract_bundle() {
 }
 
 # The flags of a non-interactive install of this harness, for project $P (monitoring yes|no in $1).
-# --mail-sender is a bare address: grafana refuses "Name <addr>" as GF_SMTP_FROM_ADDRESS and restarts forever.
+# --mail-sender is the documented "Name <addr>" form: install.sh gives grafana the bare address (ALERT_SMTP_FROM).
 # The secret values go in a 0600 file (--secrets-file), never on install.sh's command line.
 install_flags() {
   INSTALL_SECRETS="${PP_TEST_WORK}/${P}.install-secrets"
@@ -432,7 +451,7 @@ install_flags() {
     --domain="$CRM_HOST" --super-admin-domain="$ADMIN_HOST" --integrations-domain="$INT_HOST"
     --secrets-file="$INSTALL_SECRETS"
     --mail-provider=smtp --smtp-host="$GW" --smtp-port=1 --smtp-username=pp-test
-    --mail-sender="noreply@${CRM_HOST}" --super-admin-email="$SUPER_ADMIN_EMAIL"
+    --mail-sender="Player Pulse <noreply@${CRM_HOST}>" --super-admin-email="$SUPER_ADMIN_EMAIL"
     --s3-endpoint="http://${GW}:${S3_PORT}" --s3-region="$S3_REGION" --s3-bucket=pp-test
     --s3-access-key="$S3_ACCESS_KEY"
     --redis=bundled --monitoring="$1" --alert-email="alerts@${CRM_HOST}"

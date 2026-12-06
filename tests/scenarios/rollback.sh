@@ -14,7 +14,7 @@ scenario_begin rollback
 
 # rollback_variant <variant> <bundle label> <live|stopped>
 rollback_variant() {
-  local variant="$1" label="$2" mode="$3" before since started log
+  local variant="$1" label="$2" mode="$3" before since started log hint_cmd
   step "variant ${variant}"
   legacy_upgrade "rollback-${variant}" "$label"
   [ "$UPD_RC" = 0 ] || fail "update.sh exited ${UPD_RC}" "$UPD_LOG"
@@ -22,6 +22,19 @@ rollback_variant() {
   check "1.8.0-test: super admin login" sa_login "$DIR" -env
   check "1.8.0-test: create tenant pp-test-after" create_tenant pp-test-after
   before="$(db_version "$DIR")"
+
+  if [ "$mode" = live ]; then
+    # W12: an override written for 1.8.0-test's services (webhooks doesn't exist in 1.7.0) is refused before
+    # anything is stopped or changed, not read as "no services to start" halfway through
+    printf 'services:\n  webhooks:\n    environment:\n      PP_TEST_OVERRIDE: "1"\n' >"${DIR}/docker-compose.pp-test.override.yml"
+    if run_update "$DIR" "${PP_TEST_WORK}/${P}.rollback-override.log" --rollback --yes; then
+      fail "--rollback went on with an override that doesn't fit 1.7.0" "${PP_TEST_WORK}/${P}.rollback-override.log"
+    fi
+    check "the message names the override" grep -q "doesn't fit the services of ${LEGACY_VERSION}" "${PP_TEST_WORK}/${P}.rollback-override.log"
+    check_eq ".bundle_version unchanged by the refused rollback" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
+    check "1.8.0-test still healthy" wait_healthy "$P" 60
+    rm -f "${DIR}/docker-compose.pp-test.override.yml"
+  fi
 
   log="${PP_TEST_WORK}/${P}.rollback.log"
   since="$(date +%s)"
@@ -34,6 +47,17 @@ rollback_variant() {
     --filter event=start --format '{{index .Actor.Attributes "com.docker.compose.service"}}' | sort -u | tr '\n' ' ')"
   [[ " $started " != *" migrations "* ]] || fail "the rollback ran 1.7.0's migrations service (started: ${started})"
   say "ok  1.7.0's migrations service was not run (started: ${started})"
+  # W08: 1.7.0's compose runs its `migrations` service on a plain `up -d`, which fails on the newer database.
+  # The rollback says so and prints the command that works.
+  check "the rollback warns about a plain up -d" grep -q 'Until you update again' "$log"
+  if pp_compose "$DIR" up -d >"${log}.plainup" 2>&1; then
+    fail "a plain 'docker compose up -d' succeeded on 1.7.0 over the newer database (the warning would be wrong)" "${log}.plainup"
+  fi
+  say "ok  a plain 'docker compose up -d' fails, as the rollback said"
+  hint_cmd="$(sed -nE 's/^  (docker compose .*--no-deps .*)$/\1/p' "$log" | tail -n1)"
+  [ -n "$hint_cmd" ] || fail "the rollback printed no up -d --no-deps command" "$log"
+  (cd "$DIR" && bash -c "$hint_cmd") >"${log}.hintup" 2>&1 || fail "the printed command failed: ${hint_cmd}" "${log}.hintup"
+  check "1.7.0 healthy after the printed command" wait_healthy "$P" 300
   check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
   check_eq ".env restored: adapter profiles back" \
     "$(env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -xE 'voiso|mailgun' | sort | tr '\n' ' ')" "mailgun voiso "

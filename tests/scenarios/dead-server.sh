@@ -78,6 +78,28 @@ done
 rm -rf "$DIR"
 check_eq "no container of the project left" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ""
 
+step "a newer bundle that needs a stop migration is refused, the database untouched (W09)"
+newer="$(bundle_path brokenstop)"
+extract_bundle "$newer" "$DIR"
+mkdir -p "${DIR}/certs"
+cp "${certs}/ca.crt" "${DIR}/${ca_rel}"
+chmod 644 "${DIR}/${ca_rel}"
+log_newer="${PP_TEST_WORK}/${P}.dead-server-newer.log"
+if run_logged "$log_newer" "${DIR}/install.sh" --existing-env="${SAVED}/env" --env-copied --non-interactive --offline="$newer"; then
+  fail "install.sh --existing-env installed a bundle newer than the database" "$log_newer"
+fi
+check "the message says to install the old version first" grep -q 'Install the version the old server ran' "$log_newer"
+check_eq "the database is untouched" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+for kind in container network; do
+  case "$kind" in
+    container) ids="$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ;;
+    network) ids="$(docker network ls -q --filter "label=com.docker.compose.project=${P}")" ;;
+  esac
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || if [ "$kind" = container ]; then docker rm -f -v $ids >/dev/null; else docker network rm $ids >/dev/null; fi
+done
+rm -rf "$DIR"
+
 step "install.sh --existing-env on the new server"
 extract_bundle "$bundle" "$DIR"
 mkdir -p "${DIR}/certs"
@@ -93,5 +115,20 @@ check "the elapsed time is printed" grep -qE '^Took [0-9]+m [0-9]+s\.$' "$log"
 changed="$(diff <(grep -v '^TRUSTED_PROXIES=' "${SAVED}/env") <(grep -v '^TRUSTED_PROXIES=' "${DIR}/.env") | grep -E '^[<>]' | cut -c3- | cut -d= -f1 | sort -u | tr '\n' ' ' || true)"
 check_eq "keys of .env changed against the saved copy (TRUSTED_PROXIES aside)" "$changed" ""
 check "super admin login on the new server" sa_login "$DIR" "${SAVED}/initial-admin-password"
+
+# An update on a managed database writes no dump: rotate_dumps found nothing and used to end the update with
+# exit 1 (W02), after the new version was already running.
+step "update.sh on the external Postgres (no dump, a PITR time)"
+export PGPASSWORD="$EXT_PG_PASSWORD"
+log="${PP_TEST_WORK}/${P}.managed-update.log"
+run_update "$DIR" "$log" 1.8.1-next --offline "$(bundle_path next)" --yes || fail "update.sh on a managed database failed (exit code != 0)" "$log"
+unset PGPASSWORD
+check "the update ran to its end" grep -q 'Update to 1.8.1-next complete' "$log"
+check "no dump was written" test -z "$(ls "${DIR}/backups" 2>/dev/null || true)"
+pitr="$(log_field "$(last_update_log_line "$DIR")" restore)"
+[[ "$pitr" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+Z$ ]] || fail ".update_log: restore is '${pitr}', not a UTC time" "$log"
+say "ok  the PITR time is in .update_log (${pitr})"
+check "1.8.1-next healthy" wait_healthy "$P" 300
+check_eq "api runs 1.8.1-next" "$(service_image "$P" api)" "${BACKEND_REPO}:1.8.1-next"
 
 scenario_end

@@ -531,6 +531,10 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --existing-env=<path>          Dead server: set up this new server from the saved .env of an
                                  install whose database is an external Postgres. No prompts,
                                  and no secret is generated or changed
+  --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
+                                 instead of their flags, which every user on the server can see
+                                 in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
+                                 SMTP_PASSWORD, S3_SECRET_KEY, REDIS_PASSWORD, ALERT_SMTP_PASSWORD
   --env-copied                   Confirms that .env is copied off this server (for runs
                                  without questions)
   --non-interactive              Never ask; a missing value stops the install
@@ -543,17 +547,30 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 `--registry` — для вашего собственного зеркала реестра: см.
 [Распространение](distribution.ru.md#образы-и-зеркала-реестра).
 
-Пример полностью неинтерактивного запуска:
+В `--mail-sender` можно указать отображаемое имя (`"Your Company <noreply@yourcompany.com>"`).
+Письма-оповещения Grafana принимают только чистый адрес, поэтому установщик
+записывает то, что внутри `<...>`, в `ALERT_SMTP_FROM` в `.env`, и Grafana
+использует его.
+
+Пример полностью неинтерактивного запуска. Секреты лежат в файле, который
+читаете только вы, а не в командной строке (значение флага видно в `ps` всем
+пользователям сервера, пока работает установщик, и остаётся в истории
+оболочки и в логах CI):
 
 ```bash
-./install.sh --non-interactive --env-copied \
+(umask 077; cat > ./install-secrets) <<'EOF'
+LICENSE_KEY=<your-license>
+SMTP_PASSWORD=...
+S3_SECRET_KEY=...
+EOF
+./install.sh --non-interactive --env-copied --secrets-file=./install-secrets \
   --domain=crm.yourcompany.com --integrations-domain=int.yourcompany.com \
   --super-admin-domain=admin.yourcompany.com \
-  --license=<your-license> --mail-provider=smtp --smtp-host=... --smtp-port=587 \
-  --smtp-username=... --smtp-password=... --mail-sender="Your Company <noreply@yourcompany.com>" \
+  --mail-provider=smtp --smtp-host=... --smtp-port=587 \
+  --smtp-username=... --mail-sender="Your Company <noreply@yourcompany.com>" \
   --super-admin-email=you@yourcompany.com \
   --s3-endpoint=https://fra1.digitaloceanspaces.com --s3-region=fra1 --s3-bucket=player-pulse-files \
-  --s3-access-key=... --s3-secret-key=... \
+  --s3-access-key=... \
   --database=managed --db-host=... --db-port=25060 --db-name=player_pulse \
   --db-admin-user=doadmin --db-ca-cert=./ca-certificate.crt --redis=bundled \
   --monitoring=yes --alert-email=ops@yourcompany.com
@@ -574,9 +591,13 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 read -rs PGPASSWORD && export PGPASSWORD
 ```
 
-Значения, переданные флагами, попадают в историю командной оболочки. Если на
-вашем сервере это важно, не передавайте секретные флаги и вводите эти
-значения в ответ на вопросы.
+Секретные флаги (`--license`, `--smtp-password`, `--mailgun-api-key`,
+`--s3-secret-key`, `--redis-password`, `--alert-smtp-password`) работают, но
+их значения видны в `ps` всем локальным пользователям, пока работает
+установщик, и попадают в историю оболочки. Используйте `--secrets-file`: он
+берёт те же значения из файла (режим 0600, по одной строке `KEY=value`), или
+не передавайте их в интерактивном запуске и вводите в ответ на вопросы.
+Удалите файл с секретами, когда установка закончится.
 
 ### Офлайн-установка
 
@@ -628,8 +649,13 @@ cd /opt/player-pulse
 существующие: вопросов нет, и ни один секрет не генерируется и не меняется.
 
 1. Подготовьте новый сервер, как в разделах 2 и 3, с **той же версией**, что
-   работала на старом сервере, или с более новой. Разрешите IP нового сервера
-   в файрволе базы данных и провайдера Redis.
+   работала на старом сервере. Чтобы перейти на более новую версию, сначала
+   установите эту же версию, затем запустите `./update.sh <version>`:
+   обновление делает точку восстановления или спрашивает про ваше
+   восстановление на момент времени, а этот установщик — нет. (Он отказывается
+   ставить сборку, чьи миграции базы данных требуют остановки приложения, на
+   базе, где их ещё не было.) Разрешите IP нового сервера в файрволе базы
+   данных и провайдера Redis.
 2. Скопируйте сохранённый `.env` на новый сервер (например, в
    `/root/saved.env`, доступный для чтения только вам), а файлы сертификатов
    CA, которые в нём указаны, — в `certs/` распакованной папки:
@@ -787,6 +813,19 @@ sudo certbot --nginx --redirect --keep-until-expiring -d crm.yourcompany.com -d 
     allow 10.0.0.0/8;
     deny all;
 ```
+
+**Это ограничивает панель админки, но не API супер-админа.** Список
+разрешённых адресов защищает только имя хоста админки. Имя хоста CRM
+(`BASE_DOMAIN`) проксирует весь `/api/v1`, и в этой версии супер-админ всё
+ещё может войти и пользоваться API через него, если ни у одного арендатора нет
+этого домена (установка с несколькими арендаторами или свежая установка, пока
+домен первого арендатора не стал `BASE_DOMAIN`). С нового места входа по-прежнему
+нужен код подтверждения из письма, но сетевое ограничение не действует. Если
+имя хоста CRM доступно оттуда, откуда имя хоста админки недоступно, считайте
+пароль супер-админа и почтовый ящик с кодом подтверждения доступными для этих
+адресов и задайте надёжный уникальный пароль. В одном из следующих релизов вход
+и токены супер-админа будут отклоняться на любом имени хоста, кроме
+`SUPER_ADMIN_DOMAIN`.
 
 Когда HTTPS заработает, можно также раскомментировать строку
 `Strict-Transport-Security` в каждом блоке `server`.
@@ -1193,6 +1232,15 @@ docker compose -f docker-compose.on-premise.yml exec postgres psql -U player_pul
 команду выполнить дальше. Повторный запуск того же `./update.sh <version>`
 продолжает прерванное обновление.
 
+**Запускайте его внутри `tmux` или `screen`.** Миграция может идти много
+минут, а оборвавшаяся сессия SSH иначе завершила бы запуск посреди
+обновления. Скрипт игнорирует разрыв связи, пока идёт сама миграция, но не на
+остальных шагах. Всё, что печатает запуск, дополнительно пишется в
+`.update/update-<время UTC>.log` (хранятся 10 последних), и каждое сообщение
+об ошибке называет этот файл. Одновременно работает только один `update.sh`:
+второй отклоняется, пока первый держит `.update/lock` или пока ещё работает
+контейнер миграции.
+
 ### Обновления без остановки и с остановкой
 
 - **Без остановки (большинство обновлений):** миграции выполняются, пока CRM
@@ -1286,6 +1334,22 @@ Upgrade notes релиза: там сказано, останавливает л
 Второй `--rollback` подряд не выполняется: обновитесь снова, затем
 откатывайтесь.
 
+**После отката на 1.7.x не запускайте простой `docker compose up -d`.**
+Compose-файл 1.7 запускает сервис `migrations` раньше сервисов приложения, а
+на более новой базе данных этот сервис завершается ошибкой ("no migration
+found for version N"), и ничего не стартует. То же верно, если обновление
+не удалось и 1.7.x продолжает работать на базе, где уже есть часть новых
+миграций. `update.sh` выводит команду, которая работает; ею же пользуется
+сам откат:
+
+```bash
+docker compose -f docker-compose.on-premise.yml up -d --no-deps --wait --remove-orphans <services>
+```
+
+(`<services>` — все сервисы compose-файла 1.7, кроме `migrations`; сообщение
+называет их.) Пользуйтесь ею после каждого изменения `.env`, пока не
+обновитесь снова.
+
 ### Прыжки через версии
 
 Каждый релиз указывает самую старую версию, с которой он обновляет напрямую
@@ -1357,6 +1421,33 @@ cd /opt/player-pulse
 - для внешней базы данных спрашивает пароль `DB_ADMIN_USER`, потому что роли
   меняются (новая роль `pp_monitor`; см. «Подготовку управляемой базы данных»
   в разделе 2).
+
+**Флаги при первом запуске.** `update.sh`, установленный на сервере с 1.7.x,
+знает только `--yes` и `--non-interactive`. На `--env-copied`, `--own-snapshot`
+или `--offline` он останавливается с "Unknown option" *до* передачи управления
+скрипту 1.8.0 и ничего не меняет. Поэтому:
+
+- интерактивный первый запуск идёт без дополнительных флагов:
+  `./update.sh 1.8.0`. Скрипт 1.8.0 затем спросит про копию `.env` и точку
+  восстановления (вместо `--own-snapshot` ответьте там `own snapshot`);
+- для запуска без вопросов или чтобы использовать `--env-copied`,
+  `--own-snapshot` или `--offline`, сначала положите на место `update.sh` из
+  1.8.0, затем запускайте его с флагами (так для `--offline` делает раздел
+  «Офлайн-обновления» выше):
+
+  ```bash
+  cd /opt/player-pulse
+  curl -fsSLO https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/download/v1.8.0/player-pulse-1.8.0.tar.gz
+  tar -xzf player-pulse-1.8.0.tar.gz --strip-components=1 player-pulse-1.8.0/update.sh
+  ./update.sh 1.8.0 --yes --non-interactive --env-copied
+  ```
+
+  (`/opt/player-pulse` — ваш каталог установки.) Первый запуск, который
+  остановился с просьбой про `--env-copied`, выводит команду `cp`, которая
+  кладёт скрипт на место.
+
+После обновления установленным становится `update.sh` версии 1.8.0, и работают
+все флаги.
 
 После этого обновления всем нужно войти ещё раз: сессии переехали в базу
 данных. На обновлённой установке мониторинг остаётся выключенным, пока вы его

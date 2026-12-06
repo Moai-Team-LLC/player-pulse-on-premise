@@ -15,9 +15,10 @@
 #   6. adds new keys to .env (a copy is kept as .env.pre-<version>)
 #   7. pulls (or loads) the new images while the old version keeps serving, and reads the database version
 #   8. updates the database roles
-#   9. takes a restore point (bundled database: a pg_dump into backups/)
+#   9. asks about the restore point (managed database: PITR or a snapshot; bundled: your own snapshot or the dump)
 #  10. runs the database migrations as their own step: while the old version serves ("live"), or with the app
-#      stopped when the release declares a migration that needs it ("stopped")
+#      stopped when the release declares a migration that needs it ("stopped"). The restore point is taken
+#      here: before the migrations, and in stopped mode after the app roles stopped, so it holds every write
 #  11. switches to the new files and starts the new version
 #  12. checks every service is healthy; after a live update, a new version that isn't healthy is rolled back
 #  14. records the update, runs the one-time steps and removes images neither version uses
@@ -53,6 +54,9 @@ INSTALLED_POSTGRES_DIR=".update/installed-postgres"
 ROLES_COMPOSE_FILE=".update-roles-compose.yml"
 BACKUP_DIR="backups"
 ENV_COPY_FILE=".env_copy_confirmed"
+# written when sync_env generates a new secret: the .env copy kept off this server doesn't have it yet. Removed
+# once the admin confirms a copy (step_1_8_0_env_copy) or has been told at the end of the update.
+ENV_STALE_FILE=".update/env-copy-stale"
 ADMIN_PASSWORD_FILE="initial-admin-password"
 
 GUIDE_PROXY="docs/setup-guide.md, section \"Setting Up Your Reverse Proxy\""
@@ -75,6 +79,11 @@ MODE="update"
 PROJECT=""
 STAGE=""
 RESTORE_POINT=""
+# the log of this run (start_run_log) and the tee process that writes it
+RUN_LOG=""
+TEE_PID=""
+# MIGRATE_SINGLE_TX of the release being installed (space-separated migration numbers), read in step 4
+SINGLE_TX_MIGRATIONS=""
 # what a stop at this point leaves behind (phase_message): the phase, the installed version, the stopped roles
 PHASE=""
 UPD_FROM=""
@@ -106,6 +115,7 @@ say() { printf '%s\n' "$@"; }
 err() { printf '%s\n' "$@" >&2; }
 die() {
   err "$@"
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
   exit 1
 }
 
@@ -313,12 +323,20 @@ db_version() {
 }
 
 # A failed migration leaves its version $1 marked dirty, and every later run of this script stops on that mark.
-# Postgres runs a migration file's statements in one implicit transaction, so the failed file left nothing
-# behind: mark the version before it clean again (what the backend's own `migrate force-up` does), and a re-run
-# retries that migration. Only for a migration of this update: $1 above the version before it ($2).
+# Only a file the release declares single-transaction (MIGRATE_SINGLE_TX in release.env: no COMMIT, no
+# CONCURRENTLY, nothing else Postgres can't roll back) left nothing behind, because Postgres rolled the whole
+# file back. For those, mark the version before it clean again and a re-run retries that migration. Any other
+# file may have left a half-applied state (an invalid index from CREATE INDEX CONCURRENTLY, the part before an
+# explicit COMMIT), so its dirty mark stays and a person looks. Only for a migration of this update: $1 above
+# the version before it ($2).
 mark_failed_migration_clean() {
   local n="$1" before="$2"
   if ! [[ "$before" =~ ^[0-9]+$ ]] || (( n <= before )); then
+    return 1
+  fi
+  if [[ " ${SINGLE_TX_MIGRATIONS} " != *" ${n} "* ]]; then
+    err "Migration ${n} isn't declared single-transaction by ${VERSION}: it may have left a partial change"
+    err "(for example an invalid index), so the database is not marked clean automatically."
     return 1
   fi
   say "Migration ${n} failed and was not applied; marking the database back at version $(( n - 1 ))..."
@@ -440,9 +458,10 @@ restore_env_from() {
 rotate_dumps() {
   local keep="$1" old
   # shellcheck disable=SC2012
+  # no dump at all (managed database, first --own-snapshot update) makes ls fail: pipefail must not stop the update
   ls -1t "$BACKUP_DIR"/pre-update-*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do
     [ "$old" = "$keep" ] || rm -f -- "$old"
-  done
+  done || true
 }
 
 # Prints the commands that finish putting the previous version back by hand; $1 is the version being left.
@@ -519,6 +538,7 @@ on_error() {
   err ""
   err "Stopped on an unexpected error (update.sh line $1, see above)."
   phase_message
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
 }
 
 on_signal() {
@@ -526,7 +546,41 @@ on_signal() {
   err ""
   err "Interrupted."
   phase_message
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
   exit 130
+}
+
+# Everything this run prints also goes to .update/update-<UTC>.log, so an SSH session that drops (or a
+# scrolled-away terminal) doesn't take the record of what the run did with it. A run handed over from another
+# update.sh keeps writing to the log of the first one (PP_UPDATE_RUN_LOG). The 10 newest logs are kept.
+start_run_log() {
+  local old tee_opts=(-a)
+  if [ -n "${PP_UPDATE_RUN_LOG:-}" ]; then
+    RUN_LOG="$PP_UPDATE_RUN_LOG"
+    return 0
+  fi
+  RUN_LOG="${UPDATE_DIR}/update-$(date -u +%Y%m%dT%H%M%SZ).log"
+  export PP_UPDATE_RUN_LOG="$RUN_LOG"
+  # GNU tee keeps writing the file when the terminal goes away (the default is to stop on that error)
+  if tee --output-error=warn-nopipe /dev/null < /dev/null > /dev/null 2>&1; then
+    tee_opts+=(--output-error=warn-nopipe)
+  fi
+  exec > >(tee "${tee_opts[@]}" "$RUN_LOG") 2>&1
+  TEE_PID=$!
+  # shellcheck disable=SC2012
+  ls -1t "$UPDATE_DIR"/update-*.log 2> /dev/null | tail -n +11 | while IFS= read -r old; do
+    rm -f -- "$old"
+  done || true
+}
+
+# At exit: removes the temporary roles compose file, then closes the output so the log is complete before the
+# shell prompt comes back.
+on_exit() {
+  rm -f "$ROLES_COMPOSE_FILE"
+  if [ -n "$TEE_PID" ]; then
+    exec >&- 2>&-
+    wait "$TEE_PID" 2> /dev/null || true
+  fi
 }
 
 # ── One-time steps (D-62) ──────────────────────────────────────────────────────────────────────────────────
@@ -545,6 +599,18 @@ step_1_8_0_webhooks_port() {
   say "Set WEBHOOKS_PORT=${mailgun_port} in .env (the old Mailgun adapter port), so your reverse proxy config keeps working."
 }
 
+# Added in 1.8.0, phase pre: Grafana refuses "Name <addr>" as its sender and restarts forever, so an install
+# whose MAIL_SENDER_EMAIL has a display name gets the bare address in ALERT_SMTP_FROM (install.sh does the same).
+step_1_8_0_alert_from() {
+  local sender
+  [ -z "$(env_value ALERT_SMTP_FROM)" ] || return 0
+  sender="$(env_value MAIL_SENDER_EMAIL)"
+  if [[ "$sender" =~ \<([^\<\>]+)\>[[:space:]]*$ ]]; then
+    set_env_value ALERT_SMTP_FROM "${BASH_REMATCH[1]}"
+    say "Set ALERT_SMTP_FROM=${BASH_REMATCH[1]} in .env: Grafana needs the sender as a bare address."
+  fi
+}
+
 # Added in 1.8.0, phase pre (D-66): .env holds the keys without which player data can't be decrypted; it
 # must exist somewhere other than this server.
 step_1_8_0_env_copy() {
@@ -558,13 +624,20 @@ step_1_8_0_env_copy() {
   say "########################################################################"
   if [ "$ENV_COPIED" = false ]; then
     if ! interactive; then
-      die "Copy .env off this server, then re-run with --env-copied. Nothing was changed."
+      if [ -n "${PP_UPDATE_HANDED_OFF:-}" ]; then
+        # the installed update.sh is the older one that handed over: it rejects --env-copied before it hands off
+        err "Copy .env off this server. The update.sh installed here is ${PP_UPDATE_HANDED_OFF}'s and doesn't know --env-copied,"
+        err "so put this release's script in place first: cp -p ${STAGE}/bundle/update.sh update.sh"
+        die "Then re-run with --env-copied: ./update.sh ${VERSION} --env-copied (plus the flags you used). The running version was not touched."
+      fi
+      die "Copy .env off this server, then re-run with --env-copied. The running version was not touched."
     fi
     if ! read -r -p "Type \"copied\" once .env is copied off this server: " answer || [ "$answer" != "copied" ]; then
-      die "Stopped. Copy .env off this server, then re-run the same command. Nothing was changed."
+      die "Stopped. Copy .env off this server, then re-run the same command. The running version was not touched."
     fi
   fi
   date -u +%Y-%m-%d > "$ENV_COPY_FILE"
+  rm -f "$ENV_STALE_FILE"
 }
 
 # Added in 1.8.0, phase switch: the adapters and WhatsApp became roles that always run, so their names leave
@@ -616,6 +689,7 @@ run_pre_steps() {
 
 run_pre_env_steps() {
   step_1_8_0_webhooks_port
+  step_1_8_0_alert_from
 }
 
 run_switch_steps() {
@@ -649,6 +723,27 @@ check_for_update() {
   fi
   say "Follow new releases: GitHub -> Watch -> Custom -> Releases on https://github.com/${REPO}"
   exit 0
+}
+
+# ── Disk space ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# Prints the free KB on the disk that holds path $1.
+avail_kb_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }' || true; }
+
+# Prints the name of the disk (file system) that holds path $1: two paths on one disk share their free space.
+fs_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $1 }' || true; }
+
+# The offline bundle is unpacked into the install dir, and its images.tar alone is about the size of the file:
+# stop before the extraction fills the disk (a full root disk breaks sshd and journald, not just this update).
+check_offline_space() {
+  local size_kb avail need_kb
+  size_kb=$(( $(wc -c < "$OFFLINE_FILE") / 1024 ))
+  need_kb=$(( size_kb * 11 / 10 + 102400 ))
+  avail="$(avail_kb_of .)"
+  if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need_kb )); then
+    die "Not enough free disk space in ${PWD} to unpack the offline bundle: $(( avail / 1024 )) MB free, $(( need_kb / 1024 )) MB needed." \
+      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. Nothing was changed."
+  fi
 }
 
 # ── Step 2: fetch and verify ────────────────────────────────────────────────────────────────────────────────
@@ -745,6 +840,7 @@ sync_env() {
     if [[ "$rest" == *"generated by install.sh"* ]]; then
       echo "${key}=$(openssl rand -hex 32)" >> .env
       added+=("${key} (generated)")
+      : > "$ENV_STALE_FILE"
     elif [[ -n "$value" ]]; then
       echo "${key}=${value}" >> .env
       added+=("${key} (default: ${value})")
@@ -775,10 +871,10 @@ sync_env() {
 }
 
 # ── Step 9: restore point ───────────────────────────────────────────────────────────────────────────────────
-# Sets RESTORE_POINT: the dump path, "own-snapshot", or (managed database) empty until step 10 saves the time.
-take_restore_point() {
-  local from="$1" answer file tmp
-  RESTORE_POINT=""
+# The questions about the restore point, asked before anything is stopped: a managed database needs the
+# PITR / snapshot confirmation, a bundled one may be the admin's own snapshot (sets OWN_SNAPSHOT).
+ask_restore_point() {
+  local answer
   if ! bundled_db; then
     say "Your database is managed by your provider. Before the migrations change it, make sure you can get"
     say "back: point-in-time recovery (PITR) is on, or you took a snapshot now."
@@ -790,6 +886,18 @@ take_restore_point() {
     say "A restore point (a dump of the database) is written to ${BACKUP_DIR}/ now."
     read -r -p "Press Enter to take it, or type \"own snapshot\" if you took your own snapshot of this server's disk: " answer || answer=""
     [ "$answer" != "own snapshot" ] || OWN_SNAPSHOT=true
+  fi
+}
+
+# Step 9, after ask_restore_point. In stopped mode the app roles are already stopped, so the restore point
+# holds every write the old version made. Sets RESTORE_POINT: the dump path, "own-snapshot", or (managed
+# database) the UTC time to recover to. Returns 1 after printing why when the dump failed.
+write_restore_point() {
+  local from="$1" file tmp
+  RESTORE_POINT=""
+  if ! bundled_db; then
+    RESTORE_POINT="$(utc_now)"
+    return 0
   fi
   if [ "$OWN_SNAPSHOT" = true ]; then
     say "Skipping the database dump: you took your own snapshot."
@@ -803,9 +911,9 @@ take_restore_point() {
   say "Writing the restore point ${file}..."
   if ! compose_cur exec -T postgres pg_dump -Fc -U "$(env_value DB_USER)" "$(env_value DB_NAME)" > "$tmp"; then
     rm -f "$tmp"
-    die "Writing the restore point failed (see the error above). The running version was not touched." \
-      "Check free disk space and: $(compose_hint) logs --tail 50 postgres" \
-      "Then re-run: ./update.sh ${VERSION}"
+    err "Writing the restore point failed (see the error above)."
+    err "Check free disk space and: $(compose_hint) logs --tail 50 postgres"
+    return 1
   fi
   chmod 600 "$tmp"
   mv "$tmp" "$file"
@@ -848,6 +956,18 @@ start_previous() {
   compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${services[@]}"
 }
 
+# After version $1 runs again on a database that has migrations of the newer version: the installed compose file
+# (1.7's) runs a `migrations` service before the app, which fails on that database ("no migration found for
+# version N") and starts nothing, so a plain `up -d` is no longer safe until the next update.
+warn_plain_up() {
+  compose_cur config --services 2>/dev/null | grep -qx migrations || return 0
+  say ""
+  say "Note: the database has migrations that ${1} doesn't know. Until you update again, a plain"
+  say "\"docker compose up -d\" fails: it runs the migrations service of ${1}, which stops on them, and the"
+  say "app services don't start. To start or restart them use:"
+  say "  $(rollback_command_hint)"
+}
+
 rollback_command_hint() {
   local item services=()
   while IFS= read -r item; do
@@ -856,9 +976,62 @@ rollback_command_hint() {
   echo "$(compose_hint) up -d --no-deps --wait --remove-orphans ${services[*]}"
 }
 
+# The database part of --rollback after a stopped update. Runs inside rollback() (its locals: stop_roles,
+# stop_from, db_before, restore, roles, db_after). Stops the update's roles, reads the migration version with
+# the migrate service of compose function $1 (the image that holds the down files), runs the down steps back to
+# stop_from - 1 when the database is past it, and checks the result ($2: the version going back to). On any
+# failure the roles stay stopped and the restore steps are printed.
+rollback_db_down() {
+  local migrate_compose="$1" target="$2" version_line n dirty k role
+  roles=()
+  if [ "$stop_roles" = "all" ]; then
+    while IFS= read -r role; do roles+=("$role"); done < <(app_roles_of compose_cur)
+  else
+    IFS=, read -r -a roles <<< "$stop_roles"
+  fi
+  [ ${#roles[@]} -gt 0 ] || die "No app role to stop found. Nothing was changed; contact support."
+  STOP_LIST_TEXT="${roles[*]}"
+  PHASE="rollback-db"
+  say "Stopping ${roles[*]}..."
+  compose_cur stop "${roles[@]}"
+  if ! version_line="$(db_version "$migrate_compose")"; then
+    print_restore_steps "$restore"
+    die "Nothing was rolled back; ${roles[*]} stay stopped."
+  fi
+  read -r n dirty <<< "$version_line"
+  if [ "$dirty" = "true" ]; then
+    err "The database is in a half-migrated (dirty) state at version ${n}."
+    print_restore_steps "$restore"
+    die "Nothing was rolled back; ${roles[*]} stay stopped."
+  fi
+  if (( n <= stop_from - 1 )); then
+    # the restore point was restored (or an earlier --rollback already ran the down step)
+    say "The database is at version ${n}, below ${stop_from}: no database change to roll back."
+  else
+    k=$(( n - (stop_from - 1) ))
+    say "Rolling back ${k} database migration(s), from ${n} to $(( stop_from - 1 ))..."
+    if ! "$migrate_compose" run --rm --no-deps -T migrate ./player-pulse migrate down --steps "$k"; then
+      err "Rolling back the database migrations failed (see above)."
+      print_restore_steps "$restore"
+      die "${roles[*]} stay stopped."
+    fi
+    if ! version_line="$(db_version "$migrate_compose")"; then
+      print_restore_steps "$restore"
+      die "${roles[*]} stay stopped."
+    fi
+    read -r n dirty <<< "$version_line"
+  fi
+  if [ "$dirty" != "false" ] || (( n > stop_from - 1 )) || { [[ "$db_before" =~ ^[0-9]+$ ]] && (( n < db_before )); }; then
+    err "The database is at version ${n} (dirty: ${dirty}); ${target} needs a version from ${db_before:-?} to $(( stop_from - 1 )), not dirty."
+    print_restore_steps "$restore"
+    die "${roles[*]} stay stopped."
+  fi
+  db_after="$n"
+}
+
 rollback() {
   local last current history_count mode result to from stop_roles stop_from migrate_s restore target
-  local version_line n dirty k db_after="-" roles=() role db_before
+  local version_line n dirty k db_after="-" roles=() role db_before check_out
   current="$(installed_version)"
   ROLLBACK_CURRENT="$current"
   last="$(tail -n1 "$UPDATE_LOG" 2>/dev/null || true)"
@@ -885,6 +1058,17 @@ rollback() {
       say_rollback_database ".env.pre-${to}"
     fi
     confirm_or_stop "Is the restore point restored? Start ${current} again?" "Nothing was changed."
+    # Whatever was answered, read the database: ${current} must not start on a database that is dirty or past
+    # the stop migration (its writes would fail or land in the wrong shape). The staged ${to} image holds the
+    # down files and the migrate service the installed 1.7 compose lacks.
+    STAGE="${UPDATE_DIR}/${to}"
+    [ -f "${STAGE}/bundle/${COMPOSE_FILE}" ] || die "The staged files of ${to} (${STAGE}/) are gone, so the database version can't be checked. Nothing was changed." \
+      "Contact support before starting ${current} again."
+    [[ "$stop_from" =~ ^[0-9]+$ && "$stop_roles" =~ ^[a-z0-9_,-]+$ ]] || die "The last line of ${UPDATE_LOG} has no stop_from or stop_roles. Nothing was changed; contact support."
+    say "Checking the database version..."
+    rollback_db_down compose_staged "$current"
+    roles=()
+    PHASE=""
     if [ -f ".env.pre-${to}" ]; then
       restore_env_from ".env.pre-${to}"
       rm -f ".env.pre-${to}"
@@ -895,12 +1079,12 @@ rollback() {
     done < <(services_without_migrations compose_cur)
     [ ${#roles[@]} -gt 0 ] || die "The compose file lists no services to start. Contact support."
     if ! compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${roles[@]}"; then
-      echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=-" >> "$UPDATE_LOG"
+      echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
       err "${current} didn't come up healthy:"
       report_stuck_services compose_cur || true
       die "Start it again once fixed: $(rollback_command_hint)"
     fi
-    echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=-" >> "$UPDATE_LOG"
+    echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
     say "${current} is running again."
     exit 0
   fi
@@ -914,6 +1098,15 @@ rollback() {
   [ -f ".env.pre-${current}" ] || die "The .env saved before the update (.env.pre-${current}) is missing. Nothing was changed; contact support."
   if [ "$mode" = "stopped" ] && ! [[ "$stop_from" =~ ^[0-9]+$ && "$stop_roles" =~ ^[a-z0-9_,-]+$ ]]; then
     die "The last line of ${UPDATE_LOG} has no stop_from or stop_roles. Nothing was changed; contact support."
+  fi
+
+  # An override written for ${current}'s services breaks every compose call of ${target}: with no service list
+  # the rollback would start nothing. Check before anything is stopped.
+  if [ ${#OVERRIDE_ARGS[@]} -gt 0 ] && ! check_out="$(compose_prev --profile '*' config -q 2>&1)"; then
+    err "$check_out"
+    die "Your ${OVERRIDE_ARGS[1]} doesn't fit the services of ${target} (see the error above), so ${target} can't be started with it." \
+      "Move it out of this directory for the rollback (it is added to every compose call), then re-run: ./update.sh --rollback" \
+      "Nothing was changed."
   fi
 
   say "Rolling back from ${current} to ${target}."
@@ -932,49 +1125,7 @@ rollback() {
   confirm_or_stop "Roll back to ${target}?" "Nothing was changed."
 
   if [ "$mode" = "stopped" ]; then
-    if [ "$stop_roles" = "all" ]; then
-      while IFS= read -r role; do roles+=("$role"); done < <(app_roles_of compose_cur)
-    else
-      IFS=, read -r -a roles <<< "$stop_roles"
-    fi
-    [ ${#roles[@]} -gt 0 ] || die "No app role to stop found. Nothing was changed; contact support."
-    STOP_LIST_TEXT="${roles[*]}"
-    PHASE="rollback-db"
-    say "Stopping ${roles[*]}..."
-    compose_cur stop "${roles[@]}"
-    if ! version_line="$(db_version compose_cur)"; then
-      print_restore_steps "$restore"
-      die "Nothing was rolled back; ${roles[*]} stay stopped."
-    fi
-    read -r n dirty <<< "$version_line"
-    if [ "$dirty" = "true" ]; then
-      err "The database is in a half-migrated (dirty) state at version ${n}."
-      print_restore_steps "$restore"
-      die "Nothing was rolled back; ${roles[*]} stay stopped."
-    fi
-    if (( n <= stop_from - 1 )); then
-      # the restore point was restored (or an earlier --rollback already ran the down step)
-      say "The database is at version ${n}, below ${stop_from}: no database change to roll back."
-    else
-      k=$(( n - (stop_from - 1) ))
-      say "Rolling back ${k} database migration(s), from ${n} to $(( stop_from - 1 ))..."
-      if ! compose_cur run --rm --no-deps -T migrate ./player-pulse migrate down --steps "$k"; then
-        err "Rolling back the database migrations failed (see above)."
-        print_restore_steps "$restore"
-        die "${roles[*]} stay stopped."
-      fi
-      if ! version_line="$(db_version compose_cur)"; then
-        print_restore_steps "$restore"
-        die "${roles[*]} stay stopped."
-      fi
-      read -r n dirty <<< "$version_line"
-    fi
-    if [ "$dirty" != "false" ] || (( n > stop_from - 1 )) || { [[ "$db_before" =~ ^[0-9]+$ ]] && (( n < db_before )); }; then
-      err "The database is at version ${n} (dirty: ${dirty}); ${target} needs a version from ${db_before:-?} to $(( stop_from - 1 )), not dirty."
-      print_restore_steps "$restore"
-      die "${roles[*]} stay stopped."
-    fi
-    db_after="$n"
+    rollback_db_down compose_cur "$target"
   fi
 
   PHASE="rollback-files"
@@ -992,29 +1143,52 @@ rollback() {
   echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
   say
   say "Rolled back to ${target}. All services are healthy."
+  warn_plain_up "$target"
   exit 0
+}
+
+# images.tar holds the images under their ghcr.io names. With REGISTRY set to a mirror in .env the compose file
+# asks for the mirror's names, which compose would pull (and fail, on a server with no access): tag every loaded
+# image with the mirror's name too.
+tag_loaded_images() {
+  local registry refs ref
+  registry="$(env_value REGISTRY)"
+  registry="${registry%/}"
+  { [ -n "$registry" ] && [ "$registry" != "$DEFAULT_REGISTRY" ]; } || return 0
+  say "Tagging the loaded images for your registry ${registry}..."
+  refs="$(REGISTRY="$DEFAULT_REGISTRY" compose_staged --profile '*' config --images)" || return 1
+  while IFS= read -r ref; do
+    [[ "$ref" == "${DEFAULT_REGISTRY}/"* ]] || continue
+    docker image inspect "$ref" > /dev/null 2>&1 || continue
+    docker tag "$ref" "${registry}/${ref#"${DEFAULT_REGISTRY}"/}" || return 1
+  done <<< "$refs"
 }
 
 # ── Image cleanup (D-68) ────────────────────────────────────────────────────────────────────────────────────
 # Removes our images (${REGISTRY}/player-pulse-*, ${REGISTRY}/third-party/*) that neither the current nor the
 # previous compose file uses, and the upstream images of 1.7 when nothing uses them. Never touches other images.
 clean_images() {
-  local keep registry ref
+  local keep keep_prev="" registry ref
   registry="$(env_value REGISTRY)"
   registry="${registry:-$DEFAULT_REGISTRY}"
-  keep="$(
-    compose_cur --profile '*' config --images 2>/dev/null || true
-    if [ -f "${PREVIOUS_DIR}/${COMPOSE_FILE}" ]; then
-      compose_prev --profile '*' config --images 2>/dev/null || true
-    fi
-  )"
-  if [ -z "$keep" ]; then
+  # either listing failing (an override that fits one version only, say) means "remove nothing": the images of
+  # the version that couldn't be listed may be the ones a rollback needs
+  if ! keep="$(compose_cur --profile '*' config --images 2>/dev/null)" || [ -z "$keep" ]; then
     err "Warning: couldn't list the images in use; no image was removed."
     return 0
+  fi
+  if [ -f "${PREVIOUS_DIR}/${COMPOSE_FILE}" ]; then
+    if ! keep_prev="$(compose_prev --profile '*' config --images 2>/dev/null)" || [ -z "$keep_prev" ]; then
+      err "Warning: couldn't list the images of the previous version; no image was removed."
+      return 0
+    fi
+    keep="${keep}"$'\n'"${keep_prev}"
   fi
   while IFS= read -r ref; do
     case "$ref" in
       "${registry}/player-pulse-"*|"${registry}/third-party/"*) ;;
+      # an offline bundle loads the ghcr.io names even when REGISTRY is a mirror (tag_loaded_images)
+      "${DEFAULT_REGISTRY}/player-pulse-"*|"${DEFAULT_REGISTRY}/third-party/"*) ;;
       *) continue ;;
     esac
     [[ "$ref" == *":<none>" ]] && continue
@@ -1027,6 +1201,34 @@ clean_images() {
     [ -z "$(docker ps -a -q --filter "ancestor=${ref}")" ] || continue
     docker image rm "$ref" > /dev/null 2>&1 || err "Warning: couldn't remove the unused image ${ref}."
   done
+}
+
+# ── One run at a time ───────────────────────────────────────────────────────────────────────────────────────
+
+# An exclusive lock on .update/lock for the whole run (update and --rollback). A second run during a long
+# migrate would delete the first run's stage, read the migration in progress as a failure and print the restore
+# steps. A hand-off from another update.sh of this kind inherits the lock (PP_UPDATE_LOCKED, file descriptor 9).
+acquire_run_lock() {
+  [ "${PP_UPDATE_LOCKED:-}" != 1 ] || return 0
+  if ! command -v flock > /dev/null 2>&1; then
+    err "Warning: flock isn't installed, so nothing stops a second update.sh from running at the same time."
+    return 0
+  fi
+  exec 9> "${UPDATE_DIR}/lock"
+  if ! flock -n 9; then
+    die "Another update.sh is already running in ${PWD} (it holds ${UPDATE_DIR}/lock). Nothing was changed." \
+      "Wait for it to finish; its output is in the terminal it was started in."
+  fi
+  export PP_UPDATE_LOCKED=1
+}
+
+# A migrate container of this project that is still running (an update whose terminal was lost) is a migration
+# in progress, not a failed one: refuse before anything reads the dirty mark or deletes the stage.
+refuse_while_migrating() {
+  local ids
+  ids="$(docker ps -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=migrate" 2>/dev/null || true)"
+  [ -z "$ids" ] || die "A database migration of this install is still running (container ${ids%%$'\n'*}). Nothing was changed." \
+    "Let it finish (docker logs -f ${ids%%$'\n'*}), then re-run the same command."
 }
 
 # ── Update ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1047,9 +1249,9 @@ role_impact() {
 update() {
   local from manifest upgrade_from_min stop_app stop_roles_declared stop_app_note n role
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
-  local root avail_kb need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
+  local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
-  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out
+  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1085,11 +1287,11 @@ update() {
       rm -rf "$STAGE"
       die "The downloaded ${VERSION} files don't match their checksums any more. Nothing was changed." "Re-run: ./update.sh ${VERSION}"
     fi
-  elif ! fetch_stage || ! check_bundle; then
+  elif { [ -z "$OFFLINE_FILE" ] || check_offline_space; } && { ! fetch_stage || ! check_bundle; }; then
     rm -rf "$STAGE"
     if [ -n "$OFFLINE_FILE" ]; then
-      die "The offline bundle couldn't be read or doesn't match its checksums. Nothing was changed." \
-        "Download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
+      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). Nothing was changed." \
+        "Check with: df -h . ; if there is room, download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
     fi
     die "Downloading or checking release v${VERSION} failed. Nothing was changed." \
       "Check that v${VERSION} exists at https://github.com/${REPO}/releases, then re-run: ./update.sh ${VERSION}"
@@ -1112,6 +1314,7 @@ update() {
     if [ -n "$OFFLINE_FILE" ] && ! docker load -i "${STAGE}/images.tar"; then
       die "Loading the images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     fi
+    [ -z "$OFFLINE_FILE" ] || tag_loaded_images || die "Tagging the loaded images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     finish_update
     return 0
   fi
@@ -1123,6 +1326,7 @@ update() {
   stop_app="$(manifest_value "$manifest" MIGRATE_STOP_APP)"
   stop_roles_declared="$(manifest_value "$manifest" MIGRATE_STOP_ROLES)"
   stop_app_note="$(manifest_value "$manifest" MIGRATE_STOP_APP_NOTE)"
+  SINGLE_TX_MIGRATIONS="$(manifest_value "$manifest" MIGRATE_SINGLE_TX | tr -s ' ')"
   if [ -n "$upgrade_from_min" ] && version_lt "$from" "$upgrade_from_min"; then
     rm -rf "$STAGE"
     die "Bundle ${VERSION} updates installs from ${upgrade_from_min} or newer; this one is ${from}." \
@@ -1172,28 +1376,46 @@ update() {
   fi
 
   # 5. prechecks
+  # Two places fill up: Docker's root dir (the new images, 5 GB) and the install dir (the restore point dump,
+  # 1.2 x the database; the offline bundle was unpacked here already). They are often different disks; on one
+  # disk the needs add up.
   root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
-  need_kb="$MIN_FREE_KB"
-  if bundled_db; then
+  root="${root:-/}"
+  dump_kb=0
+  if bundled_db && [ "$OWN_SNAPSHOT" = false ]; then
     db_bytes="$(compose_cur exec -T postgres psql -At -U "$(env_value DB_USER)" -d "$(env_value DB_NAME)" -c 'select pg_database_size(current_database())' 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$db_bytes" =~ ^[0-9]+$ ]]; then
-      need_kb=$(( need_kb + db_bytes * 12 / 10 / 1024 ))
+      dump_kb=$(( db_bytes * 12 / 10 / 1024 ))
     else
       err "Warning: couldn't read the database size; checking for ${MIN_FREE_KB} KB free only."
     fi
   fi
-  avail_kb="$(df -Pk "${root:-/}" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+  need_kb="$MIN_FREE_KB"
+  here_need_kb="$dump_kb"
+  if [ "$(fs_of "$root")" = "$(fs_of .)" ]; then
+    need_kb=$(( need_kb + dump_kb ))
+    here_need_kb=0
+  fi
+  avail_kb="$(avail_kb_of "$root")"
   if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < need_kb )); then
     rm -rf "$STAGE"
-    die "Not enough free disk space in ${root:-/}: $(( avail_kb / 1024 )) MB free, $(( need_kb / 1024 )) MB needed (images and the restore point)." \
+    die "Not enough free disk space in ${root}: $(( avail_kb / 1024 )) MB free, $(( need_kb / 1024 )) MB needed (images$([ "$here_need_kb" -gt 0 ] || echo ' and the restore point'))." \
       "Free some space (docker image prune removes unused images), then re-run: ./update.sh ${VERSION}. Nothing was changed."
+  fi
+  if (( here_need_kb > 0 )); then
+    avail_kb="$(avail_kb_of .)"
+    if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < here_need_kb )); then
+      rm -rf "$STAGE"
+      die "Not enough free disk space in ${PWD}: $(( avail_kb / 1024 )) MB free, $(( here_need_kb / 1024 )) MB needed for the restore point in ${BACKUP_DIR}/." \
+        "Free some space, or take your own snapshot and pass --own-snapshot, then re-run: ./update.sh ${VERSION}. Nothing was changed."
+    fi
   fi
   if ! stuck_out="$(report_stuck_services compose_cur 2>&1)"; then
     err "Warning: not every service of ${from} is healthy right now:" "$stuck_out" ""
   fi
 
-  # 6. .env
-  run_pre_steps
+  # 6. .env. The copy-off-this-server question comes after sync_env: the keys it generates (DB_MONITOR_PASSWORD,
+  # GRAFANA_ADMIN_PASSWORD, ...) must be in the copy the admin confirms.
   PHASE="env"
   if [ ! -e ".env.pre-${VERSION}" ]; then
     cp -p .env ".env.pre-${VERSION}"
@@ -1201,6 +1423,7 @@ update() {
   fi
   run_pre_env_steps
   sync_env
+  run_pre_steps
   say
 
   # A *.override.yml is added to every compose call of the new version too: one written for the services of
@@ -1232,6 +1455,7 @@ update() {
     if ! docker load -i "${STAGE}/images.tar"; then
       die "Loading the images failed (see the error above). The running version was not touched." "Re-run the same command."
     fi
+    tag_loaded_images || die "Tagging the loaded images failed (see the error above). The running version was not touched." "Re-run the same command."
   else
     for p in $(env_value COMPOSE_PROFILES | tr ',' ' '); do
       profile_args+=(--profile "$p")
@@ -1251,6 +1475,13 @@ update() {
     die "The running version was not touched. Send this output to support."
   fi
   read -r db_now dirty <<< "$version_line"
+  if [ "$dirty" = "true" ] && [ "$plan_mode" = "stopped" ] && [[ "$plan_stop_from" =~ ^[0-9]+$ ]] && (( db_now <= plan_stop_from )) &&
+    mark_failed_migration_clean "$db_now" "$(plan_field db_before)"; then
+    # the earlier attempt failed in a single-transaction file at or below its stop migration: nothing was
+    # left behind, so this run plans the update again from the version below it (the roles may still be stopped)
+    db_now=$(( db_now - 1 ))
+    dirty="false"
+  fi
   if [ "$dirty" = "true" ]; then
     if [ "$plan_mode" = "stopped" ]; then
       # the earlier attempt's migrate step failed or was cut off: record it, so --rollback can start the
@@ -1341,8 +1572,10 @@ update() {
     rm -f "$ROLES_COMPOSE_FILE"
   fi
 
-  # 9. restore point. An attempt that continues an earlier one keeps that attempt's restore point: the
-  # database is already past the stop migration, so a dump now isn't the state before the update.
+  # 9. restore point: the questions now. The dump itself is written in step 10, after a stopped update has
+  # stopped the app roles: a dump taken while they still wrote would lose those writes on a restore. An attempt
+  # that continues an earlier one keeps that attempt's restore point: the database is already past the stop
+  # migration, so a dump now isn't the state before the update.
   PHASE="restore"
   if [ "$continuing" = true ]; then
     say "Keeping the restore point of the earlier attempt: ${restore:-none}"
@@ -1351,22 +1584,12 @@ update() {
     fi
     RESTORE_POINT="$restore"
   else
-    take_restore_point "$from"
-    restore="$RESTORE_POINT"
-    if ! bundled_db; then
-      restore="$(utc_now)"
-      RESTORE_POINT="$restore"
-    fi
+    ask_restore_point
   fi
 
-  # 10. migrations. The plan is saved first, so a re-run after a stop from here on continues this update.
-  if ! bundled_db; then
-    say "########################################################################"
-    say "# Point-in-time recovery target, just before the migrations:"
-    say "#   ${restore} (UTC)"
-    say "########################################################################"
-  fi
-  write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "$restore"
+  # 10. stop (stopped mode), restore point, migrations. The plan is saved first, so a re-run after a stop from
+  # here on continues this update.
+  write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "${restore:--}"
   if [ "$update_mode" = "stopped" ]; then
     PHASE="stopping"
     say "Stopping ${stop_list[*]} for the database update..."
@@ -1380,6 +1603,24 @@ update() {
         "Re-run the same command."
     fi
   fi
+  if [ "$continuing" = false ]; then
+    if ! write_restore_point "$from"; then
+      if [ "$update_mode" = "stopped" ]; then
+        compose_cur up -d --no-deps "${stop_list[@]}" || true
+        rm -f "$PLAN_FILE"
+        die "${stop_list[*]} were started again. The database was not changed." "Re-run: ./update.sh ${VERSION}"
+      fi
+      die "The running version was not touched." "Re-run: ./update.sh ${VERSION}"
+    fi
+    restore="$RESTORE_POINT"
+    write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "$restore"
+  fi
+  if ! bundled_db; then
+    say "########################################################################"
+    say "# Point-in-time recovery target, just before the migrations:"
+    say "#   ${restore} (UTC)"
+    say "########################################################################"
+  fi
   if [ "$update_mode" = "live" ]; then
     PHASE="migrate-live"
     say "Running the database migrations of ${VERSION} while ${from} keeps serving..."
@@ -1388,7 +1629,16 @@ update() {
     say "Running the database migrations of ${VERSION}..."
   fi
   t0="$(date +%s)"
-  if ! compose_staged run --rm --no-deps -T migrate 2>&1 | tee "${STAGE}/migrate.log"; then
+  # A dropped SSH session sends SIGHUP to this process group, and a migration that runs for minutes must not die
+  # with the terminal: HUP is ignored while it runs (the compose client and everything it starts inherit that),
+  # and its output goes to the log file, not to the terminal, so a terminal that is gone can't break its pipe.
+  # The log is printed when the migration ends.
+  trap '' HUP
+  migrate_rc=0
+  compose_staged run --rm --no-deps -T migrate > "${STAGE}/migrate.log" 2>&1 < /dev/null || migrate_rc=$?
+  trap on_signal HUP
+  cat "${STAGE}/migrate.log" || true
+  if [ "$migrate_rc" -ne 0 ]; then
     t1="$(date +%s)"
     migrate_s=$(( t1 - t0 ))
     err ""
@@ -1403,20 +1653,33 @@ update() {
             "Send this output to support."
         fi
       fi
+      if [[ "${n:-}" =~ ^[0-9]+$ && "$db_before" =~ ^[0-9]+$ ]] && (( n > db_before )); then
+        warn_plain_up "$from"
+      fi
       die "The old version is still serving; nothing was switched." \
         "Re-run the same command, or send this output to support."
     fi
     if version_line="$(db_version compose_staged)"; then
       read -r n dirty <<< "$version_line"
-      # every migration below the stop migration runs while the old version serves, so a failure there
-      # (dirty or not) leaves a database the old version still works with: start it again
-      if (( n < stop_from )); then
-        marked=true
-        if [ "$dirty" = "true" ] && ! mark_failed_migration_clean "$n" "$db_before"; then
+      # A failed single-transaction file (the stop migration itself included) left nothing behind: the database
+      # is really at the version below it. Mark it clean, as in the live case.
+      marked=true
+      if [ "$dirty" = "true" ] && (( n <= stop_from )); then
+        if mark_failed_migration_clean "$n" "$db_before"; then
+          n=$(( n - 1 ))
+          dirty="false"
+        else
           marked=false
         fi
+      fi
+      # every migration below the stop migration is one the old version still works with, so a failure there
+      # (dirty or not) leaves a database it can run on: start it again. A database at the stop migration or
+      # past it, or one the old version can't run on, keeps the roles stopped: only the restore point (taken
+      # with them stopped, so it holds every write) or --rollback brings it back.
+      if (( n < stop_from )); then
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
+        warn_plain_up "$from"
         if [ "$marked" = false ]; then
           die "The old version is serving again; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
             "Send this output to support."
@@ -1509,6 +1772,7 @@ finish_update() {
       PHASE=""
       if start_previous; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
+        warn_plain_up "$from"
         die "Updated to ${VERSION} but it didn't come up healthy; rolled back to ${from}. Nothing was lost." \
           "Send the output above (and the logs of the services named) to support."
       fi
@@ -1560,6 +1824,14 @@ finish_update() {
     err "Warning: BIND_ADDRESS=0.0.0.0 in .env publishes the app's ports on every network interface,"
     err "so they can be reached around your reverse proxy. Set it to 127.0.0.1 (proxy on this server)"
     err "or this server's private IP; see ${GUIDE_PROXY}."
+  fi
+  if [ -f "$ENV_STALE_FILE" ]; then
+    say
+    say "########################################################################"
+    say "# This update added new generated secrets to .env. The copy of .env you"
+    say "# kept off this server doesn't have them: copy .env off this server again."
+    say "########################################################################"
+    rm -f "$ENV_STALE_FILE"
   fi
   if [ -f "$ADMIN_PASSWORD_FILE" ]; then
     say
@@ -1649,10 +1921,14 @@ main() {
   fi
   mkdir -p "$UPDATE_DIR"
   chmod 700 "$UPDATE_DIR"
-  trap 'rm -f "$ROLES_COMPOSE_FILE"' EXIT
+  acquire_run_lock
+  start_run_log
+  trap on_exit EXIT
   # an unexpected failure (set -e) or Ctrl-C / a dropped SSH session says what it left behind and what to run
   trap 'on_error $LINENO' ERR
   trap on_signal INT TERM HUP
+
+  refuse_while_migrating
 
   if [ "$MODE" = "rollback" ]; then
     rollback

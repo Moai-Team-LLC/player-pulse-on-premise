@@ -86,7 +86,7 @@ images_current() {
     fi
   fi
   if [ -z "$STALE" ]; then
-    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
+    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
       docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
     done
   fi
@@ -112,7 +112,8 @@ add_migration() { # <src dir> <number> <up sql> <down sql>
 }
 
 # ── 6. test bundles (every run) ──────────────────────────────────────────────
-# tree_for <label> <version> <MIGRATE_STOP_APP> <MIGRATE_STOP_ROLES>: a copy of $TREE that is bundle <version>
+# tree_for <label> <version> <MIGRATE_STOP_APP> <MIGRATE_STOP_ROLES> [<MIGRATE_SINGLE_TX>]: a copy of $TREE that is bundle
+# <version> (without the 5th argument, MIGRATE_SINGLE_TX stays as the repo declares it)
 tree_for() {
   local t="${BUILD_DIR}/tree-$1" v="$2"
   rm -rf "$t"
@@ -121,6 +122,7 @@ tree_for() {
   sed -i -E "s/^SCRIPT_BUNDLE_VERSION=\"[^\"]*\"$/SCRIPT_BUNDLE_VERSION=\"${v}\"/" "$t/update.sh"
   sed -i -E -e "s/^BUNDLE_VERSION=.*/BUNDLE_VERSION=${v}/" -e "s/^MIGRATE_STOP_APP=.*/MIGRATE_STOP_APP=\"$3\"/" \
     -e "s/^MIGRATE_STOP_ROLES=.*/MIGRATE_STOP_ROLES=\"$4\"/" "$t/release.env"
+  [ $# -lt 5 ] || sed -i -E "s/^MIGRATE_SINGLE_TX=.*/MIGRATE_SINGLE_TX=\"$5\"/" "$t/release.env"
   sed -i -E "s#(/player-pulse-[a-z-]+-on-premise):[0-9][^[:space:]\"]*#\1:${v}#" "$t/docker-compose.on-premise.yml"
   grep -qx "BUNDLE_VERSION=\"${v}\"" "$t/install.sh" || fail "install.sh has no BUNDLE_VERSION line to set"
   grep -qx "SCRIPT_BUNDLE_VERSION=\"${v}\"" "$t/update.sh" || fail "update.sh has no SCRIPT_BUNDLE_VERSION line to set"
@@ -138,11 +140,11 @@ full_bundle() {
   say "bundle $1: ${BUNDLE_DIR}/$1/player-pulse-$2-offline.tar"
 }
 
-# thin_bundle <label> <version> <stop app> <stop roles>: the archive from release/package.sh, and an
+# thin_bundle <label> <version> <stop app> <stop roles> [<single tx>]: the archive from release/package.sh, and an
 # images.tar with only this version's product images (the others are already on this Docker).
 thin_bundle() {
   local t out stage v="$2"
-  t="$(tree_for "$1" "$2" "$3" "$4")"
+  t="$(tree_for "$@")"
   out="${BUNDLE_DIR}/$1"
   rm -rf "$out"
   stage="${BUILD_DIR}/stage-$1"
@@ -175,10 +177,15 @@ build_bundles() {
   thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
   thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
   thin_bundle broken 1.8.1-broken "" ""
+  thin_bundle next 1.8.1-next "" ""
   thin_bundle brokenstop 1.8.1-brokenstop "$extra1" ""
-  thin_bundle badmig 1.8.1-badmig "" ""
-  thin_bundle badmigstop 1.8.1-badmigstop "$extra1" ""
-  thin_bundle badmigbelow 1.8.1-badmigbelow "$extra2" ""
+  # the bad file is numbered extra1; MIGRATE_SINGLE_TX (5th argument) says whether the release declares it
+  # single-transaction, which is what lets update.sh mark the database clean after it fails
+  thin_bundle badmig 1.8.1-badmig "" "" "$extra1"
+  thin_bundle badmigstop 1.8.1-badmigstop "$extra1" "" ""
+  thin_bundle badmigsingle 1.8.1-badmigsingle "$extra1" "" "$extra1"
+  thin_bundle badmigundecl 1.8.1-badmigundecl "" "" ""
+  thin_bundle badmigbelow 1.8.1-badmigbelow "$extra2" "" "$extra1"
   rm -rf "$TREE" "${BUILD_DIR}"/tree-*
   say "build took $((SECONDS - STARTED)) s"
 }
@@ -285,6 +292,9 @@ EOF
 # live: the same migrations as 1.8.0-test (the automatic rollback never migrates down, so an extra one would
 # stay applied and turn the next, stopped, case live)
 broken_wrap "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-broken"
+# a healthy next release with the same migrations: a live update that succeeds (managed-database update)
+guard_tag "${BACKEND_REPO}:1.8.1-next"
+b docker tag "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-next"
 # stopped: one extra valid migration, the one its release declares
 s="$(variant_source brokenstop)"
 add_migration "$s" "$EXTRA1" "CREATE TABLE pp_test_marker_${EXTRA1} (id int);" "DROP TABLE IF EXISTS pp_test_marker_${EXTRA1};"
@@ -296,6 +306,10 @@ add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;"
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmig" "1.8.1-badmig" "$LICENSE_PUBLIC_KEY"
 guard_tag "${BACKEND_REPO}:1.8.1-badmigstop"
 b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigstop"
+guard_tag "${BACKEND_REPO}:1.8.1-badmigsingle"
+b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigsingle"
+guard_tag "${BACKEND_REPO}:1.8.1-badmigundecl"
+b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigundecl"
 
 s="$(variant_source badmigbelow)"
 add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
@@ -303,7 +317,7 @@ add_migration "$s" "$EXTRA2" "CREATE TABLE pp_test_marker_${EXTRA2} (id int);" "
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmigbelow" "1.8.1-badmigbelow" "$LICENSE_PUBLIC_KEY"
 
 # ── 5. frontends, third-party and test images ────────────────────────────────
-VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow)
+VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow)
 step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURCE_IMAGE##*:}, linux/amd64)"
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"

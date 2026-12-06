@@ -14,6 +14,7 @@ cd "$SCRIPT_DIR"
 
 BUNDLE_VERSION="1.8.0"
 COMPOSE_FILE="docker-compose.on-premise.yml"
+DEFAULT_REGISTRY="ghcr.io/moai-team-llc"
 ENV_FILE=".env"
 ENV_CONFIRMED_FILE=".env_copy_confirmed"
 INSTALL_MODE_FILE=".install_mode"   # "dead-server" after an --existing-env copy
@@ -26,10 +27,33 @@ STARTED_AT="$SECONDS"
 # Temp files and the extracted offline bundle, removed on exit.
 MIGRATE_LOG=""
 OFFLINE_DIR=""
+# Everything the installer prints also goes to install.log (appended on --resume), so an SSH session that
+# drops doesn't take the record with it. start_install_log sets these.
+INSTALL_LOG=""
+INSTALL_TEE_PID=""
 cleanup() {
+  local rc=$?
   [ -n "$MIGRATE_LOG" ] && rm -f "$MIGRATE_LOG"
   [ -n "$OFFLINE_DIR" ] && [ -d "$OFFLINE_DIR" ] && rm -rf "$OFFLINE_DIR"
+  if [ "$rc" -ne 0 ] && [ -n "$INSTALL_LOG" ]; then
+    echo "The full output of this run is in ${PWD}/${INSTALL_LOG}." >&2
+  fi
+  if [ -n "$INSTALL_TEE_PID" ]; then
+    exec >&- 2>&-
+    wait "$INSTALL_TEE_PID" 2> /dev/null || true
+  fi
   return 0
+}
+
+start_install_log() {
+  local tee_opts=(-a)
+  INSTALL_LOG="install.log"
+  # GNU tee keeps writing the file when the terminal goes away (the default is to stop on that error)
+  if tee --output-error=warn-nopipe /dev/null < /dev/null > /dev/null 2>&1; then
+    tee_opts+=(--output-error=warn-nopipe)
+  fi
+  exec > >(tee "${tee_opts[@]}" "$INSTALL_LOG") 2>&1
+  INSTALL_TEE_PID=$!
 }
 trap cleanup EXIT
 
@@ -247,6 +271,7 @@ ALERT_SMTP_HOST=""
 ALERT_SMTP_PORT=""
 ALERT_SMTP_USER=""
 ALERT_SMTP_PASSWORD=""
+ALERT_SMTP_FROM=""
 OFFLINE_FILE=""
 EXISTING_ENV=""
 SECRETS_FILE=""
@@ -439,7 +464,8 @@ if [ "$MODE" = dead-server ]; then
     [ -n "$(env_value "$key" "$EXISTING_ENV")" ] || missing_keys+=("$key")
   done
   if [ "${#missing_keys[@]}" -gt 0 ]; then
-    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}. Nothing was changed." >&2
+    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}," >&2
+    echo "or before the update that added these keys wrote them (a copy taken at the start of an update misses them). Nothing was changed." >&2
     echo "--existing-env takes the .env of a server that ran ${BUNDLE_VERSION}. For an older one, add to the saved file:" >&2
     echo "  DB_MONITOR_PASSWORD and GRAFANA_ADMIN_PASSWORD: KEY=<value from: openssl rand -hex 32>" >&2
     echo "  INTEGRATIONS_DOMAIN: the integrations hostname (see .env.example)" >&2
@@ -448,6 +474,8 @@ if [ "$MODE" = dead-server ]; then
   fi
   unset missing_keys key
 fi
+
+start_install_log
 
 # ── 1. Prerequisites ──────────────────────────────────────────────────────────
 # New install: whatever was already given via flags (empty is fine — preflight falls back to
@@ -906,6 +934,11 @@ REGISTRY=${REGISTRY}
   fi
   MONITORING_BLOCK=""
   if [ "$MONITORING" = yes ]; then
+    # Grafana refuses "Name <addr>" as its sender and restarts forever: give it the bare address
+    ALERT_SMTP_FROM="$MAIL_SENDER_EMAIL"
+    if [[ "$MAIL_SENDER_EMAIL" =~ \<([^\<\>]+)\>[[:space:]]*$ ]]; then
+      ALERT_SMTP_FROM="${BASH_REMATCH[1]}"
+    fi
     MONITORING_BLOCK="# Grafana at https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin). Alert email: ALERT_SMTP_ENABLED;
 # empty ALERT_SMTP_* reuse SMTP_*. See .env.example.
 GRAFANA_PORT=${GRAFANA_PORT}
@@ -915,6 +948,7 @@ ALERT_SMTP_HOST=${ALERT_SMTP_HOST}
 ALERT_SMTP_PORT=${ALERT_SMTP_PORT}
 ALERT_SMTP_USER=${ALERT_SMTP_USER}
 ALERT_SMTP_PASSWORD=${ALERT_SMTP_PASSWORD}
+ALERT_SMTP_FROM=${ALERT_SMTP_FROM}
 WATCHDOG_URL=${WATCHDOG_URL}
 "
   fi
@@ -1074,6 +1108,23 @@ if [ -n "$OFFLINE_FILE" ]; then
     echo "Once fixed, retry without regenerating secrets: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
     exit 1
   fi
+  # images.tar holds the images under their ghcr.io names; with a REGISTRY mirror the compose file asks for the
+  # mirror's names, which would be pulled (and fail on a server with no access). Tag the loaded ones to match.
+  REGISTRY_VALUE="$(env_value REGISTRY)"
+  REGISTRY_VALUE="${REGISTRY_VALUE%/}"
+  if [ -n "$REGISTRY_VALUE" ] && [ "$REGISTRY_VALUE" != "$DEFAULT_REGISTRY" ]; then
+    echo "Tagging the loaded images for your registry ${REGISTRY_VALUE}..."
+    if ! DEFAULT_REFS="$(REGISTRY="$DEFAULT_REGISTRY" docker compose -f "$COMPOSE_FILE" --profile '*' config --images)"; then
+      echo "Listing the images failed — see the error above. ${ENV_FILE} is kept." >&2
+      echo "Once fixed, retry without regenerating secrets: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
+      exit 1
+    fi
+    while IFS= read -r ref; do
+      [[ "$ref" == "${DEFAULT_REGISTRY}/"* ]] || continue
+      docker image inspect "$ref" > /dev/null 2>&1 || continue
+      docker tag "$ref" "${REGISTRY_VALUE}/${ref#"${DEFAULT_REGISTRY}"/}"
+    done <<< "$DEFAULT_REFS"
+  fi
   rm -rf "$OFFLINE_DIR"
   OFFLINE_DIR=""
 elif [ "$(env_value RELEASE_CHECK)" = off ] && [ "$MODE" = resume ]; then
@@ -1094,6 +1145,9 @@ fi
 # something on it is started, so start the bundled postgres and valkey (if used) and frontend
 # first (frontend is on the published-ports network), read the gateway, then start the app.
 echo "Starting the frontend and the bundled containers..."
+# Containers read these as other users (Grafana uid 472, Postgres, Fluent Bit and VictoriaMetrics as root without
+# DAC_OVERRIDE). An archive extracted under a hardened umask (027, CIS) leaves them unreadable to those users.
+chmod -R a+rX monitoring proxy postgres
 chmod 755 postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
 START_SERVICES=(frontend)
 if [ "$DATABASE_MODE" = "bundled" ]; then
@@ -1126,6 +1180,44 @@ if [ "$DATABASE_MODE" = "bundled" ]; then
     echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
     exit 1
   fi
+fi
+
+# ── 7b. Dead server: the database must not be ahead of, or behind a stop migration of, this bundle ──────────
+# The external database is the old server's production data, and this installer takes no restore point and
+# records no PITR time. So it only installs the version the old server ran. A bundle with a migration that
+# needs the app stopped (MIGRATE_STOP_APP in release.env) on a database below it is a newer version: that
+# one is installed through ./update.sh, which asks for the restore point and stops the app.
+if [ "$DEAD_SERVER" = true ]; then
+  echo "Reading the database version..."
+  DB_VERSION_OUT="$(docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate ./player-pulse migrate version < /dev/null 2>&1)" || {
+    echo "Reading the database version failed:" >&2
+    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
+    echo "Check DB_HOST, DB_PORT and the firewall of the database, then retry: ./install.sh --resume" >&2
+    exit 1
+  }
+  DB_VERSION_LINE="$(printf '%s\n' "$DB_VERSION_OUT" | grep '"msg":"current version"' | tail -n1 || true)"
+  DB_VERSION_N="$(sed -nE 's/.*"version":([0-9]+).*/\1/p' <<< "$DB_VERSION_LINE")"
+  DB_VERSION_DIRTY="$(sed -nE 's/.*"dirty":(true|false).*/\1/p' <<< "$DB_VERSION_LINE")"
+  if [ -z "$DB_VERSION_N" ] || [ -z "$DB_VERSION_DIRTY" ]; then
+    echo "Couldn't read the database version from:" >&2
+    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
+    exit 1
+  fi
+  if [ "$DB_VERSION_DIRTY" = true ]; then
+    echo "A database migration stopped halfway on this database (version ${DB_VERSION_N}, dirty). Nothing was changed on it." >&2
+    echo "Don't continue on this server: get the database back to a restore point (docs/backups.md), or contact support." >&2
+    exit 1
+  fi
+  for n in $(sed -n 's/^MIGRATE_STOP_APP=//p' release.env 2> /dev/null | tail -n1 | tr -d '"'); do
+    if [[ "$n" =~ ^[0-9]+$ ]] && (( n > DB_VERSION_N )); then
+      echo "This database is at migration ${DB_VERSION_N}, and ${BUNDLE_VERSION} has a migration (${n}) that needs the app stopped." >&2
+      echo "${BUNDLE_VERSION} is newer than the version the old server ran. Nothing was changed on the database." >&2
+      echo "Install the version the old server ran with --existing-env, then run ./update.sh ${BUNDLE_VERSION}:" >&2
+      echo "it asks for a restore point, saves the recovery time and stops the app for that migration." >&2
+      exit 1
+    fi
+  done
+  echo "The database is at migration ${DB_VERSION_N}."
 fi
 
 # ── 8. Database roles ─────────────────────────────────────────────────────────
@@ -1270,7 +1362,7 @@ echo "# Installation complete (bundle ${BUNDLE_VERSION})"
 echo "########################################################################"
 echo
 if [ "$DEAD_SERVER" = true ]; then
-  echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran, or newer."
+  echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran. For a newer one, run ./update.sh <version> now."
   echo "The database and files are the existing ones. Point DNS or your reverse proxy at this server."
   echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
   echo
@@ -1299,7 +1391,8 @@ if [ "$MONITORING" = yes ]; then
   echo "Grafana: https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin, password GRAFANA_ADMIN_PASSWORD in ${ENV_FILE})."
   echo "The alert rules are tuned for size S (docs/sizing.md)."
   if [ "$ALERT_SMTP_ENABLED" != true ]; then
-    echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_* in .env and run docker compose up -d grafana"
+    echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_ENABLED=true (and ALERT_SMTP_* for Mailgun) in .env, then run:"
+    echo "  docker compose -f ${COMPOSE_FILE} up -d grafana"
   fi
   echo
 fi

@@ -515,6 +515,10 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --existing-env=<path>          Dead server: set up this new server from the saved .env of an
                                  install whose database is an external Postgres. No prompts,
                                  and no secret is generated or changed
+  --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
+                                 instead of their flags, which every user on the server can see
+                                 in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
+                                 SMTP_PASSWORD, S3_SECRET_KEY, REDIS_PASSWORD, ALERT_SMTP_PASSWORD
   --env-copied                   Confirms that .env is copied off this server (for runs
                                  without questions)
   --non-interactive              Never ask; a missing value stops the install
@@ -527,17 +531,28 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 `--registry` is for a registry mirror of your own: see
 [Distribution](distribution.md#images-and-registry-mirrors).
 
-Example, fully non-interactive:
+`--mail-sender` may carry a display name (`"Your Company <noreply@yourcompany.com>"`).
+Grafana's alert email accepts only a bare address, so the installer writes the
+part inside `<...>` to `ALERT_SMTP_FROM` in `.env` and Grafana uses that.
+
+Example, fully non-interactive. The secrets go in a file that only you can read,
+not on the command line (a flag value shows in `ps` to every user on the
+server while the installer runs, and stays in your shell history and CI logs):
 
 ```bash
-./install.sh --non-interactive --env-copied \
+(umask 077; cat > ./install-secrets) <<'EOF'
+LICENSE_KEY=<your-license>
+SMTP_PASSWORD=...
+S3_SECRET_KEY=...
+EOF
+./install.sh --non-interactive --env-copied --secrets-file=./install-secrets \
   --domain=crm.yourcompany.com --integrations-domain=int.yourcompany.com \
   --super-admin-domain=admin.yourcompany.com \
-  --license=<your-license> --mail-provider=smtp --smtp-host=... --smtp-port=587 \
-  --smtp-username=... --smtp-password=... --mail-sender="Your Company <noreply@yourcompany.com>" \
+  --mail-provider=smtp --smtp-host=... --smtp-port=587 \
+  --smtp-username=... --mail-sender="Your Company <noreply@yourcompany.com>" \
   --super-admin-email=you@yourcompany.com \
   --s3-endpoint=https://fra1.digitaloceanspaces.com --s3-region=fra1 --s3-bucket=player-pulse-files \
-  --s3-access-key=... --s3-secret-key=... \
+  --s3-access-key=... \
   --database=managed --db-host=... --db-port=25060 --db-name=player_pulse \
   --db-admin-user=doadmin --db-ca-cert=./ca-certificate.crt --redis=bundled \
   --monitoring=yes --alert-email=ops@yourcompany.com
@@ -557,9 +572,13 @@ without it showing on screen or in your history:
 read -rs PGPASSWORD && export PGPASSWORD
 ```
 
-Values passed as flags end up in your shell history. If that matters on your
-server, leave the secret flags out and type those values at the prompts
-instead.
+The secret flags (`--license`, `--smtp-password`, `--mailgun-api-key`,
+`--s3-secret-key`, `--redis-password`, `--alert-smtp-password`) work, but their
+values are visible in `ps` to every local user while the installer runs and end
+up in your shell history. Use `--secrets-file`, which takes the same values from
+a file (mode 0600, one `KEY=value` per line), or leave them out of an
+interactive run and type them at the prompts. Delete the secrets file once the
+install has finished.
 
 ### Offline install
 
@@ -610,7 +629,11 @@ files are the existing ones: no prompt, and no secret is generated or
 changed.
 
 1. Prepare the new server as in sections 2 and 3, with the **same version**
-   the old server ran, or a newer one. Allow the new server's IP in the
+   the old server ran. To move to a newer version, install that same version
+   first, then run `./update.sh <version>`: the update takes a restore point
+   or asks for your point-in-time recovery, and this installer doesn't. (It
+   refuses a bundle whose database migrations need the app stopped on a
+   database that hasn't had them yet.) Allow the new server's IP in the
    database's and Redis provider's firewall.
 2. Copy the saved `.env` to the new server (for example to `/root/saved.env`,
    readable only by you), and the CA certificate files it names into
@@ -766,6 +789,18 @@ rendered file has the lines, commented out):
     allow 10.0.0.0/8;
     deny all;
 ```
+
+**This restricts the admin panel, not the super admin API.** The allow-list
+guards only the admin hostname. The CRM hostname (`BASE_DOMAIN`) proxies the
+whole `/api/v1`, and in this version a super admin can still sign in and use
+the API through it when no tenant has that domain (a multi-tenant install, or
+a fresh one before the first tenant's domain is `BASE_DOMAIN`). A new login
+location still needs the emailed step-up code, but the network restriction
+doesn't apply. If the CRM hostname is reachable from places the admin
+hostname isn't, treat the super admin password and the step-up mailbox as
+exposed to them, and use a strong, unique password. A later release will
+refuse super admin sign-in and tokens on any hostname but
+`SUPER_ADMIN_DOMAIN`.
 
 Once HTTPS works, you can also uncomment the `Strict-Transport-Security`
 line in each `server` block.
@@ -1156,6 +1191,15 @@ message says what happened, whether anything changed, and the command to run
 next. A re-run of the same `./update.sh <version>` continues an update that
 was interrupted.
 
+**Run it inside `tmux` or `screen`.** A migration can take many minutes, and a
+dropped SSH session would otherwise end the run in the middle of an update.
+The script ignores a hang-up while the migration itself runs, but not at the
+other steps. Everything a run prints is also written to
+`.update/update-<UTC time>.log` (the last 10 are kept), and every failure
+message names that file. Only one `update.sh` runs at a time: a second one is
+refused while the first holds `.update/lock`, or while a migration container
+is still running.
+
 ### Live and stopped updates
 
 - **Live (most updates):** the migrations run while the CRM keeps serving;
@@ -1242,6 +1286,22 @@ starts against before it asks.
 
 A second `--rollback` in a row is refused: update again, then roll back.
 
+**After a rollback to 1.7.x, don't run a plain `docker compose up -d`.** The
+1.7 compose file runs its `migrations` service before the app services, and
+on the newer database that service fails ("no migration found for version
+N"), so nothing is started. The same holds when an update failed and left
+1.7.x serving on a database that already has some of the new migrations.
+`update.sh` prints the command that works; it is the one the rollback itself
+used:
+
+```bash
+docker compose -f docker-compose.on-premise.yml up -d --no-deps --wait --remove-orphans <services>
+```
+
+(`<services>` is every service of the 1.7 compose except `migrations`; the
+message names them.) Use it after every `.env` change until you update
+again.
+
 ### Version jumps
 
 Each release names the oldest version it updates from directly
@@ -1312,6 +1372,32 @@ The update from 1.7.x runs as above. It also:
 - on an external database, asks for the `DB_ADMIN_USER` password, because the
   roles change (the new `pp_monitor`; see "Preparing a managed database" in
   section 2).
+
+**Flags on the first run.** The `update.sh` installed on a 1.7.x server knows
+only `--yes` and `--non-interactive`. It stops with "Unknown option" on
+`--env-copied`, `--own-snapshot` or `--offline` *before* it hands over to the
+1.8.0 script, and changes nothing. So:
+
+- an interactive first run takes no extra flags: `./update.sh 1.8.0`. The
+  1.8.0 script then asks for the `.env` copy and the restore point (answer
+  `own snapshot` there instead of passing `--own-snapshot`);
+- for a run without questions, or to use `--env-copied`, `--own-snapshot` or
+  `--offline`, put the 1.8.0 `update.sh` in place first, then run it with the
+  flags (this is what "Offline updates" above does for `--offline`):
+
+  ```bash
+  cd /opt/player-pulse
+  curl -fsSLO https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/download/v1.8.0/player-pulse-1.8.0.tar.gz
+  tar -xzf player-pulse-1.8.0.tar.gz --strip-components=1 player-pulse-1.8.0/update.sh
+  ./update.sh 1.8.0 --yes --non-interactive --env-copied
+  ```
+
+  (`/opt/player-pulse` stands for your install directory.) A first run that
+  stops asking for `--env-copied` prints the `cp` command that puts the
+  script in place.
+
+After the update, the 1.8.0 `update.sh` is the installed one, and every flag
+works.
 
 Everyone signs in once more after this update: sessions moved to the
 database. Monitoring stays off on an updated install until you turn it on:
