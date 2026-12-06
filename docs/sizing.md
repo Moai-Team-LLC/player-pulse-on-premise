@@ -1,5 +1,7 @@
 # Sizing
 
+[Русская версия](sizing.ru.md)
+
 How big the servers for Player Pulse should be. These are **starting points**:
 we revise them from measurements on our staging and from the monitoring of
 real installs. Watch your own install's memory, CPU and disk in Grafana

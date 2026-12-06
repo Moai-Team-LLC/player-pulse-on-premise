@@ -1,5 +1,7 @@
 # Player Pulse — On-Premise Installation Guide
 
+[Русская версия](setup-guide.ru.md)
+
 This guide walks you through installing Player Pulse on your own server, from a
 bare Linux machine to a fully running, publicly accessible CRM, and through
 updating it later.

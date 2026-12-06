@@ -1,5 +1,7 @@
 # Monitoring
 
+[Русская версия](monitoring.ru.md)
+
 The bundle has an optional `monitoring` profile: metrics, logs, dashboards
 and alerts, all on your server. Grafana is the one screen for them. Nothing
 leaves your server: Grafana's usage reporting, update checks, news feed and
