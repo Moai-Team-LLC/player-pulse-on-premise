@@ -92,6 +92,12 @@ while read -r key; do
   [ -n "$(env_value "$key" "${DIR}/.env")" ] || empty+=("$key")
 done < <(grep -E '^[A-Z_]+=.*#.*generated' "${DIR}/.env.example" | cut -d= -f1)
 check_eq "no empty generated key in .env" "${empty[*]:-}" ""
+# W30: the project name is written down (the install dir is named after the project), and Fluent Bit gets it
+check_eq "COMPOSE_PROJECT_NAME in .env" "$(env_value COMPOSE_PROJECT_NAME "${DIR}/.env")" "$P"
+fb_id="$(container_of "$P" fluentbit)"
+if [ -n "$fb_id" ]; then
+  check "fluentbit has COMPOSE_PROJECT=${P}" bash -c "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '$fb_id' | grep -qx 'COMPOSE_PROJECT=${P}'"
+fi
 check "initial-admin-password is 0600" test "$(stat -c '%a' "${DIR}/initial-admin-password")" = 600
 
 step "proxy/render-nginx.sh"

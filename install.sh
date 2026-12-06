@@ -907,6 +907,9 @@ else
   BOOTSTRAP_SUPER_ADMIN_PASSWORD="$(openssl rand -hex 32)"
   DOCKER_ROOT_DIR="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
   DOCKER_ROOT_DIR="${DOCKER_ROOT_DIR:-/var/lib/docker}"
+  # The project name compose derives from this directory, written down: Fluent Bit ships only this project's
+  # container logs and gets the name from COMPOSE_PROJECT_NAME (update.sh writes it for upgraded installs).
+  COMPOSE_PROJECT_NAME="$(basename "$SCRIPT_DIR" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[^a-z0-9]*//')"
 
   echo "Secrets generated."
   echo
@@ -1071,6 +1074,8 @@ GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
 ${MONITORING_BLOCK}
 # Docker's data directory, for reading container logs (monitoring)
 DOCKER_ROOT_DIR=${DOCKER_ROOT_DIR}
+# The compose project name (the install directory's name), for the monitoring log filter
+COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
 ${RELEASE_CHECK_BLOCK}
 EOF
 

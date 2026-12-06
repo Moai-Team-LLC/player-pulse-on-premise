@@ -715,7 +715,17 @@ step_1_8_0_db_max_conns() {
   say "Removed DB_MAX_CONNS=10 from .env (the 1.7 default): each service now has its own pool size, see the connection table in the setup guide."
 }
 
+# Added in 1.8.0, phase pre: Fluent Bit's log filter reads COMPOSE_PROJECT_NAME from .env, and with it unset it
+# would ship every container on the host. The name compose already derives from this directory is written down
+# (the project doesn't change).
+step_1_8_0_project_name() {
+  [ -z "$(env_value COMPOSE_PROJECT_NAME)" ] || return 0
+  set_env_value COMPOSE_PROJECT_NAME "$(project_name)"
+  say "Set COMPOSE_PROJECT_NAME=$(project_name) in .env (the project name compose already uses), so the monitoring log filter knows it."
+}
+
 run_pre_env_steps() {
+  step_1_8_0_project_name
   step_1_8_0_webhooks_port
   step_1_8_0_alert_from
   step_1_8_0_docker_root
