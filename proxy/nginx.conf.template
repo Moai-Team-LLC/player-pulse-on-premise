@@ -4,7 +4,9 @@
 # Rerun the script after changing hostnames or ports in .env, instead of editing the rendered file.
 #
 # Copy the rendered file into /etc/nginx/conf.d/, run `nginx -t`, reload nginx, then let
-# certbot add TLS: certbot --nginx --redirect -d <each hostname>.
+# certbot add TLS: certbot --nginx --redirect -d <each hostname>. On a re-run, first keep the
+# installed file as player-pulse.conf.bak: the copy drops certbot's HTTPS lines, and the script
+# prints the command that puts the .bak back if nginx -t or certbot fails.
 #
 # Every location repeats its proxy_set_header lines on purpose: nginx doesn't inherit them
 # into a location that sets any of its own.

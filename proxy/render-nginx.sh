@@ -182,9 +182,13 @@ Wrote $OUTPUT
 
 Next steps on the nginx host, one right after another (step 1 drops the HTTPS lines certbot added
 on an earlier run, step 3 puts them back):
+  Before step 1, keep the current config (skip it on a first install, when there is none yet):
+     sudo cp -p /etc/nginx/conf.d/player-pulse.conf /etc/nginx/conf.d/player-pulse.conf.bak
   1. sudo cp $OUTPUT /etc/nginx/conf.d/player-pulse.conf
   2. sudo nginx -t && sudo systemctl reload nginx
   3. sudo certbot --nginx --redirect --keep-until-expiring$(for h in $all_hosts ${REDIRECT_FROM[@]+"${REDIRECT_FROM[@]}"}; do printf ' -d %s' "$h"; done)
+If step 2 or 3 fails, HTTPS stays down until you put the old config back:
+     sudo cp -p /etc/nginx/conf.d/player-pulse.conf.bak /etc/nginx/conf.d/player-pulse.conf && sudo nginx -t && sudo systemctl reload nginx
 The admin hostname should be internal only: see the allow/deny lines in its server block.
 Keep this command for the next run: hosts not passed again are dropped from the config.
   ./proxy/render-nginx.sh${ARGS:+ $ARGS}
