@@ -59,6 +59,16 @@ the images under their `ghcr.io/moai-team-llc/...` names. After loading it,
 with the mirror's name (`docker tag`), so compose finds them and pulls
 nothing. The mirror itself isn't contacted.
 
+**Checking the images.** A tag can be moved after a release, so the archive
+carries `images.lock`: one line per image, `<image> <image ID>`, written at
+release time from the images the release was built with. After the pull or
+the offline load, and before anything starts, `install.sh` and `update.sh`
+compare every image with it. If an image is another one, or has no line, they
+stop and name it; `update.sh` has not touched the running version by then.
+The image ID is the same after a registry pull, an offline load and a mirror
+copy, so a mirror passes as long as it holds the same images. `images.lock`
+is covered by the archive's checksum and signature like every file in it.
+
 ### Third-party images
 
 The bundle runs these open-source images: Postgres, Valkey, VictoriaMetrics,

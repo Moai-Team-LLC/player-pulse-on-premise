@@ -18,6 +18,9 @@ release notes. Versions up to 1.7.0 predate this file: see the
 - Third-party images (Postgres, Valkey, the monitoring components) are mirrored by digest into
   `ghcr.io/moai-team-llc/third-party/`, scanned with Trivy and signed; `THIRD_PARTY.md` lists their versions,
   licences and sources, `third-party.lock` their digests
+- `images.lock` in every archive (image ID per image): `install.sh` and `update.sh` check every pulled or loaded
+  image against it before anything starts, so a tag that was moved after the release is refused, naming the image
+  (`docs/distribution.md`)
 - `REGISTRY` in `.env` (`install.sh --registry=`): pull every image through your own registry mirror
 - Optional `monitoring` profile, on by default at install (`--monitoring=no` to skip): VictoriaMetrics (30 days),
   VictoriaLogs (14 days), Grafana under the admin hostname at `/grafana/`, Fluent Bit, node_exporter and

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # offline-install: every image of the bundle is removed from this Docker first, then install.sh --offline=<bundle>
 # loads them from images.tar. Docker's event log proves no pull was attempted during the install, and .env
-# gets RELEASE_CHECK=off.
+# gets RELEASE_CHECK=off. images.lock (from release/package.sh, in the archive) is checked after the load: an image
+# it doesn't name, or has no line for, is refused before anything starts (W18).
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -73,5 +74,35 @@ pp_compose "$DIR" down -v >/dev/null 2>&1 || true
 for img in "${images[@]}"; do
   docker image rm "${mirror}/${img#"${IMAGE_PREFIX}"/}" >/dev/null 2>&1 || true
 done
+
+step "images.lock is checked after the load: a swapped image and a missing line are refused, nothing starts (W18)"
+frontend_ref="${FRONTEND_REPO}:${TEST_VERSION}"
+extract_bundle "$bundle" "$DIR"
+[ -f "${DIR}/images.lock" ] || fail "the archive has no images.lock"
+for img in "${images[@]}"; do
+  [ "$(awk -v r="$img" '$1 == r { n++ } END { print n + 0 }' "${DIR}/images.lock")" = 1 ] || fail "images.lock has no single line for ${img}"
+done
+say "ok  images.lock has one line for each of the ${#images[@]} images"
+# the lock names another image ID for the frontend, as if the registry served a different image under the tag
+awk -v r="$frontend_ref" -v id="$(printf 'sha256:%064d' 0)" '$1 == r { $2 = id } { print }' "${DIR}/images.lock" >"${DIR}/images.lock.new"
+mv "${DIR}/images.lock.new" "${DIR}/images.lock"
+install_flags no
+swap_log="${PP_TEST_WORK}/${P}.swap.log"
+if run_logged "$swap_log" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --database=bundled --offline="$bundle"; then
+  fail "install.sh accepted an image that images.lock doesn't name" "$swap_log"
+fi
+check "the message names the image" grep -q "Image ${frontend_ref}: its ID" "$swap_log"
+check "the message names images.lock" grep -q 'images.lock' "$swap_log"
+check_eq "containers created by the refused install" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}" | wc -l | tr -d ' ')" "0"
+# a lock without a line for an image is refused too
+extract_bundle "$bundle" "$DIR"
+grep -v "^${frontend_ref} " "${DIR}/images.lock" >"${DIR}/images.lock.new"
+mv "${DIR}/images.lock.new" "${DIR}/images.lock"
+install_flags no
+if run_logged "$swap_log" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --database=bundled --offline="$bundle"; then
+  fail "install.sh accepted an image that images.lock has no line for" "$swap_log"
+fi
+check "the message names the image with no line" grep -q "Image ${frontend_ref}: images.lock has no line" "$swap_log"
+check_eq "containers created by the refused install" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}" | wc -l | tr -d ' ')" "0"
 
 scenario_end

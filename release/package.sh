@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Builds the release files of one bundle version from this working tree:
-#   player-pulse-<version>.tar.gz          the bundle (top dir player-pulse-<version>/)
+#   player-pulse-<version>.tar.gz          the bundle (top dir player-pulse-<version>/), with images.lock: one
+#                                          "<image ref> <image ID>" line per image of every profile, which install.sh
+#                                          and update.sh check the pulled or loaded images against. Every image is
+#                                          therefore present locally or pulled (linux/amd64), also without --offline
 #   SHA256SUMS                             one line, for the archive
 # and with --offline also:
 #   player-pulse-<version>-offline.tar     the archive + images.tar (docker save of every image of every profile)
@@ -10,15 +13,15 @@
 # Used by .github/workflows/release.yml and by the bundle test harness (tests/). It never pushes or uploads anything.
 #
 # Usage: release/package.sh <version> [--offline] [--dry-run] [--out <dir>]
-#   --offline   also build the offline bundle; images already present locally are used as they are, others are
-#               pulled (linux/amd64)
+#   --offline   also build the offline bundle (images.tar); images already present locally are used as they are,
+#               others are pulled (linux/amd64)
 #   --dry-run   print the archive's file list and the image list, build nothing
 #   --out       where the files go (default: dist/ in the repository root; a relative path is taken from the
 #               current directory)
 set -euo pipefail
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -148,7 +151,7 @@ if [ "$dry_run" -eq 1 ]; then
     echo "  monitoring/grafana/plugins/${p_id}/  (${p_id} ${p_version}, from ${p_url})"
   done
   echo
-  echo "Offline bundle ${offline_tar} images (images.tar):"
+  echo "Images (images.lock in the archive, images.tar in the offline bundle ${offline_tar}):"
   for img in "${images[@]}"; do
     echo "  ${img}"
   done
@@ -168,6 +171,45 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stage="$work/$top"
 mkdir -p "$stage"
+
+# Every image must be on this Docker: a local one is used as it is, any other is pulled. Its image ID (the config
+# digest: the same after a registry pull, a docker load and a REGISTRY mirror retag, unlike a RepoDigest) goes into
+# images.lock, which install.sh and update.sh check the client's images against.
+lock_lines=()
+for img in "${images[@]}"; do
+  local_img=0
+  if docker image inspect "$img" >/dev/null 2>&1; then
+    local_img=1
+    platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$img")"
+    [ "$platform" = "linux/amd64" ] || warn "using local $img built for $platform, not linux/amd64"
+    echo "Using local $img"
+  else
+    echo "Pulling $img"
+    docker pull --platform linux/amd64 "$img" >/dev/null || die "pulling $img failed. Nothing was built. Log in to the registry or build the image, then run this again."
+  fi
+  # A third-party image must be the one third-party.lock pins (by its index digest).
+  case "$img" in
+    */third-party/*)
+      ref="${img##*/third-party/}"
+      locked="$(awk -v n="${ref%%:*}" -v t="${ref#*:}" '$1 == n && $3 == t { sub(/.*@/, "", $2); print $2 }' third-party.lock)"
+      if [ -z "$locked" ]; then
+        die "$img has no line in third-party.lock. Nothing was built. Add the image to third-party.lock (lint checks both agree), then run this again."
+      fi
+      repo_digests="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img")"
+      if ! grep -q "@${locked}\$" <<<"$repo_digests"; then
+        if [ "$local_img" -eq 1 ]; then
+          warn "local $img doesn't carry the digest ${locked} from third-party.lock; using it as it is"
+        else
+          die "the registry served $img with a digest other than ${locked} (third-party.lock). Nothing was built. Find out why the tag moved before releasing."
+        fi
+      fi
+      ;;
+  esac
+  image_id="$(docker image inspect -f '{{.Id}}' "$img")"
+  [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || die "$img has the image ID '${image_id}', not a sha256 digest. Nothing was built."
+  lock_lines+=("$img $image_id")
+done
+printf '%s\n' "${lock_lines[@]}" >"$stage/images.lock"
 
 for f in "${files[@]}"; do
   if [ ! -e "$f" ] && [ ! -L "$f" ]; then
@@ -212,36 +254,6 @@ fi
 echo "Built $out/$archive"
 
 if [ "$offline" -eq 1 ]; then
-  for img in "${images[@]}"; do
-    local_img=0
-    if docker image inspect "$img" >/dev/null 2>&1; then
-      local_img=1
-      platform="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$img")"
-      [ "$platform" = "linux/amd64" ] || warn "using local $img built for $platform, not linux/amd64"
-      echo "Using local $img"
-    else
-      echo "Pulling $img"
-      docker pull --platform linux/amd64 "$img" >/dev/null || die "pulling $img failed. Nothing was published; $out/$archive and SHA256SUMS are built, the offline bundle is not. Log in to the registry or build the image, then run this again."
-    fi
-    # A third-party image must be the one third-party.lock pins (by its index digest).
-    case "$img" in
-      */third-party/*)
-        ref="${img##*/third-party/}"
-        locked="$(awk -v n="${ref%%:*}" -v t="${ref#*:}" '$1 == n && $3 == t { sub(/.*@/, "", $2); print $2 }' third-party.lock)"
-        if [ -z "$locked" ]; then
-          die "$img has no line in third-party.lock. Nothing was published; the offline bundle is not built. Add the image to third-party.lock (lint checks both agree), then run this again."
-        fi
-        repo_digests="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$img")"
-        if ! grep -q "@${locked}\$" <<<"$repo_digests"; then
-          if [ "$local_img" -eq 1 ]; then
-            warn "local $img doesn't carry the digest ${locked} from third-party.lock; using it as it is"
-          else
-            die "the registry served $img with a digest other than ${locked} (third-party.lock). Nothing was published; the offline bundle is not built. Find out why the tag moved before releasing."
-          fi
-        fi
-        ;;
-    esac
-  done
   bundle="$work/offline"
   mkdir -p "$bundle"
   cp "$out/$archive" "$bundle/$archive"

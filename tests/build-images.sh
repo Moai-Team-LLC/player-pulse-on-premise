@@ -16,7 +16,9 @@
 #   5. the public frontend 1.6.0 and super-admin 1.3.0 images retagged for every test version; the
 #      third-party images from third-party.lock (by digest) under the names the compose file uses
 #   6. the test bundles: release/package.sh 1.8.0-test --offline on a copy of the working tree (the full
-#      bundle), plus "thin" variants whose images.tar holds only their own product images
+#      bundle), plus "thin" variants whose images.tar holds only their own product images. package.sh writes
+#      images.lock from the images on this Docker (every one is local, so none is pulled): the harness's own lock,
+#      which install.sh and update.sh check the loaded images against
 #
 # Usage: PP_TEST_WORK=<dir> tests/build-images.sh      (tests/run.sh sets it)
 # Env:   BACKEND_DIR (default ../player-pulse), BACKEND_REF (default dev),

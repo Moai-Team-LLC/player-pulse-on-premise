@@ -1100,6 +1100,46 @@ mkdir -p certs
 chmod 755 certs
 
 # ── 6. Images ─────────────────────────────────────────────────────────────────
+# verify_images [compose profile flags]: every image those profiles ask for must be on this Docker with the image ID
+# images.lock (from the release archive, written by release/package.sh) has for it. The lock names the ghcr.io
+# images; with a REGISTRY mirror the same IDs are looked up under the mirror's names. Prints each bad image and
+# returns 1 when the lock is missing, an image has no line, is missing or is a different image.
+verify_images() {
+  local lock="${SCRIPT_DIR}/images.lock" registry refs ref locked_ref want got bad=0
+  if [ ! -f "$lock" ]; then
+    echo "images.lock is missing from ${SCRIPT_DIR}, so the images can't be checked. Nothing was started." >&2
+    echo "Use the release archive of ${BUNDLE_VERSION} (or its offline bundle), not a copy of the repository." >&2
+    return 1
+  fi
+  registry="$(env_value REGISTRY)"
+  registry="${registry%/}"
+  if ! refs="$(docker compose -f "$COMPOSE_FILE" "$@" config --images | sort -u)"; then
+    echo "Listing the images failed — see the error above." >&2
+    return 1
+  fi
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    locked_ref="$ref"
+    if [ -n "$registry" ] && [ "$registry" != "$DEFAULT_REGISTRY" ] && [[ "$ref" == "${registry}/"* ]]; then
+      locked_ref="${DEFAULT_REGISTRY}/${ref#"${registry}/"}"
+    fi
+    want="$(awk -v r="$locked_ref" '$1 == r { print $2; exit }' "$lock")"
+    if [ -z "$want" ]; then
+      echo "Image ${ref}: images.lock has no line for it." >&2
+      bad=1
+      continue
+    fi
+    if ! got="$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)"; then
+      echo "Image ${ref}: not on this server." >&2
+      bad=1
+    elif [ "$got" != "$want" ]; then
+      echo "Image ${ref}: its ID ${got} is not the one images.lock names for this release (${want})." >&2
+      bad=1
+    fi
+  done <<< "$refs"
+  [ "$bad" -eq 0 ]
+}
+
 # Every profile in COMPOSE_PROFILES (compose reads .env), plus the migrate service.
 if [ -n "$OFFLINE_FILE" ]; then
   echo "Loading the images from the offline bundle (a few minutes)..."
@@ -1138,6 +1178,28 @@ else
     exit 1
   fi
 fi
+
+# What was pulled or loaded must be what this release was built with, before anything starts. A bundle loads every
+# profile's images; a pull (or the images of an earlier offline install) covers the profiles in use and migrate.
+VERIFY_PROFILES=()
+if [ -n "$OFFLINE_FILE" ]; then
+  VERIFY_PROFILES=(--profile '*')
+else
+  for p in $(env_value COMPOSE_PROFILES | tr ',' ' ') migrate; do
+    VERIFY_PROFILES+=(--profile "$p")
+  done
+fi
+echo "Checking the images against images.lock..."
+if ! verify_images "${VERIFY_PROFILES[@]}"; then
+  echo "The images are not the ones this release was built with. Nothing was started; no container, volume or data was changed (${ENV_FILE} is kept)." >&2
+  if [ -n "$OFFLINE_FILE" ]; then
+    echo "Download the offline bundle again from the release page, then re-run: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
+  else
+    echo "Pull the images again (a mirror: copy them again from ghcr.io), then re-run: ./install.sh --resume" >&2
+  fi
+  exit 1
+fi
+echo "Images OK."
 
 # ── 7. Frontend and bundled containers ────────────────────────────────────────
 # A reverse proxy on this server reaches the containers through the Docker network gateway, so
