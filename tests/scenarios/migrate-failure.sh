@@ -38,6 +38,10 @@ if run_update "$DIR" "$log" 1.8.1-badmig --offline "$(bundle_path badmig)" --yes
 fi
 check "the message has the re-run line" grep -q 'Re-run the same command' "$log"
 check "the message says the old version still serves" grep -q 'old version is still serving' "$log"
+# W14: the run's whole output is also in .update/update-<UTC>.log, and the failure names that file
+check "the message names the run log" grep -q 'The full output of this run is in .update/update-.*\.log' "$log"
+run_log="$(sed -n 's/^The full output of this run is in //; s/\.$//p' "$log" | tail -n1)"
+check "the run log holds the migrate step" grep -q 'Running the database migrations' "${DIR}/${run_log}"
 assert_serving
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
