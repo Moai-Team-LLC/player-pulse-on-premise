@@ -296,6 +296,40 @@ tenant_count() {
   db_sql "$1" "SELECT count(*) FROM tenants WHERE name = '$2'"
 }
 
+# seed_transactions <dir> <tag> <count> <step>: inserts <count> transactions (external ids <tag>-1..<count>) for
+# the player pp-test-player of the project pp-test-tx (both made on the first call, under the tenant
+# pp-test-before). Transaction n is created n*<step> ago (an interval such as '40 days'), so the rows land in
+# different months; the amounts have 18 decimals, one currency is longer than 3 characters. Works on the 1.7 table
+# and on the partitioned one (same columns).
+seed_transactions() {
+  local dir="$1" tag="$2" count="$3" step="$4"
+  db_sql "$dir" "
+    INSERT INTO projects (tenant_id, name, primary_geo)
+    SELECT t.id, 'pp-test-tx', 'CIS' FROM tenants t
+    WHERE t.name = 'pp-test-before' AND NOT EXISTS (SELECT 1 FROM projects WHERE name = 'pp-test-tx');
+    INSERT INTO players (project_id, external_id)
+    SELECT p.id, 'pp-test-player' FROM projects p
+    WHERE p.name = 'pp-test-tx' AND NOT EXISTS (SELECT 1 FROM players WHERE project_id = p.id AND external_id = 'pp-test-player');
+    INSERT INTO transactions (player_id, project_id, external_transaction_id, type, amount, currency, provider, payment_method, status, created_at)
+    SELECT pl.id, pl.project_id, '${tag}-' || g, 1 + g % 2, g * 12.345678901234567891,
+           CASE WHEN g % 2 = 0 THEN 'USDT' ELSE 'USD' END, 'pp-test-provider', 'card', 1 + g % 3, now() - g * interval '${step}'
+    FROM players pl, generate_series(1, ${count}) AS g
+    WHERE pl.external_id = 'pp-test-player';" >/dev/null
+}
+
+# tx_state <dir>: "<count> <md5>" of every transaction (ids and all columns, in id order), to compare before and
+# after a conversion of the table.
+tx_state() {
+  db_sql "$1" "SELECT count(*) || ' ' || coalesce(md5(string_agg(concat_ws('|', id, player_id, project_id, external_transaction_id, type, amount,
+    currency, provider, payment_method, status, provider_error_code, provider_error_message, created_at, updated_at, synced_at), ';' ORDER BY id)), '-')
+    FROM transactions"
+}
+
+# tx_relkind <dir>: p when transactions is partitioned (1.8's table), r when it is the plain 1.7 table.
+tx_relkind() {
+  db_sql "$1" "SELECT relkind FROM pg_class WHERE oid = 'transactions'::regclass"
+}
+
 # ── Super admin API ──────────────────────────────────────────────────────────
 # sa_login <dir> <password file|-env>: logs the super admin in through the api port with Host: admin.test
 # and sets SA_COOKIE (a Cookie header value) and SA_VERSION (X-App-Version of the verify response).
@@ -640,6 +674,7 @@ LEGACY_NOT_APP=" postgres redis frontend superadmin migrations "
 # admin session and a tenant "pp-test-before", then 1.8's update.sh <TEST_VERSION> --offline <bundle> --yes
 # --env-copied. While the update runs, the migrate step is watched (its `migrate up` container):
 #   MIGRATE_SEEN=true|false, RUNNING_DURING (services running then), API_DURING (GET /api/v1/tenants status).
+# The install gets 3 transactions on 1.7.0 (seed_transactions); TX_BEFORE is their tx_state.
 # Sets UPD_RC (update.sh's exit code), UPD_LOG, LEGACY_ROLES (the 1.7.0 app roles) and LEGACY_SERVICES
 # (every 1.7.0 service running before the update).
 legacy_upgrade() {
@@ -649,6 +684,9 @@ legacy_upgrade() {
   install_legacy
   check "1.7.0: super admin login" sa_login "$DIR" -env
   check "1.7.0: create tenant pp-test-before" create_tenant pp-test-before
+  check "1.7.0: write 3 transactions" seed_transactions "$DIR" before 3 '40 days'
+  TX_BEFORE="$(tx_state "$DIR")"
+  check_eq "1.7.0: 3 transactions in the table" "${TX_BEFORE%% *}" "3"
   bundle="$(bundle_path "$label")"
   copy_bundle_update_sh "$bundle" "$DIR"
   # the 1.7.0 hand-off's own checks on the fetched script (1.7.0 update.sh:252-264)
