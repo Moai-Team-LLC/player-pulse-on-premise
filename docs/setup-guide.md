@@ -790,6 +790,18 @@ rendered file has the lines, commented out):
     deny all;
 ```
 
+**This restricts the admin panel, not the super admin API.** The allow-list
+guards only the admin hostname. The CRM hostname (`BASE_DOMAIN`) proxies the
+whole `/api/v1`, and in this version a super admin can still sign in and use
+the API through it when no tenant has that domain (a multi-tenant install, or
+a fresh one before the first tenant's domain is `BASE_DOMAIN`). A new login
+location still needs the emailed step-up code, but the network restriction
+doesn't apply. If the CRM hostname is reachable from places the admin
+hostname isn't, treat the super admin password and the step-up mailbox as
+exposed to them, and use a strong, unique password. A later release will
+refuse super admin sign-in and tokens on any hostname but
+`SUPER_ADMIN_DOMAIN`.
+
 Once HTTPS works, you can also uncomment the `Strict-Transport-Security`
 line in each `server` block.
 
