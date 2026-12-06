@@ -254,6 +254,13 @@ expect_stub admin.test /grafana/ grafana
 # integrations never routes the staff API; the CRM hostname never serves Grafana
 expect_stub int.test /api/v1/x connector
 expect_stub crm.test /grafana/ frontend
+# Grafana's unauthenticated metrics endpoint is not served through the admin hostname
+fetch proxy admin.test /grafana/metrics
+if [ "$STATUS" = 403 ]; then
+  pass "admin.test/grafana/metrics → 403"
+else
+  fail "admin.test/grafana/metrics → 403" "got status '$STATUS', body '$BODY'"
+fi
 
 # Websocket upgrade reaches api with the upgrade headers.
 fetch proxy crm.test /api/v1/ws -H 'Upgrade: websocket' -H 'Connection: Upgrade'

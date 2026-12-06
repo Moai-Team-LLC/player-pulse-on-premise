@@ -166,6 +166,12 @@ server {
     }
 #@monitoring-begin
 
+    # Grafana's own Prometheus endpoint answers without a login: VictoriaMetrics scrapes it on the internal network,
+    # nobody needs it through the admin hostname.
+    location = /grafana/metrics {
+        deny all;
+    }
+
     # Grafana (monitoring profile), served under /grafana/; the upgrade headers are for Grafana Live.
     location /grafana/ {
         proxy_pass http://@UPSTREAM_HOST@:@GRAFANA_PORT@;
