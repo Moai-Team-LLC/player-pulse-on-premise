@@ -5,6 +5,8 @@
 #   stopped-all        MIGRATE_STOP_APP=<stop migration>, MIGRATE_STOP_ROLES=""         (every app role stops)
 #   stopped-connector  MIGRATE_STOP_APP=<stop migration>, MIGRATE_STOP_ROLES="connector"
 #   badroles           MIGRATE_STOP_ROLES="no_such_role": stops before anything changes
+# Three transactions are written on 1.7.0; after the update they are intact (ids and every column, which covers
+# migration 49's up conversion when the backend has it).
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -18,6 +20,10 @@ assert_upgraded() {
   check "healthy after the update" wait_healthy "$P" 300
   check_eq "migrate version = the backend's highest migration, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
   check_eq "the tenant made on 1.7.0 still exists" "$(tenant_count "$DIR" pp-test-before)" "1"
+  check_eq "the 3 transactions made on 1.7.0 are intact (count, ids, every column)" "$(tx_state "$DIR")" "$TX_BEFORE"
+  if [ "$mode" = stopped ] && [ "$STOP_FROM" = 49 ]; then
+    check_eq "migration 49 converted transactions to a partitioned table" "$(tx_relkind "$DIR")" "p"
+  fi
   line="$(last_update_log_line "$DIR")"
   check_eq ".update_log: to" "$(log_field "$line" to)" "$TEST_VERSION"
   check_eq ".update_log: from" "$(log_field "$line" from)" "$LEGACY_VERSION"
@@ -98,6 +104,7 @@ legacy_upgrade upgrade-badroles badroles
 check "the message names no_such_role" grep -q no_such_role "$UPD_LOG"
 check_eq "migrate step never ran" "$MIGRATE_SEEN" "false"
 check_eq ".env unchanged" "$(sha256sum "${DIR}/.env" | cut -d' ' -f1)" "$ENV_SUM_BEFORE"
+check_eq "transactions unchanged" "$(tx_state "$DIR")" "$TX_BEFORE"
 check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
 check "docker-compose.on-premise.yml is still 1.7.0's" bash -c "cd '$REPO_DIR' && git show 'v${LEGACY_VERSION}:docker-compose.on-premise.yml' | cmp -s - '${DIR}/docker-compose.on-premise.yml'"
 check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
