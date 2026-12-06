@@ -139,6 +139,8 @@ log2="${PP_TEST_WORK}/${P}.badmigstop.rollback.log"
 run_update "$DIR" "$log2" --rollback --yes || fail "update.sh --rollback after the restore failed" "$log2"
 assert_serving
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+# W42: the stage was kept for the down files; the finished --rollback removes it
+check "the finished --rollback removed the stage" test ! -e "$stage"
 
 step "stopped, the bad file below the declared one: 1.8.1-badmigbelow"
 log="${PP_TEST_WORK}/${P}.badmigbelow.log"

@@ -32,6 +32,8 @@ check_eq ".update_log: to" "$(log_field "$line" to)" "$TEST_VERSION"
 check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
 check "the line before records the unhealthy update" bash -c "tail -n2 '${DIR}/.update_log' | head -n1 | grep -q 'to=1.8.1-broken mode=live result=unhealthy'"
 check "1.8.0-test healthy again" wait_healthy "$P" 300
+# W42: the stage of the rolled-back update (images.tar on an offline one) is removed
+check "no stage of 1.8.1-broken left" test ! -e "${DIR}/.update/1.8.1-broken"
 check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
 check_eq "api runs ${TEST_VERSION}" "$(service_image "$P" api)" "${BACKEND_REPO}:${TEST_VERSION}"
 check "the rolled-back api still gets the override" bash -c "docker exec '$(container_of "$P" api)' env | grep -qx 'PP_TEST_OVERRIDE=1'"
@@ -49,6 +51,7 @@ check_eq ".update_log: result" "$(log_field "$line" result)" "unhealthy"
 check "no automatic rollback" bash -c "! grep -q 'rolled back to' '$log'"
 check "the message shows --rollback" grep -q -- 'update.sh --rollback' "$log"
 check "the message shows the restore point" grep -q 'backups/' "$log"
+check "no stage of 1.8.1-brokenstop left" test ! -e "${DIR}/.update/1.8.1-brokenstop"
 check_eq "api runs 1.8.1-brokenstop (not rolled back)" "$(service_image "$P" api)" "${BACKEND_REPO}:1.8.1-brokenstop"
 
 step "stopped: update.sh --rollback --yes"

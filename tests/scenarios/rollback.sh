@@ -49,6 +49,7 @@ rollback_variant() {
   fi
   say "ok  update.sh --rollback --yes exited 0"
   check "1.7.0 healthy again" wait_healthy "$P" 300
+  check "no stage of ${TEST_VERSION} left after the rollback" test ! -e "${DIR}/.update/${TEST_VERSION}"
   started="$(docker events --since "$since" --until "$(($(date +%s) + 1))" --filter "label=com.docker.compose.project=${P}" \
     --filter event=start --format '{{index .Actor.Attributes "com.docker.compose.service"}}' | sort -u | tr '\n' ' ')"
   [[ " $started " != *" migrations "* ]] || fail "the rollback ran 1.7.0's migrations service (started: ${started})"

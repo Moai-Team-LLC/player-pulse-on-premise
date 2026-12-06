@@ -1159,6 +1159,7 @@ rollback() {
       die "Start it again once fixed: $(rollback_command_hint)"
     fi
     echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
+    [ -z "$to" ] || rm -rf "${UPDATE_DIR:?}/${to}"
     say "${current} is running again."
     exit 0
   fi
@@ -1215,6 +1216,7 @@ rollback() {
     die "The files and .env of ${target} are back in place. Start it again once fixed:" "  $(rollback_command_hint)"
   fi
   echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
+  [ -z "$current" ] || rm -rf "${UPDATE_DIR:?}/${current}"
   say
   say "Rolled back to ${target}. All services are healthy."
   warn_plain_up "$target"
@@ -1917,6 +1919,8 @@ finish_update() {
       put_back_previous "$VERSION"
       rm -f "$PLAN_FILE"
       PHASE=""
+      # the update is over: its stage (with images.tar on an offline update) is dead weight
+      rm -rf "$STAGE"
       if start_previous; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
         warn_plain_up "$from"
@@ -1933,6 +1937,8 @@ finish_update() {
     echo "time=$(utc_now) from=${from} to=${VERSION} mode=stopped result=unhealthy db_before=${db_before} db_after=${db_after} stop_from=${stop_from} stop_roles=${stop_roles_log} migrate_s=${migrate_s} restore=${restore}" >> "$UPDATE_LOG"
     rm -f "$PLAN_FILE"
     PHASE=""
+    # --rollback works from the installed files and .update/previous/, not from the stage
+    rm -rf "$STAGE"
     err ""
     err "This update changed the database with the app stopped, so it isn't rolled back automatically."
     err "Two ways back:"
