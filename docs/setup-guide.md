@@ -1179,6 +1179,15 @@ message says what happened, whether anything changed, and the command to run
 next. A re-run of the same `./update.sh <version>` continues an update that
 was interrupted.
 
+**Run it inside `tmux` or `screen`.** A migration can take many minutes, and a
+dropped SSH session would otherwise end the run in the middle of an update.
+The script ignores a hang-up while the migration itself runs, but not at the
+other steps. Everything a run prints is also written to
+`.update/update-<UTC time>.log` (the last 10 are kept), and every failure
+message names that file. Only one `update.sh` runs at a time: a second one is
+refused while the first holds `.update/lock`, or while a migration container
+is still running.
+
 ### Live and stopped updates
 
 - **Live (most updates):** the migrations run while the CRM keeps serving;

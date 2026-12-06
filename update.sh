@@ -79,6 +79,9 @@ MODE="update"
 PROJECT=""
 STAGE=""
 RESTORE_POINT=""
+# the log of this run (start_run_log) and the tee process that writes it
+RUN_LOG=""
+TEE_PID=""
 # MIGRATE_SINGLE_TX of the release being installed (space-separated migration numbers), read in step 4
 SINGLE_TX_MIGRATIONS=""
 # what a stop at this point leaves behind (phase_message): the phase, the installed version, the stopped roles
@@ -112,6 +115,7 @@ say() { printf '%s\n' "$@"; }
 err() { printf '%s\n' "$@" >&2; }
 die() {
   err "$@"
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
   exit 1
 }
 
@@ -534,6 +538,7 @@ on_error() {
   err ""
   err "Stopped on an unexpected error (update.sh line $1, see above)."
   phase_message
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
 }
 
 on_signal() {
@@ -541,7 +546,41 @@ on_signal() {
   err ""
   err "Interrupted."
   phase_message
+  [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
   exit 130
+}
+
+# Everything this run prints also goes to .update/update-<UTC>.log, so an SSH session that drops (or a
+# scrolled-away terminal) doesn't take the record of what the run did with it. A run handed over from another
+# update.sh keeps writing to the log of the first one (PP_UPDATE_RUN_LOG). The 10 newest logs are kept.
+start_run_log() {
+  local old tee_opts=(-a)
+  if [ -n "${PP_UPDATE_RUN_LOG:-}" ]; then
+    RUN_LOG="$PP_UPDATE_RUN_LOG"
+    return 0
+  fi
+  RUN_LOG="${UPDATE_DIR}/update-$(date -u +%Y%m%dT%H%M%SZ).log"
+  export PP_UPDATE_RUN_LOG="$RUN_LOG"
+  # GNU tee keeps writing the file when the terminal goes away (the default is to stop on that error)
+  if tee --output-error=warn-nopipe /dev/null < /dev/null > /dev/null 2>&1; then
+    tee_opts+=(--output-error=warn-nopipe)
+  fi
+  exec > >(tee "${tee_opts[@]}" "$RUN_LOG") 2>&1
+  TEE_PID=$!
+  # shellcheck disable=SC2012
+  ls -1t "$UPDATE_DIR"/update-*.log 2> /dev/null | tail -n +11 | while IFS= read -r old; do
+    rm -f -- "$old"
+  done || true
+}
+
+# At exit: removes the temporary roles compose file, then closes the output so the log is complete before the
+# shell prompt comes back.
+on_exit() {
+  rm -f "$ROLES_COMPOSE_FILE"
+  if [ -n "$TEE_PID" ]; then
+    exec >&- 2>&-
+    wait "$TEE_PID" 2> /dev/null || true
+  fi
 }
 
 # ── One-time steps (D-62) ──────────────────────────────────────────────────────────────────────────────────
@@ -1193,7 +1232,7 @@ update() {
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
   local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
-  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out
+  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1569,7 +1608,16 @@ update() {
     say "Running the database migrations of ${VERSION}..."
   fi
   t0="$(date +%s)"
-  if ! compose_staged run --rm --no-deps -T migrate 2>&1 | tee "${STAGE}/migrate.log"; then
+  # A dropped SSH session sends SIGHUP to this process group, and a migration that runs for minutes must not die
+  # with the terminal: HUP is ignored while it runs (the compose client and everything it starts inherit that),
+  # and its output goes to the log file, not to the terminal, so a terminal that is gone can't break its pipe.
+  # The log is printed when the migration ends.
+  trap '' HUP
+  migrate_rc=0
+  compose_staged run --rm --no-deps -T migrate > "${STAGE}/migrate.log" 2>&1 < /dev/null || migrate_rc=$?
+  trap on_signal HUP
+  cat "${STAGE}/migrate.log" || true
+  if [ "$migrate_rc" -ne 0 ]; then
     t1="$(date +%s)"
     migrate_s=$(( t1 - t0 ))
     err ""
@@ -1853,7 +1901,8 @@ main() {
   mkdir -p "$UPDATE_DIR"
   chmod 700 "$UPDATE_DIR"
   acquire_run_lock
-  trap 'rm -f "$ROLES_COMPOSE_FILE"' EXIT
+  start_run_log
+  trap on_exit EXIT
   # an unexpected failure (set -e) or Ctrl-C / a dropped SSH session says what it left behind and what to run
   trap 'on_error $LINENO' ERR
   trap on_signal INT TERM HUP

@@ -26,10 +26,33 @@ STARTED_AT="$SECONDS"
 # Temp files and the extracted offline bundle, removed on exit.
 MIGRATE_LOG=""
 OFFLINE_DIR=""
+# Everything the installer prints also goes to install.log (appended on --resume), so an SSH session that
+# drops doesn't take the record with it. start_install_log sets these.
+INSTALL_LOG=""
+INSTALL_TEE_PID=""
 cleanup() {
+  local rc=$?
   [ -n "$MIGRATE_LOG" ] && rm -f "$MIGRATE_LOG"
   [ -n "$OFFLINE_DIR" ] && [ -d "$OFFLINE_DIR" ] && rm -rf "$OFFLINE_DIR"
+  if [ "$rc" -ne 0 ] && [ -n "$INSTALL_LOG" ]; then
+    echo "The full output of this run is in ${PWD}/${INSTALL_LOG}." >&2
+  fi
+  if [ -n "$INSTALL_TEE_PID" ]; then
+    exec >&- 2>&-
+    wait "$INSTALL_TEE_PID" 2> /dev/null || true
+  fi
   return 0
+}
+
+start_install_log() {
+  local tee_opts=(-a)
+  INSTALL_LOG="install.log"
+  # GNU tee keeps writing the file when the terminal goes away (the default is to stop on that error)
+  if tee --output-error=warn-nopipe /dev/null < /dev/null > /dev/null 2>&1; then
+    tee_opts+=(--output-error=warn-nopipe)
+  fi
+  exec > >(tee "${tee_opts[@]}" "$INSTALL_LOG") 2>&1
+  INSTALL_TEE_PID=$!
 }
 trap cleanup EXIT
 
@@ -450,6 +473,8 @@ if [ "$MODE" = dead-server ]; then
   fi
   unset missing_keys key
 fi
+
+start_install_log
 
 # ── 1. Prerequisites ──────────────────────────────────────────────────────────
 # New install: whatever was already given via flags (empty is fine — preflight falls back to
