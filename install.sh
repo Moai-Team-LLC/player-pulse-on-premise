@@ -1391,7 +1391,8 @@ if [ "$MONITORING" = yes ]; then
   echo "Grafana: https://${SUPER_ADMIN_DOMAIN}/grafana/ (user admin, password GRAFANA_ADMIN_PASSWORD in ${ENV_FILE})."
   echo "The alert rules are tuned for size S (docs/sizing.md)."
   if [ "$ALERT_SMTP_ENABLED" != true ]; then
-    echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_* in .env and run docker compose up -d grafana"
+    echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_ENABLED=true (and ALERT_SMTP_* for Mailgun) in .env, then run:"
+    echo "  docker compose -f ${COMPOSE_FILE} up -d grafana"
   fi
   echo
 fi

@@ -60,7 +60,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.job }} is not running or not answering",
-            "what_to_do": "Run `docker compose ps` and `docker compose logs --tail 100 <role>`; the role name is the part of the job after pp-."
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml ps` and `docker compose -f docker-compose.on-premise.yml logs --tail 100 <role>` in the install directory; the role name is the part of the job after pp-."
           },
           "isPaused": false
         },
@@ -116,7 +116,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.role }} restarted more than 3 times in 15 minutes",
-            "what_to_do": "Run `docker compose logs --tail 200 {{ $labels.role }}` and look for the error before each start; an out-of-memory kill shows in `docker inspect`."
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 200 {{ $labels.role }}` in the install directory and look for the error before each start; an out-of-memory kill shows in `docker inspect`."
           },
           "isPaused": false
         },
@@ -172,7 +172,7 @@
           },
           "annotations": {
             "summary": "The database does not answer the monitoring user",
-            "what_to_do": "Check that Postgres is running (`docker compose ps postgres`, or your provider's console for a managed database) and that the pp_monitor password in .env is right."
+            "what_to_do": "Check that Postgres is running (`docker compose -f docker-compose.on-premise.yml ps postgres`, or your provider's console for a managed database) and that the pp_monitor password in .env is right."
           },
           "isPaused": false
         },
@@ -340,7 +340,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.role }} uses more than 90% of its memory limit",
-            "what_to_do": "Raise the role's memory limit in .env (<ROLE>_MEM_LIMIT) and run `docker compose up -d`; if it keeps growing, report it to support."
+            "what_to_do": "Raise the role's memory limit in .env (<ROLE>_MEM_LIMIT) and run `docker compose -f docker-compose.on-premise.yml up -d`; if it keeps growing, report it to support."
           },
           "isPaused": false
         },
@@ -508,7 +508,7 @@
           },
           "annotations": {
             "summary": "The roles run more than one version",
-            "what_to_do": "An update did not finish: run `docker compose ps` to see the image of each role, then run ./update.sh again or ./update.sh --rollback."
+            "what_to_do": "An update did not finish: run `docker compose -f docker-compose.on-premise.yml ps` to see the image of each role, then run ./update.sh again or ./update.sh --rollback."
           },
           "isPaused": false
         },

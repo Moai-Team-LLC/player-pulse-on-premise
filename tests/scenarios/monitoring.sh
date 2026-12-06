@@ -41,6 +41,13 @@ listed="$(grafana_api /api/v1/provisioning/alert-rules | jq -r '.[].title' | sor
 absent_rules="$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$listed"))"
 check_eq "every rule of rules.yml and log-rules.yaml is listed ($(wc -l <<<"$expected") rules)" "$absent_rules" ""
 
+step "runbooks: every docker compose command names the compose file (W17)"
+if grep -nE 'docker compose ([^-]|$)' "${DIR}/monitoring/alerts/rules.yml" "${DIR}/monitoring/grafana/provisioning/alerting/log-rules.yaml" \
+  "${DIR}/monitoring/grafana/provisioning/alerting/rules.generated.yaml"; then
+  fail "an alert runbook has a 'docker compose' command without -f docker-compose.on-premise.yml (it fails in the install directory)"
+fi
+say "ok  no runbook runs docker compose without -f"
+
 step "VictoriaMetrics: up series for the 6 roles, node and postgres (up to 120 s)"
 want="node pp-api pp-connector pp-import pp-webhooks pp-whatsapp pp-worker postgres"
 got=""

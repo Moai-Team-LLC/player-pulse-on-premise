@@ -50,7 +50,7 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $labels.service }} logged more than 20 ERROR lines in 5 minutes"
-          what_to_do: "Open the Logs dashboard in Grafana (top ERROR messages), or run `docker compose logs --tail 200 {{ $labels.service }}`."
+          what_to_do: "Open the Logs dashboard in Grafana (top ERROR messages), or run `docker compose -f docker-compose.on-premise.yml logs --tail 200 {{ $labels.service }}` in the install directory."
         isPaused: false
 
       - uid: pp-paniclogged
