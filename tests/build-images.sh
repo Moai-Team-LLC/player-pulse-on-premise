@@ -11,7 +11,8 @@
 #      1.7.0 compose runs) and …:1.6.0-test
 #   4. the failure-injection backends: 1.8.1-broken / -brokenstop (healthcheck always fails, one extra valid
 #      migration), 1.8.1-badmig / -badmigstop (an extra migration with invalid SQL), 1.8.1-badmigbelow (an
-#      invalid migration below a valid one)
+#      invalid migration below a valid one), and the healthy 1.8.1-managed (the extra valid migration of
+#      -brokenstop, working healthcheck) for the managed-database update
 #   5. the public frontend 1.6.0 and super-admin 1.3.0 images retagged for every test version; the
 #      third-party images from third-party.lock (by digest) under the names the compose file uses
 #   6. the test bundles: release/package.sh 1.8.0-test --offline on a copy of the working tree (the full
@@ -86,7 +87,7 @@ images_current() {
     fi
   fi
   if [ -z "$STALE" ]; then
-    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
+    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow 1.8.1-managed "$LEGACY_BACKEND_TAG"; do
       docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
     done
   fi
@@ -140,11 +141,15 @@ full_bundle() {
   say "bundle $1: ${BUNDLE_DIR}/$1/player-pulse-$2-offline.tar"
 }
 
-# thin_bundle <label> <version> <stop app> <stop roles> [<single tx>]: the archive from release/package.sh, and an
-# images.tar with only this version's product images (the others are already on this Docker).
+# thin_bundle <label> <version> <stop app> <stop roles> [<single tx> [roles]]: the archive from release/package.sh,
+# and an images.tar with only this version's product images (the others are already on this Docker). A sixth
+# argument "roles" appends a comment to postgres/roles.sql, so an update to this bundle sees changed roles.
 thin_bundle() {
   local t out stage v="$2"
-  t="$(tree_for "$@")"
+  t="$(tree_for "${@:1:5}")"
+  if [ "${6:-}" = roles ]; then
+    printf '\n-- pp-test: roles.sql differs from the installed version\n' >>"$t/postgres/roles.sql"
+  fi
   out="${BUNDLE_DIR}/$1"
   rm -rf "$out"
   stage="${BUILD_DIR}/stage-$1"
@@ -186,6 +191,7 @@ build_bundles() {
   thin_bundle badmigsingle 1.8.1-badmigsingle "$extra1" "" "$extra1"
   thin_bundle badmigundecl 1.8.1-badmigundecl "" "" ""
   thin_bundle badmigbelow 1.8.1-badmigbelow "$extra2" "" "$extra1"
+  thin_bundle managed 1.8.1-managed "$extra1" "" "" roles
   rm -rf "$TREE" "${BUILD_DIR}"/tree-*
   say "build took $((SECONDS - STARTED)) s"
 }
@@ -300,6 +306,9 @@ s="$(variant_source brokenstop)"
 add_migration "$s" "$EXTRA1" "CREATE TABLE pp_test_marker_${EXTRA1} (id int);" "DROP TABLE IF EXISTS pp_test_marker_${EXTRA1};"
 backend_build "$s" "pp-test-backend-brokenstop-base:latest" "1.8.1-brokenstop" "$LICENSE_PUBLIC_KEY"
 broken_wrap "pp-test-backend-brokenstop-base:latest" "${BACKEND_REPO}:1.8.1-brokenstop"
+# the same base, healthy: the managed-database update (dead-server) declares its one extra migration as the stop one
+guard_tag "${BACKEND_REPO}:1.8.1-managed"
+b docker tag "pp-test-backend-brokenstop-base:latest" "${BACKEND_REPO}:1.8.1-managed"
 
 s="$(variant_source badmig)"
 add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
@@ -317,7 +326,7 @@ add_migration "$s" "$EXTRA2" "CREATE TABLE pp_test_marker_${EXTRA2} (id int);" "
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmigbelow" "1.8.1-badmigbelow" "$LICENSE_PUBLIC_KEY"
 
 # ── 5. frontends, third-party and test images ────────────────────────────────
-VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow)
+VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow 1.8.1-managed)
 step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURCE_IMAGE##*:}, linux/amd64)"
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"

@@ -53,7 +53,9 @@ wall time and ends with `ALL PASS`, or exits 1.
 - Failure-injection backends, test only:
   - `1.8.1-broken` / `-brokenstop`: `player-pulse healthcheck` always fails, plus one valid extra migration;
   - `1.8.1-badmig` / `-badmigstop`: an extra migration with invalid SQL;
-  - `1.8.1-badmigbelow`: an invalid migration below a valid one.
+  - `1.8.1-badmigbelow`: an invalid migration below a valid one;
+  - `1.8.1-managed`: healthy, the extra valid migration of `-brokenstop` declared as its stop migration, and a
+    `roles.sql` that differs from the installed one (the managed-database update in `dead-server`).
 - The public frontend 1.6.0 and super-admin 1.3.0 images per test version, and the third-party images from
   `third-party.lock` (upstream, by digest) under the names the compose file uses: each a one-line `FROM` build
   with the harness label, never a bare retag.
@@ -76,7 +78,7 @@ Test-only images, pinned in `lib.sh` and `in-dind.sh`: `rustfs/rustfs:1.0.7` (S3
 | `rollback` | `update.sh --rollback --yes` right after each upgrade variant: 1.7.0 healthy, its `migrations` not run, `.env` and `.bundle_version` restored; live: the DB version unchanged; stopped: the DB at the stop migration − 1, not dirty, tenants made before and after the update kept; a second rollback refused |
 | `auto-rollback` | An update to a backend that never turns healthy: live rolls back by itself ("rolled back", `.update_log`); stopped doesn't (`mode=stopped result=unhealthy`, both ways back printed), and `--rollback` brings 1.8.0-test back |
 | `migrate-failure` | Spec 07 §3.5: a failing `migrate up` leaves the old version serving and the database clean (live, with the re-run line; that re-run, run as written, retries the migrations); in stopped mode the printed restore commands, run as written, and `--rollback` bring it back; a bad file below the declared one restarts the old version. The harness never edits `schema_migrations` |
-| `dead-server` | An install against an external Postgres with TLS (self-signed CA, `verify-full`), then the project destroyed and set up again with `install.sh --existing-env --env-copied`: healthy, the tenant there, `.env` unchanged apart from `TRUSTED_PROXIES`, the time printed |
+| `dead-server` | An install against an external Postgres with TLS (self-signed CA, `verify-full`), then the project destroyed and set up again with `install.sh --existing-env --env-copied`: healthy, the tenant there, `.env` unchanged apart from `TRUSTED_PROXIES`, the time printed. Then on that managed database: `update.sh` to `1.8.1-managed` (changed `roles.sql`, one stop migration) asks the PITR question, prints the UTC recovery time, writes no dump, applies the roles as the admin user over TLS, migrates, ends `Update to … complete` with exit 0 and `result=ok`; `update.sh --rollback --yes` migrates down and brings `1.8.0-test` back |
 
 ## Cleanup guarantee
 
