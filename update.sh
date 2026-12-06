@@ -1164,6 +1164,55 @@ tag_loaded_images() {
   done <<< "$refs"
 }
 
+# Succeeds when every image the staged compose file asks for under the profile flags "$@" is on this Docker with the
+# image ID images.lock (in the release archive, written by release/package.sh) has for it. The lock names the
+# ghcr.io images; with a REGISTRY mirror the same IDs are looked up under the mirror's names. Prints each bad image.
+verify_images() {
+  local lock="${STAGE}/bundle/images.lock" registry refs ref locked_ref want got bad=0
+  if [ ! -f "$lock" ]; then
+    err "The ${VERSION} archive has no images.lock, so its images can't be checked."
+    return 1
+  fi
+  registry="$(env_value REGISTRY)"
+  registry="${registry%/}"
+  refs="$(compose_staged "$@" config --images | sort -u)" || { err "Listing the images of ${VERSION} failed."; return 1; }
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    locked_ref="$ref"
+    if [ -n "$registry" ] && [ "$registry" != "$DEFAULT_REGISTRY" ] && [[ "$ref" == "${registry}/"* ]]; then
+      locked_ref="${DEFAULT_REGISTRY}/${ref#"${registry}/"}"
+    fi
+    want="$(awk -v r="$locked_ref" '$1 == r { print $2; exit }' "$lock")"
+    if [ -z "$want" ]; then
+      err "Image ${ref}: images.lock has no line for it."
+      bad=1
+      continue
+    fi
+    if ! got="$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)"; then
+      err "Image ${ref}: not on this server."
+      bad=1
+    elif [ "$got" != "$want" ]; then
+      err "Image ${ref}: its ID ${got} is not the one images.lock names for ${VERSION} (${want})."
+      bad=1
+    fi
+  done <<< "$refs"
+  [ "$bad" -eq 0 ]
+}
+
+# verify_images for what this run pulled or loaded: an offline bundle loads every profile's images, a pull covers
+# the profiles in use and migrate.
+verify_staged_images() {
+  local args=() p
+  if [ -n "$OFFLINE_FILE" ]; then
+    args=(--profile '*')
+  else
+    for p in $(env_value COMPOSE_PROFILES | tr ',' ' ') migrate; do
+      args+=(--profile "$p")
+    done
+  fi
+  verify_images "${args[@]}"
+}
+
 # ── Image cleanup (D-68) ────────────────────────────────────────────────────────────────────────────────────
 # Removes our images (${REGISTRY}/player-pulse-*, ${REGISTRY}/third-party/*) that neither the current nor the
 # previous compose file uses, and the upstream images of 1.7 when nothing uses them. Never touches other images.
@@ -1315,6 +1364,8 @@ update() {
       die "Loading the images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     fi
     [ -z "$OFFLINE_FILE" ] || tag_loaded_images || die "Tagging the loaded images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
+    verify_staged_images || die "The images of ${VERSION} are not the ones its release was built with (see above). The switch to ${VERSION} is unfinished; nothing was started." \
+      "Download the release again and re-run the same command."
     finish_update
     return 0
   fi
@@ -1465,6 +1516,13 @@ update() {
     if ! compose_staged "${profile_args[@]}" pull; then
       die "Pulling the images failed (see the error above). The running version was not touched." "Re-run the same command."
     fi
+  fi
+  # before anything is stopped or started: the running version still serves
+  say "Checking the images against images.lock..."
+  if ! verify_staged_images; then
+    rm -rf "$STAGE"
+    die "The images of ${VERSION} are not the ones its release was built with (see above). Nothing was changed; the running version was not touched." \
+      "Download the release again and re-run: ./update.sh ${VERSION}"
   fi
 
   if ! version_line="$(db_version compose_staged)"; then
