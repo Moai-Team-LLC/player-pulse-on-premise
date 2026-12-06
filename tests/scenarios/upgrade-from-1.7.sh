@@ -190,4 +190,22 @@ check "no .update_log line" test ! -s "${DIR}/.update_log"
 check "1.7.0 still healthy" wait_healthy "$P" 60
 cleanup_project "$P"
 
+# ── W12: an override that fits only the new version (webhooks doesn't exist in 1.7.0) is refused before anything
+# changes: a rollback to 1.7.0 would start no services with it ──
+step "variant override-new-only"
+legacy_prepare upgrade-override-new-only live
+printf 'services:\n  webhooks:\n    environment:\n      PP_TEST_OVERRIDE: "1"\n' >"${DIR}/docker-compose.pp-test.override.yml"
+log="${PP_TEST_WORK}/${P}.update.log"
+if run_update "$DIR" "$log" "$TEST_VERSION" --offline "$(bundle_path live)" --yes --env-copied; then
+  fail "update.sh went on with an override that doesn't fit the running 1.7.0" "$log"
+fi
+check "the message names the running version" grep -q "services of the running version" "$log"
+check "the message says nothing was changed" grep -q "Nothing was changed" "$log"
+check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
+check "no .update_log line" test ! -s "${DIR}/.update_log"
+rm -f "${DIR}/docker-compose.pp-test.override.yml"
+check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
+check "1.7.0 still healthy" wait_healthy "$P" 60
+cleanup_project "$P"
+
 scenario_end

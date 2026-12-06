@@ -1480,6 +1480,17 @@ update() {
   # A *.override.yml is added to every compose call of the new version too: one written for the services of
   # the running version (1.7's adapter_* services) would break every call, and one that pins our images to
   # another tag would fail the check after the switch.
+  # It must fit the running version too (with the .env as sync_env and the pre-steps left it): the automatic
+  # rollback and --rollback start that version's compose file with it, and one that fits only the new version
+  # would start no services there (step 5 read the running services with the old .env).
+  if [ ${#OVERRIDE_ARGS[@]} -gt 0 ] && ! check_out="$(compose_cur --profile '*' config -q 2>&1)"; then
+    if docker compose -p "$PROJECT" --project-directory . --env-file .env -f "$COMPOSE_FILE" --profile '*' config -q > /dev/null 2>&1; then
+      err "$check_out"
+      die "Your ${OVERRIDE_ARGS[1]} doesn't fit the services of the running version ${from} (see the error above), so a rollback to ${from} couldn't start it." \
+        "It is added to every compose call of both versions, so it has to fit ${from} and ${VERSION}. Split it: keep what fits both in ${OVERRIDE_ARGS[1]}, move the rest out of this directory until the update is done and the rollback window has passed, then re-run: ./update.sh ${VERSION}" \
+        "The running version was not touched (new keys in .env don't affect it)."
+    fi
+  fi
   if [ ${#OVERRIDE_ARGS[@]} -gt 0 ]; then
     if ! check_out="$(compose_staged --profile '*' config -q 2>&1)"; then
       if docker compose -p "$PROJECT" --project-directory . --env-file .env -f "${STAGE}/bundle/${COMPOSE_FILE}" --profile '*' config -q > /dev/null 2>&1; then
