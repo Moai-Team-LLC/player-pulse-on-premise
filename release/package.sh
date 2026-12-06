@@ -101,7 +101,7 @@ fi
 # The archive holds the tracked files, minus what only CI and the developers use.
 excluded() {
   case "$1" in
-    .github/* | tests/* | .idea/* | release/* | proxy/test/* | monitoring/tools/*) return 0 ;;
+    .github/* | tests/* | .idea/* | release/* | proxy/test/* | monitoring/tools/* | docs/check.sh) return 0 ;;
   esac
   return 1
 }

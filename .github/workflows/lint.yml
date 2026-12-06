@@ -25,6 +25,11 @@ jobs:
       - name: actionlint
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
 
+      # The docs' Done-when items: no banned words, EN/RU pages in step, relative links and anchors resolve, every
+      # --flag shown next to a script exists in it.
+      - name: docs check
+        run: bash docs/check.sh
+
       - name: compose files parse
         run: |
           set -euo pipefail
