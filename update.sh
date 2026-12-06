@@ -898,6 +898,59 @@ rollback_command_hint() {
   echo "$(compose_hint) up -d --no-deps --wait --remove-orphans ${services[*]}"
 }
 
+# The database part of --rollback after a stopped update. Runs inside rollback() (its locals: stop_roles,
+# stop_from, db_before, restore, roles, db_after). Stops the update's roles, reads the migration version with
+# the migrate service of compose function $1 (the image that holds the down files), runs the down steps back to
+# stop_from - 1 when the database is past it, and checks the result ($2: the version going back to). On any
+# failure the roles stay stopped and the restore steps are printed.
+rollback_db_down() {
+  local migrate_compose="$1" target="$2" version_line n dirty k role
+  roles=()
+  if [ "$stop_roles" = "all" ]; then
+    while IFS= read -r role; do roles+=("$role"); done < <(app_roles_of compose_cur)
+  else
+    IFS=, read -r -a roles <<< "$stop_roles"
+  fi
+  [ ${#roles[@]} -gt 0 ] || die "No app role to stop found. Nothing was changed; contact support."
+  STOP_LIST_TEXT="${roles[*]}"
+  PHASE="rollback-db"
+  say "Stopping ${roles[*]}..."
+  compose_cur stop "${roles[@]}"
+  if ! version_line="$(db_version "$migrate_compose")"; then
+    print_restore_steps "$restore"
+    die "Nothing was rolled back; ${roles[*]} stay stopped."
+  fi
+  read -r n dirty <<< "$version_line"
+  if [ "$dirty" = "true" ]; then
+    err "The database is in a half-migrated (dirty) state at version ${n}."
+    print_restore_steps "$restore"
+    die "Nothing was rolled back; ${roles[*]} stay stopped."
+  fi
+  if (( n <= stop_from - 1 )); then
+    # the restore point was restored (or an earlier --rollback already ran the down step)
+    say "The database is at version ${n}, below ${stop_from}: no database change to roll back."
+  else
+    k=$(( n - (stop_from - 1) ))
+    say "Rolling back ${k} database migration(s), from ${n} to $(( stop_from - 1 ))..."
+    if ! "$migrate_compose" run --rm --no-deps -T migrate ./player-pulse migrate down --steps "$k"; then
+      err "Rolling back the database migrations failed (see above)."
+      print_restore_steps "$restore"
+      die "${roles[*]} stay stopped."
+    fi
+    if ! version_line="$(db_version "$migrate_compose")"; then
+      print_restore_steps "$restore"
+      die "${roles[*]} stay stopped."
+    fi
+    read -r n dirty <<< "$version_line"
+  fi
+  if [ "$dirty" != "false" ] || (( n > stop_from - 1 )) || { [[ "$db_before" =~ ^[0-9]+$ ]] && (( n < db_before )); }; then
+    err "The database is at version ${n} (dirty: ${dirty}); ${target} needs a version from ${db_before:-?} to $(( stop_from - 1 )), not dirty."
+    print_restore_steps "$restore"
+    die "${roles[*]} stay stopped."
+  fi
+  db_after="$n"
+}
+
 rollback() {
   local last current history_count mode result to from stop_roles stop_from migrate_s restore target
   local version_line n dirty k db_after="-" roles=() role db_before
@@ -927,6 +980,17 @@ rollback() {
       say_rollback_database ".env.pre-${to}"
     fi
     confirm_or_stop "Is the restore point restored? Start ${current} again?" "Nothing was changed."
+    # Whatever was answered, read the database: ${current} must not start on a database that is dirty or past
+    # the stop migration (its writes would fail or land in the wrong shape). The staged ${to} image holds the
+    # down files and the migrate service the installed 1.7 compose lacks.
+    STAGE="${UPDATE_DIR}/${to}"
+    [ -f "${STAGE}/bundle/${COMPOSE_FILE}" ] || die "The staged files of ${to} (${STAGE}/) are gone, so the database version can't be checked. Nothing was changed." \
+      "Contact support before starting ${current} again."
+    [[ "$stop_from" =~ ^[0-9]+$ && "$stop_roles" =~ ^[a-z0-9_,-]+$ ]] || die "The last line of ${UPDATE_LOG} has no stop_from or stop_roles. Nothing was changed; contact support."
+    say "Checking the database version..."
+    rollback_db_down compose_staged "$current"
+    roles=()
+    PHASE=""
     if [ -f ".env.pre-${to}" ]; then
       restore_env_from ".env.pre-${to}"
       rm -f ".env.pre-${to}"
@@ -937,12 +1001,12 @@ rollback() {
     done < <(services_without_migrations compose_cur)
     [ ${#roles[@]} -gt 0 ] || die "The compose file lists no services to start. Contact support."
     if ! compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${roles[@]}"; then
-      echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=-" >> "$UPDATE_LOG"
+      echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
       err "${current} didn't come up healthy:"
       report_stuck_services compose_cur || true
       die "Start it again once fixed: $(rollback_command_hint)"
     fi
-    echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=-" >> "$UPDATE_LOG"
+    echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
     say "${current} is running again."
     exit 0
   fi
@@ -974,49 +1038,7 @@ rollback() {
   confirm_or_stop "Roll back to ${target}?" "Nothing was changed."
 
   if [ "$mode" = "stopped" ]; then
-    if [ "$stop_roles" = "all" ]; then
-      while IFS= read -r role; do roles+=("$role"); done < <(app_roles_of compose_cur)
-    else
-      IFS=, read -r -a roles <<< "$stop_roles"
-    fi
-    [ ${#roles[@]} -gt 0 ] || die "No app role to stop found. Nothing was changed; contact support."
-    STOP_LIST_TEXT="${roles[*]}"
-    PHASE="rollback-db"
-    say "Stopping ${roles[*]}..."
-    compose_cur stop "${roles[@]}"
-    if ! version_line="$(db_version compose_cur)"; then
-      print_restore_steps "$restore"
-      die "Nothing was rolled back; ${roles[*]} stay stopped."
-    fi
-    read -r n dirty <<< "$version_line"
-    if [ "$dirty" = "true" ]; then
-      err "The database is in a half-migrated (dirty) state at version ${n}."
-      print_restore_steps "$restore"
-      die "Nothing was rolled back; ${roles[*]} stay stopped."
-    fi
-    if (( n <= stop_from - 1 )); then
-      # the restore point was restored (or an earlier --rollback already ran the down step)
-      say "The database is at version ${n}, below ${stop_from}: no database change to roll back."
-    else
-      k=$(( n - (stop_from - 1) ))
-      say "Rolling back ${k} database migration(s), from ${n} to $(( stop_from - 1 ))..."
-      if ! compose_cur run --rm --no-deps -T migrate ./player-pulse migrate down --steps "$k"; then
-        err "Rolling back the database migrations failed (see above)."
-        print_restore_steps "$restore"
-        die "${roles[*]} stay stopped."
-      fi
-      if ! version_line="$(db_version compose_cur)"; then
-        print_restore_steps "$restore"
-        die "${roles[*]} stay stopped."
-      fi
-      read -r n dirty <<< "$version_line"
-    fi
-    if [ "$dirty" != "false" ] || (( n > stop_from - 1 )) || { [[ "$db_before" =~ ^[0-9]+$ ]] && (( n < db_before )); }; then
-      err "The database is at version ${n} (dirty: ${dirty}); ${target} needs a version from ${db_before:-?} to $(( stop_from - 1 )), not dirty."
-      print_restore_steps "$restore"
-      die "${roles[*]} stay stopped."
-    fi
-    db_after="$n"
+    rollback_db_down compose_cur "$target"
   fi
 
   PHASE="rollback-files"

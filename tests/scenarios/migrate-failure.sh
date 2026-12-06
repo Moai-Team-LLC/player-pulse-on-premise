@@ -83,6 +83,18 @@ for role in $APP_ROLE_LIST; do
 done
 say "ok  the CRM stays stopped"
 check_eq ".update_log: result" "$(log_field "$(last_update_log_line "$DIR")" result)" "migrate-failed"
+
+# W07: --rollback with --yes before anything was restored must not start the old version on the dirty database
+log_early="${PP_TEST_WORK}/${P}.badmigstop.early-rollback.log"
+if run_update "$DIR" "$log_early" --rollback --yes; then
+  fail "update.sh --rollback --yes started the old version on a dirty database" "$log_early"
+fi
+check "the early --rollback names the dirty database" grep -q 'half-migrated' "$log_early"
+running="$(running_services "$P" | tr '\n' ' ')"
+for role in $APP_ROLE_LIST; do
+  [[ " $running " != *" $role "* ]] || fail "app role ${role} runs after a refused --rollback (running: ${running})"
+done
+say "ok  the early --rollback was refused and the CRM stays stopped"
 mapfile -t restore_cmds < <(sed -n '/To get back to the state before the update/,/update.sh --rollback/p' "$log" \
   | sed -nE 's/^[[:space:]]+(docker compose .*)$/\1/p')
 [ "${#restore_cmds[@]}" -ge 3 ] || fail "the message has no restore commands to run" "$log"
