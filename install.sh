@@ -1145,6 +1145,9 @@ fi
 # something on it is started, so start the bundled postgres and valkey (if used) and frontend
 # first (frontend is on the published-ports network), read the gateway, then start the app.
 echo "Starting the frontend and the bundled containers..."
+# Containers read these as other users (Grafana uid 472, Postgres, Fluent Bit and VictoriaMetrics as root without
+# DAC_OVERRIDE). An archive extracted under a hardened umask (027, CIS) leaves them unreadable to those users.
+chmod -R a+rX monitoring proxy postgres
 chmod 755 postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
 START_SERVICES=(frontend)
 if [ "$DATABASE_MODE" = "bundled" ]; then
