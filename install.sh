@@ -440,7 +440,8 @@ if [ "$MODE" = dead-server ]; then
     [ -n "$(env_value "$key" "$EXISTING_ENV")" ] || missing_keys+=("$key")
   done
   if [ "${#missing_keys[@]}" -gt 0 ]; then
-    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}. Nothing was changed." >&2
+    echo "${EXISTING_ENV} lacks ${missing_keys[*]}: it was saved from a server older than ${BUNDLE_VERSION}," >&2
+    echo "or before the update that added these keys wrote them (a copy taken at the start of an update misses them). Nothing was changed." >&2
     echo "--existing-env takes the .env of a server that ran ${BUNDLE_VERSION}. For an older one, add to the saved file:" >&2
     echo "  DB_MONITOR_PASSWORD and GRAFANA_ADMIN_PASSWORD: KEY=<value from: openssl rand -hex 32>" >&2
     echo "  INTEGRATIONS_DOMAIN: the integrations hostname (see .env.example)" >&2

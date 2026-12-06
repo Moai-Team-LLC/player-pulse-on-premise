@@ -12,7 +12,7 @@ scenario_begin upgrade-from-1.7
 
 # The checks after a successful update ($1 = live|stopped).
 assert_upgraded() {
-  local mode="$1" line restore pg wh status
+  local mode="$1" line restore pg wh status added_line copy_line
   [ "$UPD_RC" = 0 ] || fail "update.sh exited ${UPD_RC}" "$UPD_LOG"
   say "ok  update.sh exited 0"
   check "healthy after the update" wait_healthy "$P" 300
@@ -27,6 +27,15 @@ assert_upgraded() {
   check "the restore point ${restore} exists" test -s "${DIR}/${restore}"
   pg="$(container_of "$P" postgres)"
   check "pg_restore --list reads the restore point" bash -c "docker exec -i '$pg' pg_restore --list < '${DIR}/${restore}' >/dev/null"
+  # W05: the .env copy is confirmed after sync_env wrote the new generated keys, so the copy holds them
+  added_line="$(grep -n '^Added new config to .env' "$UPD_LOG" | head -n1 | cut -d: -f1)"
+  copy_line="$(grep -n 'holds the encryption keys' "$UPD_LOG" | head -n1 | cut -d: -f1)"
+  [ -n "$added_line" ] && [ -n "$copy_line" ] && [ "$added_line" -lt "$copy_line" ] \
+    || fail "the .env copy question didn't come after the new keys were added (added line '${added_line}', copy line '${copy_line}')" "$UPD_LOG"
+  say "ok  the .env copy is asked after the new keys are in .env"
+  check "DB_MONITOR_PASSWORD was added to .env" test -n "$(env_value DB_MONITOR_PASSWORD "${DIR}/.env")"
+  check "GRAFANA_ADMIN_PASSWORD was added to .env" test -n "$(env_value GRAFANA_ADMIN_PASSWORD "${DIR}/.env")"
+  check "no stale-copy box after a copy confirmed in this run" test ! -e "${DIR}/.update/env-copy-stale"
   check_eq "COMPOSE_PROFILES without adapter names" "$(env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -cxE 'voiso|mailgun|sms-retail|intercom|whatsapp' || true)" "0"
   check_eq "WEBHOOKS_PORT = the old ADAPTER_MAILGUN_PORT" "$(env_value WEBHOOKS_PORT "${DIR}/.env")" "$LEGACY_MAILGUN_PORT"
   check_eq "the old redis_data volume is gone" \
