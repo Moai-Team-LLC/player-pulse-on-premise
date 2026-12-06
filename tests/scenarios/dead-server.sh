@@ -3,6 +3,9 @@
 # .env saved; then the whole project is destroyed (containers, volumes, networks, files; the DB and the S3
 # bucket stay) and install.sh --existing-env=<saved> --env-copied sets it up again. Healthy, the tenant is
 # there, no secret in .env changed (diff against the saved file, TRUSTED_PROXIES aside), the time is printed.
+# Then, on the same managed database, update.sh to a release that changes roles.sql and has a stop migration
+# (PITR question and UTC target, no dump, roles as the admin user over TLS, migrate over verify-full, exit 0)
+# and update.sh --rollback (migrate down). Audit W24.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -93,5 +96,54 @@ check "the elapsed time is printed" grep -qE '^Took [0-9]+m [0-9]+s\.$' "$log"
 changed="$(diff <(grep -v '^TRUSTED_PROXIES=' "${SAVED}/env") <(grep -v '^TRUSTED_PROXIES=' "${DIR}/.env") | grep -E '^[<>]' | cut -c3- | cut -d= -f1 | sort -u | tr '\n' ' ' || true)"
 check_eq "keys of .env changed against the saved copy (TRUSTED_PROXIES aside)" "$changed" ""
 check "super admin login on the new server" sa_login "$DIR" "${SAVED}/initial-admin-password"
+
+# The managed-database update path (audit W24): the same install, now updated to 1.8.1-managed, a healthy
+# release whose roles.sql differs and whose one extra migration is its stop migration. Against a managed
+# database update.sh has no dump to take: it asks for PITR or a snapshot, prints the recovery time, applies
+# the roles as DB_ADMIN_USER over TLS, migrates and migrates down over verify-full.
+step "update.sh against the external Postgres: a stopped update to 1.8.1-managed"
+extra1=$((MIGRATION_TOP + 1))
+log="${PP_TEST_WORK}/${P}.managed.log"
+# the admin password reaches update.sh through the environment only (a non-interactive run needs it for the roles)
+if ! PGPASSWORD="$EXT_PG_PASSWORD" run_update "$DIR" "$log" 1.8.1-managed --offline "$(bundle_path managed)" --yes; then
+  fail "update.sh against the managed Postgres failed" "$log"
+fi
+say "ok  update.sh exited 0"
+check "healthy after the update" wait_healthy "$P" 300
+check "the PITR question was asked" grep -q 'point-in-time recovery (PITR) is on, or you took a snapshot' "$log"
+check "the PITR target is printed in UTC" grep -qE '^ *#   [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z \(UTC\)$' "$log"
+check "the roles were applied (roles.sql changed)" grep -q 'Updating database roles' "$log"
+check "the database was migrated" grep -q 'Database updated in' "$log"
+check "the run ended with its closing line (a managed update has no dump to rotate)" grep -q 'Update to 1.8.1-managed complete' "$log"
+check_eq "the admin password is not in the output" "$(grep -cFf <(printf '%s\n' "$EXT_PG_PASSWORD") "$log" || true)" "0"
+check_eq "no restore point file: backups/ is empty or absent" "$(find "${DIR}/backups" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')" "0"
+line="$(last_update_log_line "$DIR")"
+check_eq ".update_log: from" "$(log_field "$line" from)" "$TEST_VERSION"
+check_eq ".update_log: to" "$(log_field "$line" to)" "1.8.1-managed"
+check_eq ".update_log: mode" "$(log_field "$line" mode)" "stopped"
+check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
+restore="$(log_field "$line" restore)"
+[[ "$restore" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || fail ".update_log: restore is '${restore}', expected a UTC time"
+say "ok  .update_log: restore is the UTC time ${restore}"
+check "the PITR target in the output is that time" grep -qF "#   ${restore} (UTC)" "$log"
+check_eq "migrate version = the extra migration, not dirty" "$(db_version "$DIR")" "${extra1} f"
+check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "1.8.1-managed"
+check_eq "the tenant made before is there" "$(tenant_count "$DIR" pp-test-before)" "1"
+check_eq "DB_SSLMODE is still verify-full" "$(env_value DB_SSLMODE "${DIR}/.env")" "verify-full"
+
+step "update.sh --rollback against the external Postgres"
+log="${PP_TEST_WORK}/${P}.managed.rollback.log"
+run_update "$DIR" "$log" --rollback --yes || fail "update.sh --rollback against the managed Postgres failed" "$log"
+say "ok  update.sh --rollback --yes exited 0"
+check "the output names the managed database" grep -q "starts against the database at DB_HOST=${GW}" "$log"
+check "${TEST_VERSION} healthy again" wait_healthy "$P" 300
+check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
+check_eq "migrate version = stop migration - 1, not dirty" "$(db_version "$DIR")" "$((extra1 - 1)) f"
+check_eq "the tenant made before is still there" "$(tenant_count "$DIR" pp-test-before)" "1"
+check_eq "api runs ${TEST_VERSION}" "$(service_image "$P" api)" "${BACKEND_REPO}:${TEST_VERSION}"
+line="$(last_update_log_line "$DIR")"
+check_eq ".update_log: action" "$(log_field "$line" action)" "rollback"
+check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
+check "super admin login after the rollback" sa_login "$DIR" "${SAVED}/initial-admin-password"
 
 scenario_end
