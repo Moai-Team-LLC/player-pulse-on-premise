@@ -136,6 +136,8 @@ db_sql "$DIR" "UPDATE schema_migrations SET version = ${MIGRATION_TOP}, dirty = 
 check_eq "migrate version reset" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
 step "a second update.sh while one holds the lock is refused, and changes nothing (W11)"
+# test plumbing: the earlier failed runs of 1.8.1-badmig left their stage; only a stage made by the refused run counts
+rm -rf "${DIR}/.update/1.8.1-badmig"
 (cd "$DIR" && exec flock .update/lock sleep 31) &
 sleep 2
 log="${PP_TEST_WORK}/${P}.lock.log"

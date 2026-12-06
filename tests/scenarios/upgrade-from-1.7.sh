@@ -7,7 +7,7 @@
 #   stopped-connector  MIGRATE_STOP_APP=<stop migration>, MIGRATE_STOP_ROLES="connector"
 #   badroles           MIGRATE_STOP_ROLES="no_such_role": stops before anything changes
 #   own-snapshot      live with --own-snapshot on a fresh backups/: no dump, exit 0 (the rotation finds none)
-#   no-env-copied      update.sh without --env-copied: stops, nothing changed
+#   no-env-copied      update.sh without --env-copied: stops after .env got its new keys; the running 1.7.0 is untouched
 # Three transactions are written on 1.7.0; after the update they are intact (ids and every column, which covers
 # migration 49's up conversion when the backend has it).
 set -euo pipefail
@@ -170,7 +170,7 @@ legacy_upgrade upgrade-own-snapshot live --own-snapshot
 assert_upgraded live own-snapshot
 cleanup_project "$P"
 
-# ── no --env-copied: a non-interactive update stops before changing anything ──
+# ── no --env-copied: a non-interactive update stops before touching the running version ──
 step "variant no-env-copied"
 legacy_prepare upgrade-no-env-copied live
 log="${PP_TEST_WORK}/${P}.update.log"
@@ -178,9 +178,10 @@ if run_update "$DIR" "$log" "$TEST_VERSION" --offline "$(bundle_path live)" --ye
   fail "update.sh without --env-copied succeeded" "$log"
 fi
 check "the message names --env-copied" grep -q -- '--env-copied' "$log"
-check "the message says nothing was changed" grep -q 'Nothing was changed' "$log"
-check_eq ".env unchanged" "$(sha256sum "${DIR}/.env" | cut -d' ' -f1)" "$ENV_SUM_BEFORE"
-check "no .env.pre-* copy" test -z "$(find "$DIR" -maxdepth 1 -name '.env.pre-*')"
+check "the message says the running version was not touched" grep -q 'The running version was not touched' "$log"
+# W05: the copy question comes after sync_env, so .env got the new keys, and .env.pre-<version> holds the old one
+check_eq ".env.pre-${TEST_VERSION} is the old .env" "$(sha256sum "${DIR}/.env.pre-${TEST_VERSION}" | cut -d' ' -f1)" "$ENV_SUM_BEFORE"
+check "the new keys are in .env (the copy question comes after them)" test -n "$(env_value DB_MONITOR_PASSWORD "${DIR}/.env")"
 check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
 check "docker-compose.on-premise.yml is still 1.7.0's" bash -c "cd '$REPO_DIR' && git show 'v${LEGACY_VERSION}:docker-compose.on-premise.yml' | cmp -s - '${DIR}/docker-compose.on-premise.yml'"
 check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"

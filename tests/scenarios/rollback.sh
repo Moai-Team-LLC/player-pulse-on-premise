@@ -60,6 +60,8 @@ rollback_variant() {
     fail "a plain 'docker compose up -d' succeeded on 1.7.0 over the newer database (the warning would be wrong)" "${log}.plainup"
   fi
   say "ok  a plain 'docker compose up -d' fails, as the rollback said"
+  # the failed plain up left the exited migrations container; wait_healthy would count it against the printed command
+  pp_compose "$DIR" rm -f migrations >/dev/null 2>&1 || true
   hint_cmd="$(sed -nE 's/^  (docker compose .*--no-deps .*)$/\1/p' "$log" | tail -n1)"
   [ -n "$hint_cmd" ] || fail "the rollback printed no up -d --no-deps command" "$log"
   (cd "$DIR" && bash -c "$hint_cmd") >"${log}.hintup" 2>&1 || fail "the printed command failed: ${hint_cmd}" "${log}.hintup"
