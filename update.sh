@@ -15,9 +15,10 @@
 #   6. adds new keys to .env (a copy is kept as .env.pre-<version>)
 #   7. pulls (or loads) the new images while the old version keeps serving, and reads the database version
 #   8. updates the database roles
-#   9. takes a restore point (bundled database: a pg_dump into backups/)
+#   9. asks about the restore point (managed database: PITR or a snapshot; bundled: your own snapshot or the dump)
 #  10. runs the database migrations as their own step: while the old version serves ("live"), or with the app
-#      stopped when the release declares a migration that needs it ("stopped")
+#      stopped when the release declares a migration that needs it ("stopped"). The restore point is taken
+#      here: before the migrations, and in stopped mode after the app roles stopped, so it holds every write
 #  11. switches to the new files and starts the new version
 #  12. checks every service is healthy; after a live update, a new version that isn't healthy is rolled back
 #  14. records the update, runs the one-time steps and removes images neither version uses
@@ -785,10 +786,10 @@ sync_env() {
 }
 
 # ── Step 9: restore point ───────────────────────────────────────────────────────────────────────────────────
-# Sets RESTORE_POINT: the dump path, "own-snapshot", or (managed database) empty until step 10 saves the time.
-take_restore_point() {
-  local from="$1" answer file tmp
-  RESTORE_POINT=""
+# The questions about the restore point, asked before anything is stopped: a managed database needs the
+# PITR / snapshot confirmation, a bundled one may be the admin's own snapshot (sets OWN_SNAPSHOT).
+ask_restore_point() {
+  local answer
   if ! bundled_db; then
     say "Your database is managed by your provider. Before the migrations change it, make sure you can get"
     say "back: point-in-time recovery (PITR) is on, or you took a snapshot now."
@@ -800,6 +801,18 @@ take_restore_point() {
     say "A restore point (a dump of the database) is written to ${BACKUP_DIR}/ now."
     read -r -p "Press Enter to take it, or type \"own snapshot\" if you took your own snapshot of this server's disk: " answer || answer=""
     [ "$answer" != "own snapshot" ] || OWN_SNAPSHOT=true
+  fi
+}
+
+# Step 9, after ask_restore_point. In stopped mode the app roles are already stopped, so the restore point
+# holds every write the old version made. Sets RESTORE_POINT: the dump path, "own-snapshot", or (managed
+# database) the UTC time to recover to. Returns 1 after printing why when the dump failed.
+write_restore_point() {
+  local from="$1" file tmp
+  RESTORE_POINT=""
+  if ! bundled_db; then
+    RESTORE_POINT="$(utc_now)"
+    return 0
   fi
   if [ "$OWN_SNAPSHOT" = true ]; then
     say "Skipping the database dump: you took your own snapshot."
@@ -813,9 +826,9 @@ take_restore_point() {
   say "Writing the restore point ${file}..."
   if ! compose_cur exec -T postgres pg_dump -Fc -U "$(env_value DB_USER)" "$(env_value DB_NAME)" > "$tmp"; then
     rm -f "$tmp"
-    die "Writing the restore point failed (see the error above). The running version was not touched." \
-      "Check free disk space and: $(compose_hint) logs --tail 50 postgres" \
-      "Then re-run: ./update.sh ${VERSION}"
+    err "Writing the restore point failed (see the error above)."
+    err "Check free disk space and: $(compose_hint) logs --tail 50 postgres"
+    return 1
   fi
   chmod 600 "$tmp"
   mv "$tmp" "$file"
@@ -1262,6 +1275,13 @@ update() {
     die "The running version was not touched. Send this output to support."
   fi
   read -r db_now dirty <<< "$version_line"
+  if [ "$dirty" = "true" ] && [ "$plan_mode" = "stopped" ] && [[ "$plan_stop_from" =~ ^[0-9]+$ ]] && (( db_now <= plan_stop_from )) &&
+    mark_failed_migration_clean "$db_now" "$(plan_field db_before)"; then
+    # the earlier attempt failed in a single-transaction file at or below its stop migration: nothing was
+    # left behind, so this run plans the update again from the version below it (the roles may still be stopped)
+    db_now=$(( db_now - 1 ))
+    dirty="false"
+  fi
   if [ "$dirty" = "true" ]; then
     if [ "$plan_mode" = "stopped" ]; then
       # the earlier attempt's migrate step failed or was cut off: record it, so --rollback can start the
@@ -1352,8 +1372,10 @@ update() {
     rm -f "$ROLES_COMPOSE_FILE"
   fi
 
-  # 9. restore point. An attempt that continues an earlier one keeps that attempt's restore point: the
-  # database is already past the stop migration, so a dump now isn't the state before the update.
+  # 9. restore point: the questions now. The dump itself is written in step 10, after a stopped update has
+  # stopped the app roles: a dump taken while they still wrote would lose those writes on a restore. An attempt
+  # that continues an earlier one keeps that attempt's restore point: the database is already past the stop
+  # migration, so a dump now isn't the state before the update.
   PHASE="restore"
   if [ "$continuing" = true ]; then
     say "Keeping the restore point of the earlier attempt: ${restore:-none}"
@@ -1362,22 +1384,12 @@ update() {
     fi
     RESTORE_POINT="$restore"
   else
-    take_restore_point "$from"
-    restore="$RESTORE_POINT"
-    if ! bundled_db; then
-      restore="$(utc_now)"
-      RESTORE_POINT="$restore"
-    fi
+    ask_restore_point
   fi
 
-  # 10. migrations. The plan is saved first, so a re-run after a stop from here on continues this update.
-  if ! bundled_db; then
-    say "########################################################################"
-    say "# Point-in-time recovery target, just before the migrations:"
-    say "#   ${restore} (UTC)"
-    say "########################################################################"
-  fi
-  write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "$restore"
+  # 10. stop (stopped mode), restore point, migrations. The plan is saved first, so a re-run after a stop from
+  # here on continues this update.
+  write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "${restore:--}"
   if [ "$update_mode" = "stopped" ]; then
     PHASE="stopping"
     say "Stopping ${stop_list[*]} for the database update..."
@@ -1390,6 +1402,24 @@ update() {
       die "Stopping ${stop_list[*]} failed (see the error above); they were started again. The database was not changed." \
         "Re-run the same command."
     fi
+  fi
+  if [ "$continuing" = false ]; then
+    if ! write_restore_point "$from"; then
+      if [ "$update_mode" = "stopped" ]; then
+        compose_cur up -d --no-deps "${stop_list[@]}" || true
+        rm -f "$PLAN_FILE"
+        die "${stop_list[*]} were started again. The database was not changed." "Re-run: ./update.sh ${VERSION}"
+      fi
+      die "The running version was not touched." "Re-run: ./update.sh ${VERSION}"
+    fi
+    restore="$RESTORE_POINT"
+    write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "$restore"
+  fi
+  if ! bundled_db; then
+    say "########################################################################"
+    say "# Point-in-time recovery target, just before the migrations:"
+    say "#   ${restore} (UTC)"
+    say "########################################################################"
   fi
   if [ "$update_mode" = "live" ]; then
     PHASE="migrate-live"
@@ -1419,13 +1449,22 @@ update() {
     fi
     if version_line="$(db_version compose_staged)"; then
       read -r n dirty <<< "$version_line"
-      # every migration below the stop migration runs while the old version serves, so a failure there
-      # (dirty or not) leaves a database the old version still works with: start it again
-      if (( n < stop_from )); then
-        marked=true
-        if [ "$dirty" = "true" ] && ! mark_failed_migration_clean "$n" "$db_before"; then
+      # A failed single-transaction file (the stop migration itself included) left nothing behind: the database
+      # is really at the version below it. Mark it clean, as in the live case.
+      marked=true
+      if [ "$dirty" = "true" ] && (( n <= stop_from )); then
+        if mark_failed_migration_clean "$n" "$db_before"; then
+          n=$(( n - 1 ))
+          dirty="false"
+        else
           marked=false
         fi
+      fi
+      # every migration below the stop migration is one the old version still works with, so a failure there
+      # (dirty or not) leaves a database it can run on: start it again. A database at the stop migration or
+      # past it, or one the old version can't run on, keeps the roles stopped: only the restore point (taken
+      # with them stopped, so it holds every write) or --rollback brings it back.
+      if (( n < stop_from )); then
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
         if [ "$marked" = false ]; then

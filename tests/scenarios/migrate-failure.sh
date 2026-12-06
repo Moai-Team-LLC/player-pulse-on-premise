@@ -3,8 +3,12 @@
 # exits 1 (an extra migration with invalid SQL, added only in the harness's copy of the backend):
 #   live           1.8.1-badmig: the old version still serves, the message has the re-run line, and that
 #                  re-run, run as written, gets to the migrations again (no "stopped halfway")
-#   stopped        1.8.1-badmigstop, the bad file declared in MIGRATE_STOP_APP: the CRM stays stopped; the
-#                  printed restore commands, run as written, then update.sh --rollback --yes, bring it back
+#   stopped single 1.8.1-badmigsingle, the stop migration itself fails and the release declares it
+#                  single-transaction: marked clean, the old roles start again, no restore advice (W01)
+#   stopped        1.8.1-badmigstop, the bad file declared in MIGRATE_STOP_APP only: the CRM stays stopped, the
+#                  restore point is written after the stop; the printed restore commands, run as written, then
+#                  update.sh --rollback --yes, bring it back
+#   undeclared     1.8.1-badmigundecl, a live failure in a file not declared single-transaction: stays dirty (W06)
 #   stopped below  1.8.1-badmigbelow, the bad file numbered below the declared one: the old version is
 #                  serving again, and the message says so
 # No case touches schema_migrations by hand: update.sh itself leaves the database clean after each failure.
@@ -50,11 +54,29 @@ check "the re-run's message says the old version still serves" grep -q 'old vers
 assert_serving
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
+step "stopped, the stop migration itself fails and is declared single-transaction: 1.8.1-badmigsingle (W01)"
+log="${PP_TEST_WORK}/${P}.badmigsingle.log"
+if run_update "$DIR" "$log" 1.8.1-badmigsingle --offline "$(bundle_path badmigsingle)" --yes; then
+  fail "an update whose migrations fail exited 0" "$log"
+fi
+check "the old version is serving again" grep -q 'old version is serving again' "$log"
+if grep -q 'To get back to the state before the update' "$log"; then
+  fail "the message sends the admin to the restore point although nothing was left behind" "$log"
+fi
+assert_serving
+check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+
 step "stopped, the bad file declared: 1.8.1-badmigstop"
 log="${PP_TEST_WORK}/${P}.badmigstop.log"
 if run_update "$DIR" "$log" 1.8.1-badmigstop --offline "$(bundle_path badmigstop)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
+# the restore point is taken after the app roles stopped, so it holds every write the old version made
+stop_line="$(grep -n '^Stopping ' "$log" | head -n1 | cut -d: -f1)"
+dump_line="$(grep -n '^Writing the restore point' "$log" | head -n1 | cut -d: -f1)"
+[ -n "$stop_line" ] && [ -n "$dump_line" ] && [ "$stop_line" -lt "$dump_line" ] \
+  || fail "the restore point wasn't written after the app roles stopped (stop line '${stop_line}', dump line '${dump_line}')" "$log"
+say "ok  the restore point is written after the app roles stopped"
 running="$(running_services "$P" | tr '\n' ' ')"
 for role in $APP_ROLE_LIST; do
   [[ " $running " != *" $role "* ]] || fail "app role ${role} runs after the failed stopped migrate (running: ${running})"
