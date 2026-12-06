@@ -312,6 +312,19 @@ db_version() {
   echo "$version $dirty"
 }
 
+# A failed migration leaves its version $1 marked dirty, and every later run of this script stops on that mark.
+# Postgres runs a migration file's statements in one implicit transaction, so the failed file left nothing
+# behind: mark the version before it clean again (what the backend's own `migrate force-up` does), and a re-run
+# retries that migration. Only for a migration of this update: $1 above the version before it ($2).
+mark_failed_migration_clean() {
+  local n="$1" before="$2"
+  if ! [[ "$before" =~ ^[0-9]+$ ]] || (( n <= before )); then
+    return 1
+  fi
+  say "Migration ${n} failed and was not applied; marking the database back at version $(( n - 1 ))..."
+  compose_staged run --rm --no-deps -T migrate ./player-pulse migrate force --version "$(( n - 1 ))"
+}
+
 utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # Prints field $2 of an .update_log line $1 (key=value pairs).
@@ -1035,7 +1048,7 @@ update() {
   local from manifest upgrade_from_min stop_app stop_roles_declared stop_app_note n role
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
   local root avail_kb need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
-  local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out
+  local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
   local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out
 
   from="$(installed_version)"
@@ -1383,15 +1396,33 @@ update() {
     tail -n 30 "${STAGE}/migrate.log" >&2
     if [ "$update_mode" = "live" ]; then
       rm -f "$PLAN_FILE"
+      if version_line="$(db_version compose_staged)"; then
+        read -r n dirty <<< "$version_line"
+        if [ "$dirty" = "true" ] && ! mark_failed_migration_clean "$n" "$db_before"; then
+          die "The old version is still serving; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
+            "Send this output to support."
+        fi
+      fi
       die "The old version is still serving; nothing was switched." \
         "Re-run the same command, or send this output to support."
     fi
     if version_line="$(db_version compose_staged)"; then
       read -r n dirty <<< "$version_line"
-      if [ "$dirty" = "false" ] && (( n < stop_from )); then
+      # every migration below the stop migration runs while the old version serves, so a failure there
+      # (dirty or not) leaves a database the old version still works with: start it again
+      if (( n < stop_from )); then
+        marked=true
+        if [ "$dirty" = "true" ] && ! mark_failed_migration_clean "$n" "$db_before"; then
+          marked=false
+        fi
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
-        die "The old version is serving again; nothing was switched. Send this output to support."
+        if [ "$marked" = false ]; then
+          die "The old version is serving again; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
+            "Send this output to support."
+        fi
+        die "The old version is serving again; nothing was switched." \
+          "Re-run the same command, or send this output to support."
       fi
       db_after="$n"
     fi
