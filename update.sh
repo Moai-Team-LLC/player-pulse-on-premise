@@ -686,6 +686,27 @@ check_for_update() {
   exit 0
 }
 
+# ── Disk space ──────────────────────────────────────────────────────────────────────────────────────────────
+
+# Prints the free KB on the disk that holds path $1.
+avail_kb_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }' || true; }
+
+# Prints the name of the disk (file system) that holds path $1: two paths on one disk share their free space.
+fs_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $1 }' || true; }
+
+# The offline bundle is unpacked into the install dir, and its images.tar alone is about the size of the file:
+# stop before the extraction fills the disk (a full root disk breaks sshd and journald, not just this update).
+check_offline_space() {
+  local size_kb avail need_kb
+  size_kb=$(( $(wc -c < "$OFFLINE_FILE") / 1024 ))
+  need_kb=$(( size_kb * 11 / 10 + 102400 ))
+  avail="$(avail_kb_of .)"
+  if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need_kb )); then
+    die "Not enough free disk space in ${PWD} to unpack the offline bundle: $(( avail / 1024 )) MB free, $(( need_kb / 1024 )) MB needed." \
+      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. Nothing was changed."
+  fi
+}
+
 # ── Step 2: fetch and verify ────────────────────────────────────────────────────────────────────────────────
 
 # Succeeds when SHA256SUMS in the stage directory has a line for file $1 and that file matches it.
@@ -1170,7 +1191,7 @@ role_impact() {
 update() {
   local from manifest upgrade_from_min stop_app stop_roles_declared stop_app_note n role
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
-  local root avail_kb need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
+  local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
   local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out
 
@@ -1208,11 +1229,11 @@ update() {
       rm -rf "$STAGE"
       die "The downloaded ${VERSION} files don't match their checksums any more. Nothing was changed." "Re-run: ./update.sh ${VERSION}"
     fi
-  elif ! fetch_stage || ! check_bundle; then
+  elif { [ -z "$OFFLINE_FILE" ] || check_offline_space; } && { ! fetch_stage || ! check_bundle; }; then
     rm -rf "$STAGE"
     if [ -n "$OFFLINE_FILE" ]; then
-      die "The offline bundle couldn't be read or doesn't match its checksums. Nothing was changed." \
-        "Download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
+      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). Nothing was changed." \
+        "Check with: df -h . ; if there is room, download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
     fi
     die "Downloading or checking release v${VERSION} failed. Nothing was changed." \
       "Check that v${VERSION} exists at https://github.com/${REPO}/releases, then re-run: ./update.sh ${VERSION}"
@@ -1296,21 +1317,39 @@ update() {
   fi
 
   # 5. prechecks
+  # Two places fill up: Docker's root dir (the new images, 5 GB) and the install dir (the restore point dump,
+  # 1.2 x the database; the offline bundle was unpacked here already). They are often different disks; on one
+  # disk the needs add up.
   root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
-  need_kb="$MIN_FREE_KB"
-  if bundled_db; then
+  root="${root:-/}"
+  dump_kb=0
+  if bundled_db && [ "$OWN_SNAPSHOT" = false ]; then
     db_bytes="$(compose_cur exec -T postgres psql -At -U "$(env_value DB_USER)" -d "$(env_value DB_NAME)" -c 'select pg_database_size(current_database())' 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$db_bytes" =~ ^[0-9]+$ ]]; then
-      need_kb=$(( need_kb + db_bytes * 12 / 10 / 1024 ))
+      dump_kb=$(( db_bytes * 12 / 10 / 1024 ))
     else
       err "Warning: couldn't read the database size; checking for ${MIN_FREE_KB} KB free only."
     fi
   fi
-  avail_kb="$(df -Pk "${root:-/}" 2>/dev/null | awk 'NR == 2 { print $4 }' || true)"
+  need_kb="$MIN_FREE_KB"
+  here_need_kb="$dump_kb"
+  if [ "$(fs_of "$root")" = "$(fs_of .)" ]; then
+    need_kb=$(( need_kb + dump_kb ))
+    here_need_kb=0
+  fi
+  avail_kb="$(avail_kb_of "$root")"
   if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < need_kb )); then
     rm -rf "$STAGE"
-    die "Not enough free disk space in ${root:-/}: $(( avail_kb / 1024 )) MB free, $(( need_kb / 1024 )) MB needed (images and the restore point)." \
+    die "Not enough free disk space in ${root}: $(( avail_kb / 1024 )) MB free, $(( need_kb / 1024 )) MB needed (images$([ "$here_need_kb" -gt 0 ] || echo ' and the restore point'))." \
       "Free some space (docker image prune removes unused images), then re-run: ./update.sh ${VERSION}. Nothing was changed."
+  fi
+  if (( here_need_kb > 0 )); then
+    avail_kb="$(avail_kb_of .)"
+    if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < here_need_kb )); then
+      rm -rf "$STAGE"
+      die "Not enough free disk space in ${PWD}: $(( avail_kb / 1024 )) MB free, $(( here_need_kb / 1024 )) MB needed for the restore point in ${BACKUP_DIR}/." \
+        "Free some space, or take your own snapshot and pass --own-snapshot, then re-run: ./update.sh ${VERSION}. Nothing was changed."
+    fi
   fi
   if ! stuck_out="$(report_stuck_services compose_cur 2>&1)"; then
     err "Warning: not every service of ${from} is healthy right now:" "$stuck_out" ""

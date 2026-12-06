@@ -21,9 +21,13 @@ All sizes assume the support matrix in the
 - **Disk:** at least 40 GB free for Docker's data directory on size S
   (`docker info -f '{{.DockerRootDir}}'`, usually `/var/lib/docker`). It holds
   the images of two versions, container logs, the monitoring data and, on the
-  bundled database, the database and its pre-update dumps (`backups/`). An
-  update checks for 5 GB free, plus 1.2 times the size of a bundled database
-  for its restore point.
+  bundled database, the database itself. The pre-update dumps (`backups/`) and
+  an offline bundle's files (`.update/`) are in the **install directory**
+  (for example `/opt/player-pulse`), which can be another disk. An update
+  checks both: 5 GB free in Docker's data directory, and 1.2 times the size of
+  a bundled database in the install directory for its restore point (the sum
+  on one disk). From an offline bundle it first checks the install directory
+  has room for the unpacked file.
 - **The bundled Postgres** runs on the app VM, so a size S pilot on one VM
   needs the app server and the Postgres column together. For production, use
   an external Postgres ([Backups and restore](backups.md)).
