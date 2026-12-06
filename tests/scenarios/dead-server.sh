@@ -78,6 +78,28 @@ done
 rm -rf "$DIR"
 check_eq "no container of the project left" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ""
 
+step "a newer bundle that needs a stop migration is refused, the database untouched (W09)"
+newer="$(bundle_path brokenstop)"
+extract_bundle "$newer" "$DIR"
+mkdir -p "${DIR}/certs"
+cp "${certs}/ca.crt" "${DIR}/${ca_rel}"
+chmod 644 "${DIR}/${ca_rel}"
+log_newer="${PP_TEST_WORK}/${P}.dead-server-newer.log"
+if run_logged "$log_newer" "${DIR}/install.sh" --existing-env="${SAVED}/env" --env-copied --non-interactive --offline="$newer"; then
+  fail "install.sh --existing-env installed a bundle newer than the database" "$log_newer"
+fi
+check "the message says to install the old version first" grep -q 'Install the version the old server ran' "$log_newer"
+check_eq "the database is untouched" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+for kind in container network; do
+  case "$kind" in
+    container) ids="$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ;;
+    network) ids="$(docker network ls -q --filter "label=com.docker.compose.project=${P}")" ;;
+  esac
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || if [ "$kind" = container ]; then docker rm -f -v $ids >/dev/null; else docker network rm $ids >/dev/null; fi
+done
+rm -rf "$DIR"
+
 step "install.sh --existing-env on the new server"
 extract_bundle "$bundle" "$DIR"
 mkdir -p "${DIR}/certs"

@@ -1136,6 +1136,44 @@ if [ "$DATABASE_MODE" = "bundled" ]; then
   fi
 fi
 
+# ── 7b. Dead server: the database must not be ahead of, or behind a stop migration of, this bundle ──────────
+# The external database is the old server's production data, and this installer takes no restore point and
+# records no PITR time. So it only installs the version the old server ran. A bundle with a migration that
+# needs the app stopped (MIGRATE_STOP_APP in release.env) on a database below it is a newer version: that
+# one is installed through ./update.sh, which asks for the restore point and stops the app.
+if [ "$DEAD_SERVER" = true ]; then
+  echo "Reading the database version..."
+  DB_VERSION_OUT="$(docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate ./player-pulse migrate version < /dev/null 2>&1)" || {
+    echo "Reading the database version failed:" >&2
+    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
+    echo "Check DB_HOST, DB_PORT and the firewall of the database, then retry: ./install.sh --resume" >&2
+    exit 1
+  }
+  DB_VERSION_LINE="$(printf '%s\n' "$DB_VERSION_OUT" | grep '"msg":"current version"' | tail -n1 || true)"
+  DB_VERSION_N="$(sed -nE 's/.*"version":([0-9]+).*/\1/p' <<< "$DB_VERSION_LINE")"
+  DB_VERSION_DIRTY="$(sed -nE 's/.*"dirty":(true|false).*/\1/p' <<< "$DB_VERSION_LINE")"
+  if [ -z "$DB_VERSION_N" ] || [ -z "$DB_VERSION_DIRTY" ]; then
+    echo "Couldn't read the database version from:" >&2
+    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
+    exit 1
+  fi
+  if [ "$DB_VERSION_DIRTY" = true ]; then
+    echo "A database migration stopped halfway on this database (version ${DB_VERSION_N}, dirty). Nothing was changed on it." >&2
+    echo "Don't continue on this server: get the database back to a restore point (docs/backups.md), or contact support." >&2
+    exit 1
+  fi
+  for n in $(sed -n 's/^MIGRATE_STOP_APP=//p' release.env 2> /dev/null | tail -n1 | tr -d '"'); do
+    if [[ "$n" =~ ^[0-9]+$ ]] && (( n > DB_VERSION_N )); then
+      echo "This database is at migration ${DB_VERSION_N}, and ${BUNDLE_VERSION} has a migration (${n}) that needs the app stopped." >&2
+      echo "${BUNDLE_VERSION} is newer than the version the old server ran. Nothing was changed on the database." >&2
+      echo "Install the version the old server ran with --existing-env, then run ./update.sh ${BUNDLE_VERSION}:" >&2
+      echo "it asks for a restore point, saves the recovery time and stops the app for that migration." >&2
+      exit 1
+    fi
+  done
+  echo "The database is at migration ${DB_VERSION_N}."
+fi
+
 # ── 8. Database roles ─────────────────────────────────────────────────────────
 # The app never connects as the database superuser or the provider's admin:
 # postgres/roles.sql creates pp_owner (runs migrations), pp_app (used by the services, data
@@ -1278,7 +1316,7 @@ echo "# Installation complete (bundle ${BUNDLE_VERSION})"
 echo "########################################################################"
 echo
 if [ "$DEAD_SERVER" = true ]; then
-  echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran, or newer."
+  echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran. For a newer one, run ./update.sh <version> now."
   echo "The database and files are the existing ones. Point DNS or your reverse proxy at this server."
   echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
   echo

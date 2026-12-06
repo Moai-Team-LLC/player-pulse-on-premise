@@ -629,7 +629,11 @@ files are the existing ones: no prompt, and no secret is generated or
 changed.
 
 1. Prepare the new server as in sections 2 and 3, with the **same version**
-   the old server ran, or a newer one. Allow the new server's IP in the
+   the old server ran. To move to a newer version, install that same version
+   first, then run `./update.sh <version>`: the update takes a restore point
+   or asks for your point-in-time recovery, and this installer doesn't. (It
+   refuses a bundle whose database migrations need the app stopped on a
+   database that hasn't had them yet.) Allow the new server's IP in the
    database's and Redis provider's firewall.
 2. Copy the saved `.env` to the new server (for example to `/root/saved.env`,
    readable only by you), and the CA certificate files it names into
