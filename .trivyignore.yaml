@@ -1,8 +1,234 @@
 # Trivy findings we accept for now, read by the mirror-images and weekly-scan workflows (--ignorefile).
 # Every entry carries the reason and an expiry date; after expired_at the finding gates again.
-#
-# vulnerabilities:
-#   - id: CVE-2026-12345
-#     statement: "only reachable through <feature>, which the bundle doesn't use; upstream fix expected in <version>"
-#     expired_at: 2027-01-31
-vulnerabilities: []
+# Scoped by binary path (Go binaries) or exact package purl (OS packages), so an entry never hides the same
+# CVE in another image or binary. Source: local scan of the locked digests, linux/amd64, aquasec/trivy:0.77.0,
+# 2026-12-06 (no newer upstream tag in any image's line cleared the gate). Re-scan before the 1.8.0 release.
+vulnerabilities:
+  - id: CVE-2025-61726
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2025-61729
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2025-68121
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-107494
+    purls:
+      - "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=3.24.4"
+      - "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=3.24.4"
+      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"
+    statement: "fluent-bit image: Debian openssl/zstd; Fluent Bit only sends to VictoriaLogs on the internal compose network, without TLS. Clears when upstream rebuilds on a newer Debian point release. / grafana image: Alpine openssl/busybox; Grafana is a Go binary using Go's own crypto. Clears with a later Grafana image. / postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine. / victoria-metrics image: Alpine openssl/busybox; VictoriaMetrics is a Go binary using Go's own crypto, not the system openssl. Clears with the next upstream image."
+    expired_at: 2027-01-15
+  - id: CVE-2026-111943
+    paths:
+      - "usr/local/bin/gosu"
+      - "usr/share/grafana/data/plugins-bundled/mysql/gpx_grafana-mysql-datasource_linux_amd64"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu. / grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-11979
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-124709
+    purls:
+      - "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/libcrypto3@3.5.9-r0?arch=x86_64&distro=3.24.4"
+      - "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/libssl3@3.5.9-r0?arch=x86_64&distro=3.24.4"
+      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8"
+    statement: "fluent-bit image: Debian openssl/zstd; Fluent Bit only sends to VictoriaLogs on the internal compose network, without TLS. Clears when upstream rebuilds on a newer Debian point release. / grafana image: Alpine openssl/busybox; Grafana is a Go binary using Go's own crypto. Clears with a later Grafana image. / postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine. / victoria-metrics image: Alpine openssl/busybox; VictoriaMetrics is a Go binary using Go's own crypto, not the system openssl. Clears with the next upstream image."
+    expired_at: 2027-01-15
+  - id: CVE-2026-124851
+    purls:
+      - "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1?arch=amd64&distro=debian-13.8"
+    statement: "fluent-bit image: Debian openssl/zstd; Fluent Bit only sends to VictoriaLogs on the internal compose network, without TLS. Clears when upstream rebuilds on a newer Debian point release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-137181
+    paths:
+      - "usr/share/grafana/bin/grafana"
+    statement: "grafana image: Grafana core dependency; Grafana is reachable only through the internal admin hostname. Clears with a later Grafana release; re-check at the W4 release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-140044
+    purls:
+      - "pkg:apk/alpine/busybox-binsh@1.37.0-r31?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/busybox-binsh@1.37.0-r31?arch=x86_64&distro=3.24.4"
+      - "pkg:apk/alpine/busybox@1.37.0-r31?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/busybox@1.37.0-r31?arch=x86_64&distro=3.24.4"
+      - "pkg:apk/alpine/ssl_client@1.37.0-r31?arch=x86_64&distro=3.24.3"
+      - "pkg:apk/alpine/ssl_client@1.37.0-r31?arch=x86_64&distro=3.24.4"
+    statement: "grafana image: Alpine openssl/busybox; Grafana is a Go binary using Go's own crypto. Clears with a later Grafana image. / postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine. / valkey image: Alpine busybox package, not used by valkey-server. Clears when upstream rebuilds valkey:9.2.1-alpine. / victoria-metrics image: Alpine openssl/busybox; VictoriaMetrics is a Go binary using Go's own crypto, not the system openssl. Clears with the next upstream image."
+    expired_at: 2027-01-15
+  - id: CVE-2026-21728
+    paths:
+      - "usr/share/grafana/data/plugins-bundled/tempo/gpx_grafana-tempo-datasource_linux_amd64"
+    statement: "grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-25679
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-27145
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-28377
+    paths:
+      - "usr/share/grafana/data/plugins-bundled/tempo/gpx_grafana-tempo-datasource_linux_amd64"
+    statement: "grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-32280
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-32281
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-32283
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-33811
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-33814
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-33818
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-39820
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-39821
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-39822
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-39836
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-42499
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-42504
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-56853
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-56858
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-56859
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-56860
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-56862
+    paths:
+      - "usr/local/bin/gosu"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu."
+    expired_at: 2027-01-15
+  - id: CVE-2026-78661
+    paths:
+      - "usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/gpx_grafana_postgresql_datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/grafana-pyroscope-datasource/gpx_grafana-pyroscope-datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/jaeger/gpx_grafana-jaeger-datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/loki/gpx_grafana-loki-datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/mssql/gpx_grafana-mssql-datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/mysql/gpx_grafana-mysql-datasource_linux_amd64"
+      - "usr/share/grafana/data/plugins-bundled/opentsdb/gpx_grafana-opentsdb-datasource_linux_amd64"
+    statement: "grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-78667
+    paths:
+      - "usr/local/bin/gosu"
+      - "usr/share/grafana/data/plugins-bundled/mysql/gpx_grafana-mysql-datasource_linux_amd64"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu. / grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-78669
+    paths:
+      - "usr/local/bin/gosu"
+      - "usr/share/grafana/data/plugins-bundled/mysql/gpx_grafana-mysql-datasource_linux_amd64"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu. / grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86138
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86139
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86140
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86142
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86143
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-86144
+    purls:
+      - "pkg:apk/alpine/libxml2@2.13.9-r2?arch=x86_64&distro=3.24.4"
+    statement: "postgres image: Alpine package (libxml2 for the unused xml type, busybox ssl_client) not on the CRM's data path. Clears when upstream rebuilds postgres:18.7-alpine."
+    expired_at: 2027-01-15
+  - id: CVE-2026-97031
+    paths:
+      - "usr/local/bin/gosu"
+      - "usr/share/grafana/data/plugins-bundled/mysql/gpx_grafana-mysql-datasource_linux_amd64"
+    statement: "postgres image: gosu (built by upstream with Go 1.24.6) runs once at container start to drop to the postgres user; it opens no network connection and does no TLS. Clears when upstream rebuilds gosu. / grafana image: bundled datasource plugin we never provision (the bundle provisions only VictoriaMetrics and VictoriaLogs); its code runs only if an admin adds that datasource type. Clears with a later Grafana release."
+    expired_at: 2027-01-15
