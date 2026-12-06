@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # monitoring: a fresh install with monitoring on, then the assertions of spec 05 §5: Grafana health, every
-# alert rule provisioned, an `up` series per role plus node and postgres, the api's access lines in
+# alert rule provisioned, `up == 1` per role plus node and postgres, the api's access lines in
 # VictoriaLogs, ProcessDown firing after `worker` stops, and no grafana.com traffic settings.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
@@ -48,11 +48,12 @@ if grep -nE 'docker compose ([^-]|$)' "${DIR}/monitoring/alerts/rules.yml" "${DI
 fi
 say "ok  no runbook runs docker compose without -f"
 
-step "VictoriaMetrics: up series for the 6 roles, node and postgres (up to 120 s)"
+step "VictoriaMetrics: up == 1 for the 6 roles, node and postgres (up to 120 s)"
 want="node pp-api pp-connector pp-import pp-webhooks pp-whatsapp pp-worker postgres"
 got=""
 for _ in $(seq 1 40); do
-  got="$(internal_get 'http://victoriametrics:8428/api/v1/query' --data-urlencode 'query=up' 2>/dev/null \
+  # `up == 1` drops series whose value is 0: a refused scrape still produces `up 0`, which must not pass.
+  got="$(internal_get 'http://victoriametrics:8428/api/v1/query' --data-urlencode 'query=up == 1' 2>/dev/null \
     | jq -r '.data.result[].metric.job' 2>/dev/null | sort -u | tr '\n' ' ' || true)"
   ok=true
   for j in $want; do
@@ -62,9 +63,9 @@ for _ in $(seq 1 40); do
   sleep 3
 done
 for j in $want; do
-  [[ " $got " == *" $j "* ]] || fail "no up series for job ${j} (jobs seen: ${got})"
+  [[ " $got " == *" $j "* ]] || fail "job ${j} has no series with up == 1 (jobs up: ${got})"
 done
-say "ok  up series for: ${want}"
+say "ok  up == 1 for: ${want}"
 
 step "VictoriaLogs: the api's access lines"
 for _ in 1 2 3; do
