@@ -154,7 +154,7 @@ cosign verify ghcr.io/moai-team-llc/player-pulse-backend-on-premise:<version> \
 
 ```bash
 cosign verify ghcr.io/moai-team-llc/third-party/valkey:9.2.1-alpine \
-  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/.*$' \
+  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 

@@ -3,11 +3,12 @@ name: Mirror third-party images
 # Copies every image of third-party.lock by digest into ghcr.io/moai-team-llc/third-party/<name>:<tag>, after a Trivy
 # gate (a fixable Critical/High fails that image), and signs the copy with cosign keyless (the identity is this
 # workflow at the ref it ran from). A target tag that already points at another digest fails: a version always means
-# the same image. New ghcr packages start private: make each third-party/* package public after its first run.
+# the same image. It runs from main only (push filter and job condition). New ghcr packages start private: make each third-party/* package public after its first run.
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ["third-party.lock"]
 
 permissions:
@@ -26,6 +27,8 @@ env:
 
 jobs:
   mirror:
+    # A manual run from another branch would mint signed tags from unreviewed code: main only.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
