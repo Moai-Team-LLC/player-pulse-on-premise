@@ -75,6 +75,8 @@ MODE="update"
 PROJECT=""
 STAGE=""
 RESTORE_POINT=""
+# MIGRATE_SINGLE_TX of the release being installed (space-separated migration numbers), read in step 4
+SINGLE_TX_MIGRATIONS=""
 # what a stop at this point leaves behind (phase_message): the phase, the installed version, the stopped roles
 PHASE=""
 UPD_FROM=""
@@ -313,12 +315,20 @@ db_version() {
 }
 
 # A failed migration leaves its version $1 marked dirty, and every later run of this script stops on that mark.
-# Postgres runs a migration file's statements in one implicit transaction, so the failed file left nothing
-# behind: mark the version before it clean again (what the backend's own `migrate force-up` does), and a re-run
-# retries that migration. Only for a migration of this update: $1 above the version before it ($2).
+# Only a file the release declares single-transaction (MIGRATE_SINGLE_TX in release.env: no COMMIT, no
+# CONCURRENTLY, nothing else Postgres can't roll back) left nothing behind, because Postgres rolled the whole
+# file back. For those, mark the version before it clean again and a re-run retries that migration. Any other
+# file may have left a half-applied state (an invalid index from CREATE INDEX CONCURRENTLY, the part before an
+# explicit COMMIT), so its dirty mark stays and a person looks. Only for a migration of this update: $1 above
+# the version before it ($2).
 mark_failed_migration_clean() {
   local n="$1" before="$2"
   if ! [[ "$before" =~ ^[0-9]+$ ]] || (( n <= before )); then
+    return 1
+  fi
+  if [[ " ${SINGLE_TX_MIGRATIONS} " != *" ${n} "* ]]; then
+    err "Migration ${n} isn't declared single-transaction by ${VERSION}: it may have left a partial change"
+    err "(for example an invalid index), so the database is not marked clean automatically."
     return 1
   fi
   say "Migration ${n} failed and was not applied; marking the database back at version $(( n - 1 ))..."
@@ -1123,6 +1133,7 @@ update() {
   stop_app="$(manifest_value "$manifest" MIGRATE_STOP_APP)"
   stop_roles_declared="$(manifest_value "$manifest" MIGRATE_STOP_ROLES)"
   stop_app_note="$(manifest_value "$manifest" MIGRATE_STOP_APP_NOTE)"
+  SINGLE_TX_MIGRATIONS="$(manifest_value "$manifest" MIGRATE_SINGLE_TX | tr -s ' ')"
   if [ -n "$upgrade_from_min" ] && version_lt "$from" "$upgrade_from_min"; then
     rm -rf "$STAGE"
     die "Bundle ${VERSION} updates installs from ${upgrade_from_min} or newer; this one is ${from}." \

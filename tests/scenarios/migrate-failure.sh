@@ -84,4 +84,17 @@ assert_serving
 check_eq "the services running = before the update" "$(running_services "$P" | sort | tr '\n' ' ')" "$running_before"
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
+step "live, the bad file not declared single-transaction: 1.8.1-badmigundecl (W06)"
+log="${PP_TEST_WORK}/${P}.badmigundecl.log"
+if run_update "$DIR" "$log" 1.8.1-badmigundecl --offline "$(bundle_path badmigundecl)" --yes; then
+  fail "an update whose migrations fail exited 0" "$log"
+fi
+check "the message says the file isn't declared single-transaction" grep -q "isn't declared single-transaction" "$log"
+check "the message says the old version still serves" grep -q 'old version is still serving' "$log"
+assert_serving
+check_eq "the database stays dirty at the bad migration" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) t"
+# test plumbing: put the database back so a later case starts clean
+db_sql "$DIR" "UPDATE schema_migrations SET version = ${MIGRATION_TOP}, dirty = false" >/dev/null
+check_eq "migrate version reset" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+
 scenario_end
