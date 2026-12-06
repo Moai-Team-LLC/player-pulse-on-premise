@@ -45,11 +45,14 @@ jobs:
           docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config -q
           compose_json="$(mktemp)"
           docker compose -f docker-compose.on-premise.yml --profile '*' config --no-interpolate --no-env-resolution --format json > "$compose_json"
-          violations="$(jq -r '
+          IFS= read -r -d '' rules <<'JQ' || true
             def uses($key): test("\\$\\{" + $key + "[}:?-]");
             def among($list): . as $x | $list | index($x) != null;
             def list: if . == null then [] elif type == "array" then . else [.] end;
             ["api", "connector", "webhooks", "worker", "import", "whatsapp"] as $app_roles
+            # the only services with a writable root filesystem, on purpose (docs/setup-guide.md, section 7):
+            # nginx in the frontends and the data stores and Grafana write to their own paths. Every other service is read_only.
+            | ["frontend", "superadmin", "postgres", "valkey", "victoriametrics", "victorialogs", "grafana"] as $writable
             | {"DB_PASSWORD": ["postgres"], "DB_OWNER_PASSWORD": ["migrate"], "DB_WHATSAPP_PASSWORD": ["whatsapp"],
                "DB_MONITOR_PASSWORD": ["postgres_exporter"], "GRAFANA_ADMIN_PASSWORD": ["grafana"],
                "ALERT_SMTP_PASSWORD": ["grafana"], "SMTP_PASSWORD": ["api", "worker", "grafana"],
@@ -75,9 +78,9 @@ jobs:
                     | (if type == "object" then (.target | tostring) else (tostring | split(":") | last | split("/") | first) end)
                     | select(. == "8090") | "\($s): publishes the ops port 8090"),
                   (if $text | test("GOMEMLIMIT") then "\($s): sets GOMEMLIMIT, the app derives it from mem_limit" else empty end),
+                  (if $v.mem_limit == null then "\($s): no mem_limit" else empty end),
+                  (if ($s | among($writable) | not) and $v.read_only != true then "\($s): read_only must be true (only \($writable | join(", ")) may be writable)" else empty end),
                   (if $s | among($app_roles + ["migrate"]) then
-                    (if $v.read_only != true then "\($s): read_only must be true" else empty end),
-                    (if $v.mem_limit == null then "\($s): no mem_limit" else empty end),
                     (if "ALL" | among($v.cap_drop | list) | not then "\($s): cap_drop must include ALL" else empty end),
                     (if "no-new-privileges:true" | among($v.security_opt | list) | not then "\($s): security_opt must include no-new-privileges:true" else empty end),
                     (if ($v.stop_grace_period | tostring) != "30s" then "\($s): stop_grace_period must be 30s" else empty end)
@@ -96,8 +99,37 @@ jobs:
                       then "\($s): healthcheck must run ./player-pulse healthcheck" else empty end)
                   else empty end)
                 ][])
-          ' "$compose_json")"
-          rm -f "$compose_json"
+          JQ
+          violations="$(jq -r "$rules" "$compose_json")"
+          # Self-test: the same rules on a copy broken in six ways must report every one, so a rule that silently
+          # stopped matching (a renamed key, a jq typo) fails here instead of passing every compose file.
+          broken_json="$(mktemp)"
+          jq '
+            .services.api.read_only = false
+            | del(.services.node_exporter.read_only)
+            | del(.services.grafana.mem_limit)
+            | del(.services.postgres_exporter.mem_limit)
+            | .services.postgres.networks.internal = null
+            | .services.valkey.env_file = ["secrets.env"]
+          ' "$compose_json" > "$broken_json"
+          broken="$(jq -r "$rules" "$broken_json")"
+          rm -f "$compose_json" "$broken_json"
+          selftest_failed=0
+          for expected in \
+            "api: read_only must be true" \
+            "node_exporter: read_only must be true" \
+            "grafana: no mem_limit" \
+            "postgres_exporter: no mem_limit" \
+            "postgres: on network internal, only data is allowed" \
+            "valkey: env_file is not allowed"; do
+            if ! grep -qF -- "$expected" <<<"$broken"; then
+              echo "self-test: the rules did not report '$expected' on the broken copy"
+              selftest_failed=1
+            fi
+          done
+          if [ "$selftest_failed" -ne 0 ]; then
+            exit 1
+          fi
           if [ -n "$violations" ]; then
             echo "$violations"
             exit 1

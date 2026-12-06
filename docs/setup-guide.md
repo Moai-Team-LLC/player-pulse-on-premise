@@ -1015,6 +1015,12 @@ The app services run as a non-root user on a read-only file system, with no
 Linux capabilities. Every container has a memory limit ([Sizing](sizing.md)),
 and its logs rotate at 50 MB × 5 files.
 
+Every service except these seven runs on a read-only file system: `frontend`
+and `superadmin` (nginx writes its cache and pid file), `postgres`, `valkey`,
+`victoriametrics`, `victorialogs` and `grafana` (they write their data). The
+CI lint check in `.github/workflows/lint.yml` fails if any other service loses
+`read_only` or its memory limit.
+
 ### Database access
 
 The application never connects to Postgres as the database superuser or as
