@@ -43,7 +43,7 @@ server? Use the offline bundle: [Distribution](docs/distribution.md#offline-inst
 
 ```bash
 ./update.sh --check      # read-only: installed version and the latest release
-./update.sh <version>    # takes a restore point, migrates, switches; rolls back by itself if unhealthy
+./update.sh <version>    # restore point, migrate, switch; a live update rolls back by itself if unhealthy, a stopped one asks you to run --rollback
 ./update.sh --rollback   # one step back
 ```
 
