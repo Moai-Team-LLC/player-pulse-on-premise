@@ -50,10 +50,13 @@ jobs:
               failed=1
             fi
           done
-          if grep -q '<measured>' release.env; then
-            echo "release.env still holds the <measured> placeholder (MIGRATE_STOP_APP_NOTE)"
-            failed=1
-          fi
+          # The number lives in release.env (MIGRATE_STOP_APP_NOTE) and in the CHANGELOG upgrade notes (the published release notes).
+          for file in release.env CHANGELOG.md; do
+            if grep -q '<measured>' "$file"; then
+              echo "$file still holds the <measured> placeholder"
+              failed=1
+            fi
+          done
           images="$(docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --images | sort -u)"
           while IFS= read -r image; do
             case "$image" in
