@@ -531,6 +531,10 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --existing-env=<path>          Dead server: set up this new server from the saved .env of an
                                  install whose database is an external Postgres. No prompts,
                                  and no secret is generated or changed
+  --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
+                                 instead of their flags, which every user on the server can see
+                                 in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
+                                 SMTP_PASSWORD, S3_SECRET_KEY, REDIS_PASSWORD, ALERT_SMTP_PASSWORD
   --env-copied                   Confirms that .env is copied off this server (for runs
                                  without questions)
   --non-interactive              Never ask; a missing value stops the install
@@ -548,17 +552,25 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 записывает то, что внутри `<...>`, в `ALERT_SMTP_FROM` в `.env`, и Grafana
 использует его.
 
-Пример полностью неинтерактивного запуска:
+Пример полностью неинтерактивного запуска. Секреты лежат в файле, который
+читаете только вы, а не в командной строке (значение флага видно в `ps` всем
+пользователям сервера, пока работает установщик, и остаётся в истории
+оболочки и в логах CI):
 
 ```bash
-./install.sh --non-interactive --env-copied \
+(umask 077; cat > ./install-secrets) <<'EOF'
+LICENSE_KEY=<your-license>
+SMTP_PASSWORD=...
+S3_SECRET_KEY=...
+EOF
+./install.sh --non-interactive --env-copied --secrets-file=./install-secrets \
   --domain=crm.yourcompany.com --integrations-domain=int.yourcompany.com \
   --super-admin-domain=admin.yourcompany.com \
-  --license=<your-license> --mail-provider=smtp --smtp-host=... --smtp-port=587 \
-  --smtp-username=... --smtp-password=... --mail-sender="Your Company <noreply@yourcompany.com>" \
+  --mail-provider=smtp --smtp-host=... --smtp-port=587 \
+  --smtp-username=... --mail-sender="Your Company <noreply@yourcompany.com>" \
   --super-admin-email=you@yourcompany.com \
   --s3-endpoint=https://fra1.digitaloceanspaces.com --s3-region=fra1 --s3-bucket=player-pulse-files \
-  --s3-access-key=... --s3-secret-key=... \
+  --s3-access-key=... \
   --database=managed --db-host=... --db-port=25060 --db-name=player_pulse \
   --db-admin-user=doadmin --db-ca-cert=./ca-certificate.crt --redis=bundled \
   --monitoring=yes --alert-email=ops@yourcompany.com
@@ -579,9 +591,13 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 read -rs PGPASSWORD && export PGPASSWORD
 ```
 
-Значения, переданные флагами, попадают в историю командной оболочки. Если на
-вашем сервере это важно, не передавайте секретные флаги и вводите эти
-значения в ответ на вопросы.
+Секретные флаги (`--license`, `--smtp-password`, `--mailgun-api-key`,
+`--s3-secret-key`, `--redis-password`, `--alert-smtp-password`) работают, но
+их значения видны в `ps` всем локальным пользователям, пока работает
+установщик, и попадают в историю оболочки. Используйте `--secrets-file`: он
+берёт те же значения из файла (режим 0600, по одной строке `KEY=value`), или
+не передавайте их в интерактивном запуске и вводите в ответ на вопросы.
+Удалите файл с секретами, когда установка закончится.
 
 ### Офлайн-установка
 

@@ -515,6 +515,10 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --existing-env=<path>          Dead server: set up this new server from the saved .env of an
                                  install whose database is an external Postgres. No prompts,
                                  and no secret is generated or changed
+  --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
+                                 instead of their flags, which every user on the server can see
+                                 in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
+                                 SMTP_PASSWORD, S3_SECRET_KEY, REDIS_PASSWORD, ALERT_SMTP_PASSWORD
   --env-copied                   Confirms that .env is copied off this server (for runs
                                  without questions)
   --non-interactive              Never ask; a missing value stops the install
@@ -531,17 +535,24 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 Grafana's alert email accepts only a bare address, so the installer writes the
 part inside `<...>` to `ALERT_SMTP_FROM` in `.env` and Grafana uses that.
 
-Example, fully non-interactive:
+Example, fully non-interactive. The secrets go in a file that only you can read,
+not on the command line (a flag value shows in `ps` to every user on the
+server while the installer runs, and stays in your shell history and CI logs):
 
 ```bash
-./install.sh --non-interactive --env-copied \
+(umask 077; cat > ./install-secrets) <<'EOF'
+LICENSE_KEY=<your-license>
+SMTP_PASSWORD=...
+S3_SECRET_KEY=...
+EOF
+./install.sh --non-interactive --env-copied --secrets-file=./install-secrets \
   --domain=crm.yourcompany.com --integrations-domain=int.yourcompany.com \
   --super-admin-domain=admin.yourcompany.com \
-  --license=<your-license> --mail-provider=smtp --smtp-host=... --smtp-port=587 \
-  --smtp-username=... --smtp-password=... --mail-sender="Your Company <noreply@yourcompany.com>" \
+  --mail-provider=smtp --smtp-host=... --smtp-port=587 \
+  --smtp-username=... --mail-sender="Your Company <noreply@yourcompany.com>" \
   --super-admin-email=you@yourcompany.com \
   --s3-endpoint=https://fra1.digitaloceanspaces.com --s3-region=fra1 --s3-bucket=player-pulse-files \
-  --s3-access-key=... --s3-secret-key=... \
+  --s3-access-key=... \
   --database=managed --db-host=... --db-port=25060 --db-name=player_pulse \
   --db-admin-user=doadmin --db-ca-cert=./ca-certificate.crt --redis=bundled \
   --monitoring=yes --alert-email=ops@yourcompany.com
@@ -561,9 +572,13 @@ without it showing on screen or in your history:
 read -rs PGPASSWORD && export PGPASSWORD
 ```
 
-Values passed as flags end up in your shell history. If that matters on your
-server, leave the secret flags out and type those values at the prompts
-instead.
+The secret flags (`--license`, `--smtp-password`, `--mailgun-api-key`,
+`--s3-secret-key`, `--redis-password`, `--alert-smtp-password`) work, but their
+values are visible in `ps` to every local user while the installer runs and end
+up in your shell history. Use `--secrets-file`, which takes the same values from
+a file (mode 0600, one `KEY=value` per line), or leave them out of an
+interactive run and type them at the prompts. Delete the secrets file once the
+install has finished.
 
 ### Offline install
 
