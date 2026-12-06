@@ -94,4 +94,19 @@ changed="$(diff <(grep -v '^TRUSTED_PROXIES=' "${SAVED}/env") <(grep -v '^TRUSTE
 check_eq "keys of .env changed against the saved copy (TRUSTED_PROXIES aside)" "$changed" ""
 check "super admin login on the new server" sa_login "$DIR" "${SAVED}/initial-admin-password"
 
+# An update on a managed database writes no dump: rotate_dumps found nothing and used to end the update with
+# exit 1 (W02), after the new version was already running.
+step "update.sh on the external Postgres (no dump, a PITR time)"
+export PGPASSWORD="$EXT_PG_PASSWORD"
+log="${PP_TEST_WORK}/${P}.managed-update.log"
+run_update "$DIR" "$log" 1.8.1-next --offline "$(bundle_path next)" --yes || fail "update.sh on a managed database failed (exit code != 0)" "$log"
+unset PGPASSWORD
+check "the update ran to its end" grep -q 'Update to 1.8.1-next complete' "$log"
+check "no dump was written" test -z "$(ls "${DIR}/backups" 2>/dev/null || true)"
+pitr="$(log_field "$(last_update_log_line "$DIR")" restore)"
+[[ "$pitr" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+Z$ ]] || fail ".update_log: restore is '${pitr}', not a UTC time" "$log"
+say "ok  the PITR time is in .update_log (${pitr})"
+check "1.8.1-next healthy" wait_healthy "$P" 300
+check_eq "api runs 1.8.1-next" "$(service_image "$P" api)" "${BACKEND_REPO}:1.8.1-next"
+
 scenario_end

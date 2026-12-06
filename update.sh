@@ -451,9 +451,10 @@ restore_env_from() {
 rotate_dumps() {
   local keep="$1" old
   # shellcheck disable=SC2012
+  # no dump at all (managed database, first --own-snapshot update) makes ls fail: pipefail must not stop the update
   ls -1t "$BACKUP_DIR"/pre-update-*.dump 2>/dev/null | tail -n +3 | while IFS= read -r old; do
     [ "$old" = "$keep" ] || rm -f -- "$old"
-  done
+  done || true
 }
 
 # Prints the commands that finish putting the previous version back by hand; $1 is the version being left.

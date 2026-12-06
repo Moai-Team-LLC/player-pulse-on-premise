@@ -86,7 +86,7 @@ images_current() {
     fi
   fi
   if [ -z "$STALE" ]; then
-    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
+    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
       docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
     done
   fi
@@ -177,6 +177,7 @@ build_bundles() {
   thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
   thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
   thin_bundle broken 1.8.1-broken "" ""
+  thin_bundle next 1.8.1-next "" ""
   thin_bundle brokenstop 1.8.1-brokenstop "$extra1" ""
   # the bad file is numbered extra1; MIGRATE_SINGLE_TX (5th argument) says whether the release declares it
   # single-transaction, which is what lets update.sh mark the database clean after it fails
@@ -291,6 +292,9 @@ EOF
 # live: the same migrations as 1.8.0-test (the automatic rollback never migrates down, so an extra one would
 # stay applied and turn the next, stopped, case live)
 broken_wrap "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-broken"
+# a healthy next release with the same migrations: a live update that succeeds (managed-database update)
+guard_tag "${BACKEND_REPO}:1.8.1-next"
+b docker tag "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-next"
 # stopped: one extra valid migration, the one its release declares
 s="$(variant_source brokenstop)"
 add_migration "$s" "$EXTRA1" "CREATE TABLE pp_test_marker_${EXTRA1} (id int);" "DROP TABLE IF EXISTS pp_test_marker_${EXTRA1};"
@@ -313,7 +317,7 @@ add_migration "$s" "$EXTRA2" "CREATE TABLE pp_test_marker_${EXTRA2} (id int);" "
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmigbelow" "1.8.1-badmigbelow" "$LICENSE_PUBLIC_KEY"
 
 # ── 5. frontends, third-party and test images ────────────────────────────────
-VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow)
+VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow)
 step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURCE_IMAGE##*:}, linux/amd64)"
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"
