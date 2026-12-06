@@ -183,4 +183,26 @@ say "ok  the PITR time is in .update_log (${pitr})"
 check "1.8.1-next healthy" wait_healthy "$P" 300
 check_eq "api runs 1.8.1-next" "$(service_image "$P" api)" "${BACKEND_REPO}:1.8.1-next"
 
+# W43: a GitHub that accepts nothing (a firewall that drops packets) must not hang update.sh. A curl stand-in that
+# fails and records its arguments shows the timeouts update.sh passes, and the failure says what to check.
+step "update.sh --check and a download with GitHub unreachable (W43)"
+shim="${SAVED}/curl-shim"
+mkdir -p "$shim"
+printf '#!/bin/sh\necho "$*" >> "%s/curl.args"\nexit 28\n' "$shim" >"${shim}/curl"
+chmod +x "${shim}/curl"
+log="${PP_TEST_WORK}/${P}.check-dead.log"
+if (cd "$DIR" && PATH="${shim}:${PATH}" ./update.sh --check) >"$log" 2>&1; then
+  fail "update.sh --check exited 0 with GitHub unreachable" "$log"
+fi
+check "--check passes --connect-timeout 15 and --max-time 15 to curl" grep -qE -- '--connect-timeout 15 --max-time 15' "${shim}/curl.args"
+check "--check names the firewall or proxy and --offline" bash -c "grep -q 'firewall' '$log' && grep -q -- '--offline' '$log'"
+: >"${shim}/curl.args"
+log="${PP_TEST_WORK}/${P}.download-dead.log"
+if (cd "$DIR" && PATH="${shim}:${PATH}" ./update.sh 1.8.9-unreachable --yes --non-interactive) >"$log" 2>&1; then
+  fail "update.sh downloaded 1.8.9-unreachable with GitHub unreachable" "$log"
+fi
+check "the download passes a connect timeout and a stall limit" grep -qE -- '--connect-timeout 15 --speed-limit 1024 --speed-time 60' "${shim}/curl.args"
+check "the failure names the firewall or proxy and --offline" bash -c "grep -q 'firewall' '$log' && grep -q -- '--offline' '$log'"
+check "1.8.1-next still healthy" wait_healthy "$P" 60
+
 scenario_end

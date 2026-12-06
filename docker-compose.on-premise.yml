@@ -465,6 +465,8 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
       GF_SERVER_ROOT_URL: https://${SUPER_ADMIN_DOMAIN}/grafana/
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      # the admin hostname is HTTPS only
+      GF_SECURITY_COOKIE_SECURE: "true"
       # no phone-home
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
@@ -549,7 +551,8 @@ services:
     networks:
       - internal
 
-  # connects as pp_monitor (pg_monitor only); working_dir /app so DB_CA_CERT=certs/<file> resolves
+  # connects as pp_monitor (pg_monitor only); working_dir /app so DB_CA_CERT=certs/<file> resolves.
+  # DB_CA_CERT=system works too (lib/pq 1.12 in v0.21.1, CA bundle in the image) but only with DB_SSLMODE=verify-full.
   postgres_exporter:
     image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/postgres-exporter:v0.21.1
     profiles: ["monitoring"]

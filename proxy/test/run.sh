@@ -200,6 +200,16 @@ else
   fail "proxy_read_timeout and proxy_send_timeout ≥ 75s in both /api/v1/ws locations"
 fi
 
+# The printed steps keep the installed config before the copy and say how to put it back when nginx -t or certbot fails.
+bash "$RENDER" --env-file="$FIXTURE" --output="$TMP/steps.conf" > "$TMP/steps.out"
+if grep -q 'cp -p /etc/nginx/conf.d/player-pulse.conf /etc/nginx/conf.d/player-pulse.conf.bak' "$TMP/steps.out" \
+  && grep -q 'cp -p /etc/nginx/conf.d/player-pulse.conf.bak /etc/nginx/conf.d/player-pulse.conf && sudo nginx -t' "$TMP/steps.out" \
+  && [ "$(grep -n 'conf.bak' "$TMP/steps.out" | head -n1 | cut -d: -f1)" -lt "$(grep -n '1\. sudo cp' "$TMP/steps.out" | cut -d: -f1)" ]; then
+  pass "printed steps back up the installed config and say how to restore it"
+else
+  fail "printed steps back up the installed config and say how to restore it" "$(cat "$TMP/steps.out")"
+fi
+
 # Monitoring off: no /grafana/ location.
 sed 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=bundled-db,bundled-redis/' "$FIXTURE" > "$TMP/no-monitoring.env"
 bash "$RENDER" --env-file="$TMP/no-monitoring.env" --output="$TMP/no-monitoring.conf" >/dev/null
@@ -254,6 +264,13 @@ expect_stub admin.test /grafana/ grafana
 # integrations never routes the staff API; the CRM hostname never serves Grafana
 expect_stub int.test /api/v1/x connector
 expect_stub crm.test /grafana/ frontend
+# Grafana's unauthenticated metrics endpoint is not served through the admin hostname
+fetch proxy admin.test /grafana/metrics
+if [ "$STATUS" = 403 ]; then
+  pass "admin.test/grafana/metrics → 403"
+else
+  fail "admin.test/grafana/metrics → 403" "got status '$STATUS', body '$BODY'"
+fi
 
 # Websocket upgrade reaches api with the upgrade headers.
 fetch proxy crm.test /api/v1/ws -H 'Upgrade: websocket' -H 'Connection: Upgrade'

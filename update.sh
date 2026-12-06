@@ -20,7 +20,9 @@
 #      stopped when the release declares a migration that needs it ("stopped"). The restore point is taken
 #      here: before the migrations, and in stopped mode after the app roles stopped, so it holds every write
 #  11. switches to the new files and starts the new version
-#  12. checks every service is healthy; after a live update, a new version that isn't healthy is rolled back
+#  12. checks every service runs the new version
+#  13. when something isn't healthy: after a live update the previous version is rolled back automatically; after a
+#      stopped update nothing is rolled back and the two ways back are printed
 #  14. records the update, runs the one-time steps and removes images neither version uses
 # Nothing the running version uses changes before step 8.
 set -Eeuo pipefail
@@ -41,6 +43,9 @@ BUNDLE_VERSION_FILE=".bundle_version"
 VERSION_HISTORY_FILE=".version_history"
 UPDATE_LOG=".update_log"
 UPDATE_DIR=".update"
+# curl never waits forever on a server that accepts nothing (a firewall that drops packets) or stalls mid-download
+CURL_CONNECT_OPTS=(--connect-timeout 15)
+CURL_DOWNLOAD_OPTS=(--connect-timeout 15 --speed-limit 1024 --speed-time 60)
 # the previous version's files, for --rollback; its .bundle_version names that version. Built in
 # .update/previous.new and swapped in whole, so a stop never leaves it half-written.
 PREVIOUS_DIR=".update/previous"
@@ -90,6 +95,8 @@ UPD_FROM=""
 STOP_LIST_TEXT=""
 ROLLBACK_CURRENT=""
 ERR_REPORTED=false
+# the dump being written (backups/*.dump.partial, PII), removed at exit if the run stops before it is finished
+DUMP_PARTIAL=""
 OVERRIDE_ARGS=()
 ARGS=()
 
@@ -393,6 +400,22 @@ write_plan() {
   mv "${PLAN_FILE}.tmp" "$PLAN_FILE"
 }
 
+# Prints what an earlier, unfinished attempt of the update to $VERSION left behind, from the saved plan; prints
+# nothing when there is no such plan (then nothing was changed).
+plan_state_text() {
+  local roles
+  [ -f "$PLAN_FILE" ] && [ "$(plan_field to)" = "$VERSION" ] || return 0
+  if [ "$(plan_field phase)" = "switch" ]; then
+    printf 'An earlier attempt left this update unfinished: the database is already updated, the switch to %s is not done.' "$VERSION"
+  elif [ "$(plan_field mode)" = "stopped" ]; then
+    roles="$(plan_field stop_roles)"
+    [ "$roles" != "all" ] || roles="the CRM"
+    printf 'An earlier attempt left this update unfinished: %s stopped for it, and the database may be partly migrated.' "${roles//,/, }"
+  else
+    printf 'An earlier attempt left this update unfinished: %s keeps serving, and the database may be partly migrated.' "$(plan_field from)"
+  fi
+}
+
 # Succeeds when .update/previous/ holds the files of version $1.
 previous_holds() {
   [ -s "${PREVIOUS_DIR}/${BUNDLE_VERSION_FILE}" ] &&
@@ -476,6 +499,7 @@ print_manual_rollback() {
 
 # What a stop at the current phase (unexpected error or Ctrl-C) leaves behind, and the next command.
 phase_message() {
+  local state
   case "$PHASE" in
     plan)
       [ -z "$STAGE" ] || rm -rf "$STAGE"
@@ -524,7 +548,12 @@ phase_message() {
       print_manual_rollback "$ROLLBACK_CURRENT"
       ;;
     *)
-      err "Nothing was changed."
+      state="$(plan_state_text)"
+      if [ -n "$state" ]; then
+        err "$state" "The plan of this update is saved in ${PLAN_FILE}. Re-run: ./update.sh ${VERSION}"
+      else
+        err "Nothing was changed."
+      fi
       ;;
   esac
 }
@@ -577,6 +606,7 @@ start_run_log() {
 # shell prompt comes back.
 on_exit() {
   rm -f "$ROLES_COMPOSE_FILE"
+  [ -z "$DUMP_PARTIAL" ] || rm -f -- "$DUMP_PARTIAL"
   if [ -n "$TEE_PID" ]; then
     exec >&- 2>&-
     wait "$TEE_PID" 2> /dev/null || true
@@ -687,9 +717,49 @@ run_pre_steps() {
   step_1_8_0_env_copy
 }
 
+# Added in 1.8.0, phase pre: Fluent Bit reads container logs from DOCKER_ROOT_DIR. sync_env would add the
+# default /var/lib/docker, which is an empty directory on a server with another data-root, so the key gets this
+# server's value from docker (install.sh does the same).
+step_1_8_0_docker_root() {
+  local root
+  grep -q '^DOCKER_ROOT_DIR=' .env && return 0
+  root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+  [ -n "$root" ] || return 0
+  set_env_value DOCKER_ROOT_DIR "$root"
+  say "Set DOCKER_ROOT_DIR=${root} in .env (Docker's data directory, where Fluent Bit reads the container logs)."
+}
+
+# Added in 1.8.0, phase pre: 1.7's install.sh wrote DB_MAX_CONNS=10, one pool size for every service. 1.8 sizes
+# the pool per role (api 10, connector 5, webhooks 4, ...) and the connection budget in the docs assumes those, so
+# the 1.7 default is dropped. Another value was set by the admin on purpose and stays (it still overrides every
+# role); only a 1.7 install is touched, so a deliberate 10 on a 1.8 install survives later updates.
+step_1_8_0_db_max_conns() {
+  local installed tmp
+  installed="$(installed_version)"
+  [ -n "$installed" ] && version_lt "$installed" "1.8.0" || return 0
+  [ "$(env_value DB_MAX_CONNS)" = "10" ] || return 0
+  tmp="$(mktemp ./.env.XXXXXX)"
+  grep -v '^DB_MAX_CONNS=' .env > "$tmp" || true
+  chmod 600 "$tmp"
+  mv "$tmp" .env
+  say "Removed DB_MAX_CONNS=10 from .env (the 1.7 default): each service now has its own pool size, see the connection table in the setup guide."
+}
+
+# Added in 1.8.0, phase pre: Fluent Bit's log filter reads COMPOSE_PROJECT_NAME from .env, and with it unset it
+# would ship every container on the host. The name compose already derives from this directory is written down
+# (the project doesn't change).
+step_1_8_0_project_name() {
+  [ -z "$(env_value COMPOSE_PROJECT_NAME)" ] || return 0
+  set_env_value COMPOSE_PROJECT_NAME "$(project_name)"
+  say "Set COMPOSE_PROJECT_NAME=$(project_name) in .env (the project name compose already uses), so the monitoring log filter knows it."
+}
+
 run_pre_env_steps() {
+  step_1_8_0_project_name
   step_1_8_0_webhooks_port
   step_1_8_0_alert_from
+  step_1_8_0_docker_root
+  step_1_8_0_db_max_conns
 }
 
 run_switch_steps() {
@@ -706,9 +776,10 @@ run_post_steps() {
 check_for_update() {
   local current latest
   current="$(installed_version)"
-  latest="$(curl -sf "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)"
+  latest="$(curl -sf "${CURL_CONNECT_OPTS[@]}" --max-time 15 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name": *"v?([^"]+)".*/\1/' || true)"
   if [ -z "$latest" ] || ! valid_version "$latest"; then
-    die "Could not reach GitHub to check the latest release. Nothing was changed."
+    die "Could not reach GitHub to check the latest release (gave up after 15 s). Nothing was changed." \
+      "Check that this server may reach api.github.com (firewall, proxy). Without internet, watch the releases from another machine and update with --offline."
   fi
   if [ -z "$current" ]; then
     say "Can't tell which bundle is installed: there is no ${BUNDLE_VERSION_FILE}. The latest release is ${latest}."
@@ -736,13 +807,14 @@ fs_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $1 }' || true; }
 # The offline bundle is unpacked into the install dir, and its images.tar alone is about the size of the file:
 # stop before the extraction fills the disk (a full root disk breaks sshd and journald, not just this update).
 check_offline_space() {
-  local size_kb avail need_kb
+  local size_kb avail need_kb state
   size_kb=$(( $(wc -c < "$OFFLINE_FILE") / 1024 ))
   need_kb=$(( size_kb * 11 / 10 + 102400 ))
   avail="$(avail_kb_of .)"
   if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need_kb )); then
+    state="$(plan_state_text)"
     die "Not enough free disk space in ${PWD} to unpack the offline bundle: $(( avail / 1024 )) MB free, $(( need_kb / 1024 )) MB needed." \
-      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. Nothing was changed."
+      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. ${state:-Nothing was changed.}"
   fi
 }
 
@@ -781,8 +853,8 @@ fetch_stage() {
     [ -e "${STAGE}/${archive}" ] || { err "The offline bundle has no ${archive}: it isn't the bundle of ${VERSION}."; return 1; }
   else
     say "Downloading the ${VERSION} release archive..."
-    curl -fsSL --retry 3 -o "${STAGE}/${archive}" "${base}/${archive}" || { err "Download of ${base}/${archive} failed."; return 1; }
-    curl -fsSL --retry 3 -o "${STAGE}/SHA256SUMS" "${base}/SHA256SUMS" || { err "Download of ${base}/SHA256SUMS failed."; return 1; }
+    curl -fsSL --retry 3 "${CURL_DOWNLOAD_OPTS[@]}" -o "${STAGE}/${archive}" "${base}/${archive}" || { err "Download of ${base}/${archive} failed."; return 1; }
+    curl -fsSL --retry 3 "${CURL_DOWNLOAD_OPTS[@]}" -o "${STAGE}/SHA256SUMS" "${base}/SHA256SUMS" || { err "Download of ${base}/SHA256SUMS failed."; return 1; }
   fi
   say "Checking checksums..."
   verify_stage || return 1
@@ -906,10 +978,15 @@ write_restore_point() {
   fi
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
+  # a run that was killed (SIGKILL, power loss) can't clean up after itself: its half dump (PII) goes now. No
+  # other update.sh runs: this one holds the run lock.
+  rm -f -- "${BACKUP_DIR}"/*.dump.partial
   file="${BACKUP_DIR}/pre-update-${from}-to-${VERSION}-$(date -u +%Y%m%dT%H%M%SZ).dump"
   tmp="${file}.partial"
   say "Writing the restore point ${file}..."
+  DUMP_PARTIAL="$tmp"
   if ! compose_cur exec -T postgres pg_dump -Fc -U "$(env_value DB_USER)" "$(env_value DB_NAME)" > "$tmp"; then
+    DUMP_PARTIAL=""
     rm -f "$tmp"
     err "Writing the restore point failed (see the error above)."
     err "Check free disk space and: $(compose_hint) logs --tail 50 postgres"
@@ -917,6 +994,7 @@ write_restore_point() {
   fi
   chmod 600 "$tmp"
   mv "$tmp" "$file"
+  DUMP_PARTIAL=""
   # older dumps are rotated only after a successful update (rotate_dumps)
   RESTORE_POINT="$file"
 }
@@ -1085,6 +1163,7 @@ rollback() {
       die "Start it again once fixed: $(rollback_command_hint)"
     fi
     echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
+    [ -z "$to" ] || rm -rf "${UPDATE_DIR:?}/${to}"
     say "${current} is running again."
     exit 0
   fi
@@ -1141,6 +1220,7 @@ rollback() {
     die "The files and .env of ${target} are back in place. Start it again once fixed:" "  $(rollback_command_hint)"
   fi
   echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
+  [ -z "$current" ] || rm -rf "${UPDATE_DIR:?}/${current}"
   say
   say "Rolled back to ${target}. All services are healthy."
   warn_plain_up "$target"
@@ -1300,7 +1380,7 @@ update() {
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
   local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
-  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc
+  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc state
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1336,14 +1416,19 @@ update() {
       rm -rf "$STAGE"
       die "The downloaded ${VERSION} files don't match their checksums any more. Nothing was changed." "Re-run: ./update.sh ${VERSION}"
     fi
+  elif [ "$plan_to" = "$VERSION" ] && [ -d "${STAGE}/bundle" ] && verify_stage > /dev/null 2>&1 && check_bundle > /dev/null 2>&1; then
+    # an earlier attempt of this update got this far: its stage is still intact, no need to download again
+    say "Reusing the ${VERSION} files an earlier attempt downloaded: their checksums match."
   elif { [ -z "$OFFLINE_FILE" ] || check_offline_space; } && { ! fetch_stage || ! check_bundle; }; then
     rm -rf "$STAGE"
+    state="$(plan_state_text)"
     if [ -n "$OFFLINE_FILE" ]; then
-      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). Nothing was changed." \
+      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). ${state:-Nothing was changed.}" \
         "Check with: df -h . ; if there is room, download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
     fi
-    die "Downloading or checking release v${VERSION} failed. Nothing was changed." \
-      "Check that v${VERSION} exists at https://github.com/${REPO}/releases, then re-run: ./update.sh ${VERSION}"
+    die "Downloading or checking release v${VERSION} failed. ${state:-Nothing was changed.}" \
+      "Check that v${VERSION} exists at https://github.com/${REPO}/releases and that this server may reach github.com (firewall, proxy), then re-run: ./update.sh ${VERSION}" \
+      "Without internet: download player-pulse-${VERSION}-offline.tar on another machine and run: ./update.sh ${VERSION} --offline <file>"
   fi
 
   # 3. hand-off
@@ -1480,6 +1565,17 @@ update() {
   # A *.override.yml is added to every compose call of the new version too: one written for the services of
   # the running version (1.7's adapter_* services) would break every call, and one that pins our images to
   # another tag would fail the check after the switch.
+  # It must fit the running version too (with the .env as sync_env and the pre-steps left it): the automatic
+  # rollback and --rollback start that version's compose file with it, and one that fits only the new version
+  # would start no services there (step 5 read the running services with the old .env).
+  if [ ${#OVERRIDE_ARGS[@]} -gt 0 ] && ! check_out="$(compose_cur --profile '*' config -q 2>&1)"; then
+    if docker compose -p "$PROJECT" --project-directory . --env-file .env -f "$COMPOSE_FILE" --profile '*' config -q > /dev/null 2>&1; then
+      err "$check_out"
+      die "Your ${OVERRIDE_ARGS[1]} doesn't fit the services of the running version ${from} (see the error above), so a rollback to ${from} couldn't start it." \
+        "It is added to every compose call of both versions, so it has to fit ${from} and ${VERSION}. Split it: keep what fits both in ${OVERRIDE_ARGS[1]}, move the rest out of this directory until the update is done and the rollback window has passed, then re-run: ./update.sh ${VERSION}" \
+        "The running version was not touched (new keys in .env don't affect it)."
+    fi
+  fi
   if [ ${#OVERRIDE_ARGS[@]} -gt 0 ]; then
     if ! check_out="$(compose_staged --profile '*' config -q 2>&1)"; then
       if docker compose -p "$PROJECT" --project-directory . --env-file .env -f "${STAGE}/bundle/${COMPOSE_FILE}" --profile '*' config -q > /dev/null 2>&1; then
@@ -1828,6 +1924,8 @@ finish_update() {
       put_back_previous "$VERSION"
       rm -f "$PLAN_FILE"
       PHASE=""
+      # the update is over: its stage (with images.tar on an offline update) is dead weight
+      rm -rf "$STAGE"
       if start_previous; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
         warn_plain_up "$from"
@@ -1844,6 +1942,8 @@ finish_update() {
     echo "time=$(utc_now) from=${from} to=${VERSION} mode=stopped result=unhealthy db_before=${db_before} db_after=${db_after} stop_from=${stop_from} stop_roles=${stop_roles_log} migrate_s=${migrate_s} restore=${restore}" >> "$UPDATE_LOG"
     rm -f "$PLAN_FILE"
     PHASE=""
+    # --rollback works from the installed files and .update/previous/, not from the stage
+    rm -rf "$STAGE"
     err ""
     err "This update changed the database with the app stopped, so it isn't rolled back automatically."
     err "Two ways back:"

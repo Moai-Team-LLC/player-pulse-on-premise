@@ -150,7 +150,7 @@ sign them; until then, ask us.
 
 ```bash
 cosign verify ghcr.io/moai-team-llc/third-party/valkey:9.2.1-alpine \
-  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/.*$' \
+  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -161,3 +161,15 @@ Replace the image with any `third-party/<name>:<tag>` from the compose file.
 Each release carries an SPDX file per image of ours,
 `sbom-<image>-<version>.spdx.json`: every package inside the image, for your
 own vulnerability or licence scanning.
+
+## For maintainers: the update window
+
+`release.env` says which installs update straight to a version
+(`UPGRADE_FROM_MIN`) and for which migrations the app stops first
+(`MIGRATE_STOP_APP`). An install on `UPGRADE_FROM_MIN` runs every migration of
+the releases in between in one update, so `MIGRATE_STOP_APP` must stay
+cumulative: it keeps every number that the previous release listed, until
+`UPGRADE_FROM_MIN` is raised to that release or newer. The `lint.yml` step
+"MIGRATE_STOP_APP covers the UPGRADE_FROM_MIN window" compares it with the
+previous release's manifest, read from its `v<version>` tag, and fails the
+build when a number is missing.

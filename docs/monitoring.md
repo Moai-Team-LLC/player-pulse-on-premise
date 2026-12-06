@@ -26,6 +26,11 @@ Fluent Bit runs as root: Docker's log files are readable only by root. It
 reads them read-only, with no Linux capabilities, and only this install's
 containers. `docker compose logs` keeps working as before.
 
+`postgres_exporter` connects with the same `DB_SSLMODE` and `DB_CA_CERT` as the
+app. `DB_CA_CERT=system` (the provider's certificate chains to a public CA)
+works there too, but only with `DB_SSLMODE=verify-full`: the exporter refuses
+`sslrootcert=system` with any weaker mode and shows no database metrics.
+
 ## Turning it on or off
 
 **On by default at install.** `install.sh` asks "Turn on monitoring?
@@ -156,6 +161,22 @@ what to do in its description.
 | `ErrorRateHigh`   | critical | a service logged more than 20 ERROR lines in 5 minutes                         |
 | `PanicLogged`     | critical | a service recovered from a crash (panic) in the last 5 minutes                 |
 | `Watchdog`        | —        | always: the watchdog ping (above)                                              |
+
+### Silencing alerts for a stopped update
+
+A stopped update ([Live and stopped updates](setup-guide.md#live-and-stopped-updates))
+stops the app services on purpose, so `ProcessDown` fires for each of them and
+sends one critical email per service. To avoid the noise, silence it before
+you start `update.sh`:
+
+1. In Grafana, open **Alerting → Silences → Add silence**.
+2. Set the duration to your update window plus about 15 minutes.
+3. Add the matcher `alertname` `=` `ProcessDown` and save.
+
+The silence ends by itself. Silence only `ProcessDown`: `RestartLoop`,
+`DatabaseDown` and the others still tell you if something else goes wrong
+during the window. If the update fails and you stay stopped past the window,
+the alert comes back, which is what you want.
 
 ## Dashboards
 

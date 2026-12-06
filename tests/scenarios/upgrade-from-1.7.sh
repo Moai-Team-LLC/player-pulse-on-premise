@@ -42,6 +42,14 @@ assert_upgraded() {
   say "ok  the .env copy is asked after the new keys are in .env"
   check "DB_MONITOR_PASSWORD was added to .env" test -n "$(env_value DB_MONITOR_PASSWORD "${DIR}/.env")"
   check "GRAFANA_ADMIN_PASSWORD was added to .env" test -n "$(env_value GRAFANA_ADMIN_PASSWORD "${DIR}/.env")"
+  # W28: DOCKER_ROOT_DIR comes from docker, not from .env.example's default
+  check_eq "DOCKER_ROOT_DIR = docker's data directory" "$(env_value DOCKER_ROOT_DIR "${DIR}/.env")" "$(docker info -f '{{.DockerRootDir}}')"
+  check "the output says DOCKER_ROOT_DIR was set" grep -q '^ *Set DOCKER_ROOT_DIR=' "$UPD_LOG"
+  # W30: the project name compose already uses (the install dir's name) is written to .env
+  check_eq "COMPOSE_PROJECT_NAME = the project" "$(env_value COMPOSE_PROJECT_NAME "${DIR}/.env")" "$P"
+  # W29: 1.7's DB_MAX_CONNS=10 is dropped (the fixture .env has it), the old .env keeps it
+  check "DB_MAX_CONNS=10 was removed from .env" bash -c "! grep -q '^DB_MAX_CONNS=' '${DIR}/.env'"
+  check ".env.pre-${TEST_VERSION} still has DB_MAX_CONNS" grep -q '^DB_MAX_CONNS=10$' "${DIR}/.env.pre-${TEST_VERSION}"
   check "no stale-copy box after a copy confirmed in this run" test ! -e "${DIR}/.update/env-copy-stale"
   if [ "$own" = own-snapshot ]; then
     check_eq ".update_log: restore (--own-snapshot skips the dump)" "$restore" "own-snapshot"
@@ -187,6 +195,24 @@ check "docker-compose.on-premise.yml is still 1.7.0's" bash -c "cd '$REPO_DIR' &
 check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
 check "no restore point taken" test ! -e "${DIR}/backups"
 check "no .update_log line" test ! -s "${DIR}/.update_log"
+check "1.7.0 still healthy" wait_healthy "$P" 60
+cleanup_project "$P"
+
+# ── W12: an override that fits only the new version (webhooks doesn't exist in 1.7.0) is refused before anything
+# changes: a rollback to 1.7.0 would start no services with it ──
+step "variant override-new-only"
+legacy_prepare upgrade-override-new-only live
+printf 'services:\n  webhooks:\n    environment:\n      PP_TEST_OVERRIDE: "1"\n' >"${DIR}/docker-compose.pp-test.override.yml"
+log="${PP_TEST_WORK}/${P}.update.log"
+if run_update "$DIR" "$log" "$TEST_VERSION" --offline "$(bundle_path live)" --yes --env-copied; then
+  fail "update.sh went on with an override that doesn't fit the running 1.7.0" "$log"
+fi
+check "the message names the running version" grep -q "services of the running version" "$log"
+check "the message says nothing was changed" grep -q "Nothing was changed" "$log"
+check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
+check "no .update_log line" test ! -s "${DIR}/.update_log"
+rm -f "${DIR}/docker-compose.pp-test.override.yml"
+check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
 check "1.7.0 still healthy" wait_healthy "$P" 60
 cleanup_project "$P"
 

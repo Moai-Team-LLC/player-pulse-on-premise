@@ -256,7 +256,9 @@ Keep the total **below your database's connection limit**, with room left
 for your own admin sessions. Managed plans often have small limits: check
 yours. `DB_MAX_CONNS` in `.env` overrides the pool size of **every** service
 at once; set it only to lower the total, then run
-`docker compose -f docker-compose.on-premise.yml up -d`. The bundled database
+`docker compose -f docker-compose.on-premise.yml up -d`. Version 1.7 wrote
+`DB_MAX_CONNS=10` into `.env`; the 1.8.0 update removes that line so the
+defaults above apply (any other value you set stays). The bundled database
 allows `PG_MAX_CONNECTIONS` connections (150 by default).
 
 ---
@@ -835,6 +837,11 @@ proxy in front of `/api/v1/ws` needs read and send timeouts of at least
 paths. They're examples: replace the hostnames and ports with yours from
 `.env`. We test only the nginx config.
 
+The Caddy example answers the retryable `503` with `Retry-After: 120` on
+`/webhooks/` of both the integrations and the CRM hostname, as nginx does.
+The Traefik example answers `502` instead (see the comment at the top of the
+file): use nginx or Caddy if your platform needs the `503`.
+
 ### Old webhook URLs
 
 Before 1.8.0, provider webhooks went to `/webhooks/<type>` on the CRM
@@ -1007,6 +1014,12 @@ Also recommended:
 The app services run as a non-root user on a read-only file system, with no
 Linux capabilities. Every container has a memory limit ([Sizing](sizing.md)),
 and its logs rotate at 50 MB × 5 files.
+
+Every service except these seven runs on a read-only file system: `frontend`
+and `superadmin` (nginx writes its cache and pid file), `postgres`, `valkey`,
+`victoriametrics`, `victorialogs` and `grafana` (they write their data). The
+CI lint check in `.github/workflows/lint.yml` fails if any other service loses
+`read_only` or its memory limit.
 
 ### Database access
 

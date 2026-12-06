@@ -154,7 +154,7 @@ cosign verify ghcr.io/moai-team-llc/player-pulse-backend-on-premise:<version> \
 
 ```bash
 cosign verify ghcr.io/moai-team-llc/third-party/valkey:9.2.1-alpine \
-  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/.*$' \
+  --certificate-identity-regexp '^https://github.com/Moai-Team-LLC/player-pulse-on-premise/.github/workflows/mirror-images.yml@refs/heads/main$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -165,3 +165,15 @@ cosign verify ghcr.io/moai-team-llc/third-party/valkey:9.2.1-alpine \
 Каждый релиз содержит SPDX-файл на каждый наш образ,
 `sbom-<image>-<version>.spdx.json`: все пакеты внутри образа, для вашей
 собственной проверки уязвимостей или лицензий.
+
+## Для разработчиков: окно обновления
+
+`release.env` задаёт, какие установки обновляются на версию напрямую
+(`UPGRADE_FROM_MIN`) и для каких миграций приложение сначала останавливается
+(`MIGRATE_STOP_APP`). Установка на `UPGRADE_FROM_MIN` выполняет за одно
+обновление все миграции промежуточных релизов, поэтому `MIGRATE_STOP_APP`
+должен накапливаться: в нём остаются все номера из предыдущего релиза, пока
+`UPGRADE_FROM_MIN` не поднят до этого релиза или новее. Шаг `lint.yml`
+«MIGRATE_STOP_APP covers the UPGRADE_FROM_MIN window» сравнивает его с
+манифестом предыдущего релиза, который берётся из тега `v<версия>`, и
+падает, если какого-то номера не хватает.

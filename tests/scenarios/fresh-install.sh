@@ -22,6 +22,18 @@ if "${nocopy}/install.sh" "${args[@]}" --database=bundled --offline="$(bundle_pa
 fi
 check "no .env written" test ! -e "${nocopy}/.env"
 check "the message names --env-copied" grep -q -- '--env-copied' "${nocopy}.log"
+
+step "an unknown argument prints its flag name only, never its value (W48)"
+typo_secret="typo-secret-value-4f9a1c"
+if "${nocopy}/install.sh" "--smtp-pasword=${typo_secret}" >"${nocopy}.log" 2>&1; then
+  fail "install.sh accepted an unknown argument" "${nocopy}.log"
+fi
+check "the message names the flag" grep -qF -- 'Unknown argument: --smtp-pasword' "${nocopy}.log"
+if grep -qF -- "$typo_secret" "${nocopy}.log"; then
+  fail "install.sh printed the value of an unknown argument" "${nocopy}.log"
+fi
+check "no .env written" test ! -e "${nocopy}/.env"
+unset typo_secret
 rm -rf "$nocopy" "${nocopy}.log"
 
 step "install"
@@ -92,6 +104,12 @@ while read -r key; do
   [ -n "$(env_value "$key" "${DIR}/.env")" ] || empty+=("$key")
 done < <(grep -E '^[A-Z_]+=.*#.*generated' "${DIR}/.env.example" | cut -d= -f1)
 check_eq "no empty generated key in .env" "${empty[*]:-}" ""
+# W30: the project name is written down (the install dir is named after the project), and Fluent Bit gets it
+check_eq "COMPOSE_PROJECT_NAME in .env" "$(env_value COMPOSE_PROJECT_NAME "${DIR}/.env")" "$P"
+fb_id="$(container_of "$P" fluentbit)"
+if [ -n "$fb_id" ]; then
+  check "fluentbit has COMPOSE_PROJECT=${P}" bash -c "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' '$fb_id' | grep -qx 'COMPOSE_PROJECT=${P}'"
+fi
 check "initial-admin-password is 0600" test "$(stat -c '%a' "${DIR}/initial-admin-password")" = 600
 
 step "proxy/render-nginx.sh"
