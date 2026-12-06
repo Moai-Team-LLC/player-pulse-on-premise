@@ -14,6 +14,7 @@ cd "$SCRIPT_DIR"
 
 BUNDLE_VERSION="1.8.0"
 COMPOSE_FILE="docker-compose.on-premise.yml"
+DEFAULT_REGISTRY="ghcr.io/moai-team-llc"
 ENV_FILE=".env"
 ENV_CONFIRMED_FILE=".env_copy_confirmed"
 INSTALL_MODE_FILE=".install_mode"   # "dead-server" after an --existing-env copy
@@ -1106,6 +1107,23 @@ if [ -n "$OFFLINE_FILE" ]; then
     echo "Loading the images failed — see the error above (disk full?). ${ENV_FILE} is kept." >&2
     echo "Once fixed, retry without regenerating secrets: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
     exit 1
+  fi
+  # images.tar holds the images under their ghcr.io names; with a REGISTRY mirror the compose file asks for the
+  # mirror's names, which would be pulled (and fail on a server with no access). Tag the loaded ones to match.
+  REGISTRY_VALUE="$(env_value REGISTRY)"
+  REGISTRY_VALUE="${REGISTRY_VALUE%/}"
+  if [ -n "$REGISTRY_VALUE" ] && [ "$REGISTRY_VALUE" != "$DEFAULT_REGISTRY" ]; then
+    echo "Tagging the loaded images for your registry ${REGISTRY_VALUE}..."
+    if ! DEFAULT_REFS="$(REGISTRY="$DEFAULT_REGISTRY" docker compose -f "$COMPOSE_FILE" --profile '*' config --images)"; then
+      echo "Listing the images failed — see the error above. ${ENV_FILE} is kept." >&2
+      echo "Once fixed, retry without regenerating secrets: ./install.sh --resume --offline=${OFFLINE_FILE}" >&2
+      exit 1
+    fi
+    while IFS= read -r ref; do
+      [[ "$ref" == "${DEFAULT_REGISTRY}/"* ]] || continue
+      docker image inspect "$ref" > /dev/null 2>&1 || continue
+      docker tag "$ref" "${REGISTRY_VALUE}/${ref#"${DEFAULT_REGISTRY}"/}"
+    done <<< "$DEFAULT_REFS"
   fi
   rm -rf "$OFFLINE_DIR"
   OFFLINE_DIR=""

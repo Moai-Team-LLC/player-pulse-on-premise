@@ -51,4 +51,26 @@ check_eq "RELEASE_CHECK in .env" "$(env_value RELEASE_CHECK "${DIR}/.env")" "off
 check "all containers healthy" wait_healthy "$P" 300
 check "no extracted bundle left in the install directory" bash -c "! ls -d '${DIR}'/.offline.* >/dev/null 2>&1"
 
+step "offline install with a REGISTRY mirror: the loaded images get the mirror's names (W15)"
+pp_compose "$DIR" down -v >/dev/null 2>&1 || fail "docker compose down of the first install failed"
+rm -rf "$DIR"
+mkdir -p "$DIR"
+mirror="pp-test.local/pp"
+since="$(date +%s)"
+fresh_install live no --registry="$mirror"
+until_ts="$(date +%s)"
+pulls="$(docker events --since "$since" --until "$((until_ts + 1))" --filter type=image --filter event=pull --format '{{.Actor.ID}}' || true)"
+check_eq "image pulls during the install with a mirror (docker events)" "$pulls" ""
+check_eq "REGISTRY in .env" "$(env_value REGISTRY "${DIR}/.env")" "$mirror"
+check "all containers healthy" wait_healthy "$P" 300
+check_eq "api runs the mirror's image name" "$(service_image "$P" api)" "${mirror}/player-pulse-backend-on-premise:${TEST_VERSION}"
+for img in "${images[@]}"; do
+  docker image inspect "${mirror}/${img#"${IMAGE_PREFIX}"/}" >/dev/null 2>&1 || fail "${img} has no tag under ${mirror}"
+done
+say "ok  every loaded image has a tag under ${mirror}"
+pp_compose "$DIR" down -v >/dev/null 2>&1 || true
+for img in "${images[@]}"; do
+  docker image rm "${mirror}/${img#"${IMAGE_PREFIX}"/}" >/dev/null 2>&1 || true
+done
+
 scenario_end

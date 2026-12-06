@@ -1147,6 +1147,23 @@ rollback() {
   exit 0
 }
 
+# images.tar holds the images under their ghcr.io names. With REGISTRY set to a mirror in .env the compose file
+# asks for the mirror's names, which compose would pull (and fail, on a server with no access): tag every loaded
+# image with the mirror's name too.
+tag_loaded_images() {
+  local registry refs ref
+  registry="$(env_value REGISTRY)"
+  registry="${registry%/}"
+  { [ -n "$registry" ] && [ "$registry" != "$DEFAULT_REGISTRY" ]; } || return 0
+  say "Tagging the loaded images for your registry ${registry}..."
+  refs="$(REGISTRY="$DEFAULT_REGISTRY" compose_staged --profile '*' config --images)" || return 1
+  while IFS= read -r ref; do
+    [[ "$ref" == "${DEFAULT_REGISTRY}/"* ]] || continue
+    docker image inspect "$ref" > /dev/null 2>&1 || continue
+    docker tag "$ref" "${registry}/${ref#"${DEFAULT_REGISTRY}"/}" || return 1
+  done <<< "$refs"
+}
+
 # ── Image cleanup (D-68) ────────────────────────────────────────────────────────────────────────────────────
 # Removes our images (${REGISTRY}/player-pulse-*, ${REGISTRY}/third-party/*) that neither the current nor the
 # previous compose file uses, and the upstream images of 1.7 when nothing uses them. Never touches other images.
@@ -1170,6 +1187,8 @@ clean_images() {
   while IFS= read -r ref; do
     case "$ref" in
       "${registry}/player-pulse-"*|"${registry}/third-party/"*) ;;
+      # an offline bundle loads the ghcr.io names even when REGISTRY is a mirror (tag_loaded_images)
+      "${DEFAULT_REGISTRY}/player-pulse-"*|"${DEFAULT_REGISTRY}/third-party/"*) ;;
       *) continue ;;
     esac
     [[ "$ref" == *":<none>" ]] && continue
@@ -1295,6 +1314,7 @@ update() {
     if [ -n "$OFFLINE_FILE" ] && ! docker load -i "${STAGE}/images.tar"; then
       die "Loading the images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     fi
+    [ -z "$OFFLINE_FILE" ] || tag_loaded_images || die "Tagging the loaded images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     finish_update
     return 0
   fi
@@ -1435,6 +1455,7 @@ update() {
     if ! docker load -i "${STAGE}/images.tar"; then
       die "Loading the images failed (see the error above). The running version was not touched." "Re-run the same command."
     fi
+    tag_loaded_images || die "Tagging the loaded images failed (see the error above). The running version was not touched." "Re-run the same command."
   else
     for p in $(env_value COMPOSE_PROFILES | tr ',' ' '); do
       profile_args+=(--profile "$p")
