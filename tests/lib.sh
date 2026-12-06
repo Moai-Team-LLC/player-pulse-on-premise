@@ -1,0 +1,684 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034  # sourced: the scenarios use these names
+# Helpers for the bundle test harness, sourced by run.sh, build-images.sh and every scenario.
+# Test-only: nothing here ships in the release archive (release/package.sh leaves tests/ out).
+#
+# Every scenario works in its own directory under $PP_TEST_WORK, in its own compose project
+# (pp-test-<scenario>-<pid>), and removes its containers, volumes, networks and directory on exit,
+# pass or fail. Containers the harness starts itself (RustFS, the external Postgres, curl) carry the
+# label pp-test.project=<project>; compose's own carry com.docker.compose.project=<project>.
+
+# ── Pinned test-only images (never shipped) ──────────────────────────────────
+RUSTFS_IMAGE="rustfs/rustfs:1.0.7"
+CURL_IMAGE="curlimages/curl:8.23.0"
+# the 1.7.0 bundle's upstream images (its compose names them), pulled for the 1.7.0 fixture install
+LEGACY_UPSTREAM_IMAGES=("postgres:18-alpine" "redis:8-alpine")
+# the public frontends the test images are made from (index §5: frontends use the public 1.6.0 images)
+FRONTEND_SOURCE_IMAGE="ghcr.io/moai-team-llc/player-pulse-frontend-on-premise:1.6.0"
+SUPERADMIN_SOURCE_IMAGE="ghcr.io/moai-team-llc/player-pulse-super-admin-on-premise:1.3.0"
+
+# ── Names and versions ───────────────────────────────────────────────────────
+IMAGE_PREFIX="ghcr.io/moai-team-llc"
+BACKEND_REPO="${IMAGE_PREFIX}/player-pulse-backend-on-premise"
+FRONTEND_REPO="${IMAGE_PREFIX}/player-pulse-frontend-on-premise"
+SUPERADMIN_REPO="${IMAGE_PREFIX}/player-pulse-super-admin-on-premise"
+TEST_VERSION="1.8.0-test"
+LEGACY_VERSION="1.7.0"
+# the backend tag the 1.7.0 compose runs; the harness builds it from the 1.6.0 release branch
+LEGACY_BACKEND_TAG="1.6.0"
+HARNESS_LABEL="pp-test.harness=1"
+
+# Hostnames (index §5 / spec 07 §3.3) and the ports every scenario uses (one scenario runs at a time).
+CRM_HOST="crm.test"
+INT_HOST="int.test"
+ADMIN_HOST="admin.test"
+SUPER_ADMIN_EMAIL="admin@crm.test"
+API_PORT=18000
+CONNECTOR_PORT=18001
+WEBHOOKS_PORT=18002
+FRONTEND_PORT=13000
+SUPERADMIN_PORT=13001
+GRAFANA_PORT=13002
+# the 1.7.0 fixture's adapter ports: WEBHOOKS_PORT must take ADAPTER_MAILGUN_PORT's value on the update
+LEGACY_MAILGUN_PORT=18012
+LEGACY_VOISO_PORT=18003
+LEGACY_SMS_RETAIL_PORT=18004
+LEGACY_INTERCOM_PORT=18005
+S3_PORT=19000
+EXT_PG_PORT=15432
+S3_REGION="us-east-1"
+S3_ACCESS_KEY="pptestaccess"
+APP_ROLES=(api connector webhooks worker import whatsapp)
+
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${HARNESS_DIR}/.." && pwd)"
+BUILD_DIR="${PP_TEST_WORK:-}/build"
+BUNDLE_DIR="${PP_TEST_WORK:-}/bundles"
+
+# ── Output and assertions ────────────────────────────────────────────────────
+say() { printf '  %s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+
+# Stops the scenario: prints what failed, and the last lines of a log file when one is given.
+fail() {
+  local msg="$1" log="${2:-}"
+  printf '\nFAIL: %s\n' "$msg" >&2
+  if [ -n "$log" ] && [ -s "$log" ]; then
+    echo "--- error lines of ${log}:" >&2
+    grep -nE 'unhealthy|[Ee]rror|exited|[Nn]ot healthy|failed|refused' "$log" | tail -n 25 >&2 || true
+    echo "--- last lines of ${log} (compose progress lines left out):" >&2
+    grep -vE '^ *Container .* (Waiting|Healthy|Starting|Started|Running|Stopping|Stopped|Created|Creating|Recreate|Recreated|Removing|Removed) *$' "$log" | tail -n 60 >&2 || true
+    echo "---" >&2
+  fi
+  exit 1
+}
+
+# check <description> <command...>: runs the command; on failure prints its output and stops the scenario.
+check() {
+  local desc="$1" out
+  shift
+  out="$(mktemp "${PP_TEST_WORK}/check.XXXXXX")"
+  if "$@" >"$out" 2>&1; then
+    say "ok  ${desc}"
+    rm -f "$out"
+    return 0
+  fi
+  fail "${desc} (command: $*)" "$out"
+}
+
+# check_eq <description> <actual> <expected>
+check_eq() {
+  if [ "$2" = "$3" ]; then
+    say "ok  $1"
+  else
+    fail "$1: expected '$3', got '$2'"
+  fi
+}
+
+# run_logged <log> <command...>: runs a command with its output in a log; returns its exit code.
+run_logged() {
+  local log="$1"
+  shift
+  "$@" >"$log" 2>&1
+}
+
+# The value of KEY $1 in env file $2, like install.sh reads it (no inline comment, no quotes).
+env_value() {
+  [ -f "$2" ] || return 0
+  grep "^$1=" "$2" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' \
+    -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true
+}
+
+# Field $2 of an .update_log line $1 (key=value pairs).
+log_field() {
+  sed -nE "s/.* $2=([^ ]*).*/\1/p" <<<" $1"
+}
+
+need_tools() {
+  local t missing=()
+  for t in "$@"; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  [ "${#missing[@]}" -eq 0 ] || fail "missing tools on this host: ${missing[*]} (tests/in-dind.sh brings them)"
+}
+
+# ── Secrets of this run ──────────────────────────────────────────────────────
+# The throwaway licence, the S3 secret and the external DB password live in $BUILD_DIR/secrets.env
+# (0600), made by build-images.sh. They are never printed; scripts get them through flags or .env.
+load_secrets() {
+  [ -f "${BUILD_DIR}/secrets.env" ] || fail "${BUILD_DIR}/secrets.env is missing: run tests/build-images.sh first"
+  LICENSE_KEY="$(env_value LICENSE_KEY "${BUILD_DIR}/secrets.env")"
+  S3_SECRET_KEY="$(env_value S3_SECRET_KEY "${BUILD_DIR}/secrets.env")"
+  EXT_PG_PASSWORD="$(env_value EXT_PG_PASSWORD "${BUILD_DIR}/secrets.env")"
+  [ -n "$LICENSE_KEY" ] && [ -n "$S3_SECRET_KEY" ] && [ -n "$EXT_PG_PASSWORD" ] || fail "${BUILD_DIR}/secrets.env is incomplete"
+  MIGRATION_TOP="$(env_value MIGRATION_TOP "${BUILD_DIR}/facts.env")"
+  STOP_FROM="$(env_value STOP_FROM "${BUILD_DIR}/facts.env")"
+  [ -n "$MIGRATION_TOP" ] && [ -n "$STOP_FROM" ] || fail "${BUILD_DIR}/facts.env is incomplete"
+}
+
+# The address of this Docker host that containers on any compose network reach: the default bridge's
+# gateway. Test containers started with --network host (RustFS, the external Postgres) listen on it.
+host_gateway() {
+  docker network inspect bridge -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}' | head -n1
+}
+
+# ── Scenario lifecycle ───────────────────────────────────────────────────────
+PROJECTS=()
+
+# Removes everything of compose project $1: containers, volumes, networks (both labels), and its directory.
+cleanup_project() {
+  local p="$1" ids
+  ids="$(docker ps -aq --filter "label=com.docker.compose.project=${p}"; docker ps -aq --filter "label=pp-test.project=${p}")"
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1 || true
+  ids="$(docker volume ls -q --filter "label=com.docker.compose.project=${p}"; docker volume ls -q --filter "label=pp-test.project=${p}")"
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker volume rm -f $ids >/dev/null 2>&1 || true
+  ids="$(docker network ls -q --filter "label=com.docker.compose.project=${p}"; docker network ls -q --filter "label=pp-test.project=${p}")"
+  # shellcheck disable=SC2086
+  [ -z "$ids" ] || docker network rm $ids >/dev/null 2>&1 || true
+  [ -z "${PP_TEST_WORK:-}" ] || rm -rf "${PP_TEST_WORK:?}/${p}"
+}
+
+cleanup_all_projects() {
+  local rc=$? p
+  for p in ${PROJECTS[@]+"${PROJECTS[@]}"}; do
+    [ "$rc" = 0 ] || dump_unhealthy "$p"
+    cleanup_project "$p"
+  done
+}
+
+# On a failed scenario: the last log lines of every container of project $1 that isn't running healthy.
+dump_unhealthy() {
+  local id state
+  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$1"); do
+    state="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.State.ExitCode}}' "$id" 2>/dev/null || true)"
+    case "$state" in
+      *" running healthy "* | *" running - "* | *" exited "*" 0") continue ;;
+    esac
+    echo "--- $1 ${state}: error lines, then the last log lines" >&2
+    docker logs --tail 300 "$id" 2>&1 | grep -iE 'error|fatal|eror|panic|denied' | tail -n 10 | cut -c1-400 >&2 || true
+    echo "..." >&2
+    docker logs --tail 15 "$id" 2>&1 | cut -c1-400 >&2 || true
+  done
+}
+
+# new_project <name>: a project name and directory for this scenario (or one variant of it); prints the name.
+# The directory name is the compose project name, as install.sh and update.sh derive it.
+new_project() {
+  local p="pp-test-$1-$$"
+  PROJECTS+=("$p")
+  cleanup_project "$p"
+  mkdir -p "${PP_TEST_WORK}/${p}"
+  P="$p"
+  DIR="${PP_TEST_WORK}/${p}"
+}
+
+scenario_begin() {
+  [ -n "${PP_TEST_WORK:-}" ] && [ -d "$PP_TEST_WORK" ] || fail "PP_TEST_WORK is not set: run scenarios through tests/run.sh"
+  SCENARIO="$1"
+  trap cleanup_all_projects EXIT
+  load_secrets
+  GW="$(host_gateway)"
+  [ -n "$GW" ] || fail "can't read the default bridge gateway (docker network inspect bridge)"
+  SCENARIO_STARTED="$SECONDS"
+  printf '\n######## scenario %s\n' "$SCENARIO"
+}
+
+scenario_end() {
+  say "scenario ${SCENARIO} took $(( SECONDS - SCENARIO_STARTED )) s"
+}
+
+# ── Compose and containers of an install ─────────────────────────────────────
+# pp_compose <dir> <args...>: docker compose in install directory <dir>, as the scripts call it.
+pp_compose() {
+  local dir="$1"
+  shift
+  (cd "$dir" && docker compose -f docker-compose.on-premise.yml "$@")
+}
+
+# The container id of service $2 in project $1 (running or not), or nothing.
+container_of() {
+  docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2" | head -n1
+}
+
+# The services of project $1 with a running container, one per line, sorted (one-off run containers left out).
+running_services() {
+  docker ps --filter "label=com.docker.compose.project=$1" --format '{{.Label "com.docker.compose.service"}} {{.Label "com.docker.compose.oneoff"}}' \
+    | awk '$2 != "True" { print $1 }' | sort -u
+}
+
+# wait_healthy <project> [timeout s]: every container of the project is running and healthy (or has no
+# healthcheck); one-shot containers that exited 0 count as done. Prints the stuck ones on timeout.
+wait_healthy() {
+  local p="$1" timeout="${2:-300}" start="$SECONDS" ids line bad
+  while true; do
+    ids="$(docker ps -aq --filter "label=com.docker.compose.project=${p}" --filter "label=com.docker.compose.oneoff=False")"
+    bad=""
+    if [ -z "$ids" ]; then
+      bad="no containers"
+    else
+      # shellcheck disable=SC2086
+      while read -r line; do
+        set -- $line
+        case "$2" in
+          running) [ "$3" = "-" ] || [ "$3" = "healthy" ] || bad="${bad} $1:$3" ;;
+          exited) [ "$4" = "0" ] || bad="${bad} $1:exited($4)" ;;
+          *) bad="${bad} $1:$2" ;;
+        esac
+      done < <(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.State.ExitCode}}' $ids)
+    fi
+    [ -z "$bad" ] && return 0
+    if (( SECONDS - start > timeout )); then
+      echo "not healthy after ${timeout} s:${bad}" >&2
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+# Runs SQL $2 against the install in directory $1 and prints the result (unaligned, tuples only).
+# Bundled DB: through the project's postgres container. Managed: through $EXT_PG_CONTAINER.
+db_sql() {
+  local dir="$1" sql="$2" env_file="$1/.env" pg
+  if [ -z "$(env_value DB_HOST "$env_file")" ]; then
+    pg="$(container_of "$(basename "$dir")" postgres)"
+    [ -n "$pg" ] || { echo "no postgres container in $(basename "$dir")" >&2; return 1; }
+    docker exec "$pg" psql -X -q -tA -U "$(env_value DB_USER "$env_file")" -d "$(env_value DB_NAME "$env_file")" -c "$sql"
+  else
+    docker exec "$EXT_PG_CONTAINER" psql -X -q -tA -p "$EXT_PG_PORT" -U postgres -d "$(env_value DB_NAME "$env_file")" -c "$sql"
+  fi
+}
+
+# "<version> <t|f>" of the install's schema_migrations.
+db_version() {
+  db_sql "$1" "SELECT version || ' ' || dirty::text FROM schema_migrations" | sed -e 's/ true$/ t/' -e 's/ false$/ f/'
+}
+
+tenant_count() {
+  db_sql "$1" "SELECT count(*) FROM tenants WHERE name = '$2'"
+}
+
+# ── Super admin API ──────────────────────────────────────────────────────────
+# sa_login <dir> <password file|-env>: logs the super admin in through the api port with Host: admin.test
+# and sets SA_COOKIE (a Cookie header value) and SA_VERSION (X-App-Version of the verify response).
+# Super admins always get the email step-up (w1-auth). The harness mail goes to an unreachable host, so
+# the one-time code is read from the pending login the api stored in Valkey / Redis before sending.
+sa_login() {
+  local dir="$1" pw_source="$2" p hdr body code_status cache cli key payload token code
+  p="$(basename "$dir")"
+  hdr="${PP_TEST_WORK}/${p}.login.hdr"
+  body="${PP_TEST_WORK}/${p}.login.body"
+  SA_COOKIE=""
+  SA_VERSION=""
+  if [ "$pw_source" = "-env" ]; then
+    env_value BOOTSTRAP_SUPER_ADMIN_PASSWORD "${dir}/.env"
+  else
+    head -n1 "$pw_source"
+  fi | jq -Rc --arg e "$SUPER_ADMIN_EMAIL" '{email: $e, password: ., remember_me: false}' \
+    | curl -sS -o "$body" -D "$hdr" -w '%{http_code}' -H "Host: ${ADMIN_HOST}" -H 'Content-Type: application/json' \
+      --data-binary @- "http://127.0.0.1:${API_PORT}/api/v1/auth/login" >"${hdr}.status" || true
+  code_status="$(cat "${hdr}.status")"
+  SA_COOKIE="$(cookie_header "$hdr")"
+  SA_VERSION="$(header_value "$hdr" X-App-Version)"
+  if [ -n "$SA_COOKIE" ]; then
+    return 0
+  fi
+  # step-up: the pending login holds the code (the code email itself fails on purpose)
+  cache="$(container_of "$p" valkey)"
+  cli=valkey-cli
+  if [ -z "$cache" ]; then
+    cache="$(container_of "$p" redis)"
+    cli=redis-cli
+  fi
+  [ -n "$cache" ] || { echo "login answered ${code_status} without a session, and there is no bundled cache to read the code from" >&2; return 1; }
+  token=""
+  code=""
+  for _ in 1 2 3 4 5; do
+    while read -r key; do
+      [ -n "$key" ] || continue
+      payload="$(docker exec "$cache" "$cli" --no-auth-warning GET "$key" 2>/dev/null || true)"
+      if [ "$(jq -r '.email // empty' <<<"$payload" 2>/dev/null)" = "$SUPER_ADMIN_EMAIL" ]; then
+        token="${key#pending_login:}"
+        code="$(jq -r '.code' <<<"$payload")"
+        break
+      fi
+    done < <(docker exec "$cache" "$cli" --no-auth-warning --scan --pattern 'pending_login:*' 2>/dev/null || true)
+    [ -n "$token" ] && break
+    sleep 1
+  done
+  [ -n "$token" ] && [ -n "$code" ] || { echo "login answered ${code_status}; no pending login for ${SUPER_ADMIN_EMAIL} in ${cli}" >&2; cat "$body" >&2; return 1; }
+  jq -nc --arg t "$token" --arg c "$code" '{pending_token: $t, code: $c}' \
+    | curl -sS -o "$body" -D "$hdr" -w '%{http_code}' -H "Host: ${ADMIN_HOST}" -H 'Content-Type: application/json' \
+      --data-binary @- "http://127.0.0.1:${API_PORT}/api/v1/auth/verify-login" >"${hdr}.status" || true
+  code_status="$(cat "${hdr}.status")"
+  SA_COOKIE="$(cookie_header "$hdr")"
+  SA_VERSION="$(header_value "$hdr" X-App-Version)"
+  [ "$code_status" = "200" ] && [ -n "$SA_COOKIE" ] || { echo "verify-login answered ${code_status}:" >&2; cat "$body" >&2; return 1; }
+}
+
+# The Cookie header for the access_token in a response header file (Set-Cookie may be Secure, which curl
+# would hold back over http, so the value is sent by hand).
+cookie_header() {
+  local v
+  v="$(grep -i '^set-cookie: access_token=' "$1" | head -n1 | sed -E 's/^[^=]*: access_token=([^;[:space:]]*).*/\1/I' || true)"
+  [ -z "$v" ] || printf 'access_token=%s' "$v"
+}
+
+header_value() {
+  grep -i "^$2:" "$1" | head -n1 | cut -d: -f2- | tr -d '\r' | sed 's/^[[:space:]]*//' || true
+}
+
+# sa_api <method> <path> [json body]: a super admin API call; prints the HTTP status, the body goes to $SA_BODY.
+sa_api() {
+  local method="$1" path="$2" data="${3:-}"
+  SA_BODY="${PP_TEST_WORK}/sa_api.body"
+  if [ -n "$data" ]; then
+    curl -sS -o "$SA_BODY" -w '%{http_code}' -X "$method" -H "Host: ${ADMIN_HOST}" -H "Cookie: ${SA_COOKIE}" \
+      -H 'Content-Type: application/json' --data-binary "$data" "http://127.0.0.1:${API_PORT}${path}" || true
+  else
+    curl -sS -o "$SA_BODY" -w '%{http_code}' -X "$method" -H "Host: ${ADMIN_HOST}" -H "Cookie: ${SA_COOKIE}" \
+      "http://127.0.0.1:${API_PORT}${path}" || true
+  fi
+}
+
+create_tenant() {
+  local status
+  status="$(sa_api POST /api/v1/tenants "$(jq -nc --arg n "$1" '{name: $n, type: 1}')")"
+  case "$status" in
+    200 | 201) return 0 ;;
+    *) echo "POST /api/v1/tenants answered ${status}:" >&2; cat "$SA_BODY" >&2; return 1 ;;
+  esac
+}
+
+# ── Test services ────────────────────────────────────────────────────────────
+# RustFS on the host network (port $S3_PORT) with a bucket, for project $P. The stack reaches it at the
+# host gateway: install.sh and update.sh run compose without override files, so no extra network.
+# The keys go to the containers by name from a one-command environment, never exported into the harness's
+# shell: compose prefers the shell over .env, and install.sh resets its own S3_* variables to "" (an exported
+# empty S3_ACCESS_KEY would then reach every container instead of .env's value).
+start_s3() {
+  local status
+  RUSTFS_SECRET_KEY="$S3_SECRET_KEY" docker run -d --name "${P}-rustfs" --label "pp-test.project=${P}" --network host \
+    -e RUSTFS_ACCESS_KEY="$S3_ACCESS_KEY" -e RUSTFS_SECRET_KEY -e RUSTFS_ADDRESS=":${S3_PORT}" \
+    -e RUSTFS_CONSOLE_ENABLE=false -e RUSTFS_VOLUMES=/data \
+    "$RUSTFS_IMAGE" >/dev/null || fail "starting ${RUSTFS_IMAGE} failed"
+  for _ in $(seq 1 30); do
+    status="$(S3_ACCESS_KEY="$S3_ACCESS_KEY" S3_SECRET_KEY="$S3_SECRET_KEY" docker run --rm --label "pp-test.project=${P}" --network host -e S3_ACCESS_KEY -e S3_SECRET_KEY "$CURL_IMAGE" \
+      sh -c "curl -s -o /dev/null -w '%{http_code}' -X PUT --aws-sigv4 'aws:amz:${S3_REGION}:s3' --user \"\$S3_ACCESS_KEY:\$S3_SECRET_KEY\" http://127.0.0.1:${S3_PORT}/pp-test" 2>/dev/null || true)"
+    case "$status" in
+      200 | 409) say "S3 bucket pp-test ready on ${GW}:${S3_PORT}"; return 0 ;;
+    esac
+    sleep 2
+  done
+  fail "RustFS didn't create the bucket (last HTTP status: ${status:-none})"
+}
+
+# ── Bundles and installs ─────────────────────────────────────────────────────
+# bundle_path <label>: the offline bundle file of a test bundle built by build-images.sh.
+bundle_path() {
+  local f
+  f="$(find "${BUNDLE_DIR}/$1" -maxdepth 1 -name 'player-pulse-*-offline.tar' | head -n1)"
+  [ -n "$f" ] || fail "no offline bundle '$1' in ${BUNDLE_DIR}: run tests/build-images.sh"
+  printf '%s' "$f"
+}
+
+# extract_bundle <offline tar> <dir>: the release archive from the offline bundle, unpacked into <dir>.
+extract_bundle() {
+  local tarfile="$1" dir="$2" tmp archive
+  tmp="$(mktemp -d "${PP_TEST_WORK}/extract.XXXXXX")"
+  archive="$(tar -tf "$tarfile" | grep -E '^player-pulse-.*\.tar\.gz$' | head -n1)"
+  tar -xf "$tarfile" -C "$tmp" "$archive"
+  tar -xzf "$tmp/$archive" -C "$tmp"
+  rm -f "${tmp:?}/${archive}"
+  # the archive's top directory becomes the install directory (its name is the compose project)
+  rm -rf "$dir"
+  mv "$tmp"/player-pulse-* "$dir"
+  rm -rf "$tmp"
+}
+
+# The flags of a non-interactive install of this harness, for project $P (monitoring yes|no in $1).
+# --mail-sender is a bare address: grafana refuses "Name <addr>" as GF_SMTP_FROM_ADDRESS and restarts forever.
+install_flags() {
+  INSTALL_FLAGS=(
+    --non-interactive --env-copied
+    --domain="$CRM_HOST" --super-admin-domain="$ADMIN_HOST" --integrations-domain="$INT_HOST"
+    --license="$LICENSE_KEY"
+    --mail-provider=smtp --smtp-host="$GW" --smtp-port=1 --smtp-username=pp-test --smtp-password=pp-test-smtp-unreachable
+    --mail-sender="noreply@${CRM_HOST}" --super-admin-email="$SUPER_ADMIN_EMAIL"
+    --s3-endpoint="http://${GW}:${S3_PORT}" --s3-region="$S3_REGION" --s3-bucket=pp-test
+    --s3-access-key="$S3_ACCESS_KEY" --s3-secret-key="$S3_SECRET_KEY"
+    --redis=bundled --monitoring="$1" --alert-email="alerts@${CRM_HOST}"
+    --api-port="$API_PORT" --connector-port="$CONNECTOR_PORT" --webhooks-port="$WEBHOOKS_PORT"
+    --frontend-port="$FRONTEND_PORT" --superadmin-port="$SUPERADMIN_PORT" --grafana-port="$GRAFANA_PORT"
+  )
+}
+
+# fresh_install <bundle label> <monitoring yes|no> [extra install.sh flags...]: extracts the bundle into
+# $DIR and runs install.sh --offline with the bundled DB and Valkey. Output in $DIR.install.log.
+fresh_install() {
+  local label="$1" monitoring="$2" bundle
+  shift 2
+  bundle="$(bundle_path "$label")"
+  extract_bundle "$bundle" "$DIR"
+  install_flags "$monitoring"
+  INSTALL_LOG="${PP_TEST_WORK}/${P}.install.log"
+  say "install.sh (${label}, monitoring=${monitoring}) in ${DIR}"
+  run_logged "$INSTALL_LOG" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --database=bundled --offline="$bundle" "$@" \
+    || fail "install.sh failed" "$INSTALL_LOG"
+}
+
+# install_legacy: a 1.7.0 install the way a client has it, in $DIR: the v1.7.0 files, a fixture .env
+# (the 1.7.0 install.sh's keys), bundled DB and Redis, adapters voiso and mailgun, the 1.6.0 backend
+# built by the harness (tagged with the real 1.7.0 tag, so no override file is needed).
+install_legacy() {
+  local log="${PP_TEST_WORK}/${P}.legacy.log" pg
+  (cd "$REPO_DIR" && git archive "v${LEGACY_VERSION}") | tar -x -C "$DIR"
+  write_legacy_env "${DIR}/.env"
+  mkdir -p "${DIR}/certs"
+  chmod 755 "${DIR}/certs" "${DIR}/postgres"
+  chmod 644 "${DIR}/postgres/pg_hba.conf" "${DIR}/postgres/roles.sql"
+  echo "$LEGACY_VERSION" >"${DIR}/.bundle_version"
+  say "1.7.0 fixture install in ${DIR}"
+  run_logged "$log" pp_compose "$DIR" up -d --pull never postgres redis frontend || fail "1.7.0: starting postgres/redis failed" "$log"
+  pg="$(container_of "$P" postgres)"
+  for _ in $(seq 1 60); do
+    docker exec "$pg" pg_isready -q -h 127.0.0.1 >/dev/null 2>&1 && break
+    sleep 2
+  done
+  # 1.7.0's apply-roles.sh hashes with python3, which the harness host doesn't have; roles.sql also
+  # takes plain passwords (Postgres hashes them), passed by name through the environment.
+  (
+    export DB_OWNER_PASSWORD DB_APP_PASSWORD DB_WHATSAPP_PASSWORD
+    DB_OWNER_PASSWORD="$(env_value DB_OWNER_PASSWORD "${DIR}/.env")"
+    DB_APP_PASSWORD="$(env_value DB_APP_PASSWORD "${DIR}/.env")"
+    DB_WHATSAPP_PASSWORD="$(env_value DB_WHATSAPP_PASSWORD "${DIR}/.env")"
+    pp_compose "$DIR" exec -T -e DB_OWNER_PASSWORD -e DB_APP_PASSWORD -e DB_WHATSAPP_PASSWORD postgres \
+      psql -X -q -U "$(env_value DB_USER "${DIR}/.env")" -d "$(env_value DB_NAME "${DIR}/.env")" <"${DIR}/postgres/roles.sql"
+  ) >>"$log" 2>&1 || fail "1.7.0: roles.sql failed" "$log"
+  run_logged "$log" pp_compose "$DIR" up -d --pull never || fail "1.7.0: up failed" "$log"
+  wait_healthy "$P" 300 >>"$log" 2>&1 || fail "1.7.0 install isn't healthy" "$log"
+  say "1.7.0 is up"
+}
+
+# The .env a 1.7.0 install.sh writes (v1.7.0 install.sh:611-719), with this harness's values.
+rand_hex() { openssl rand -hex 32; }
+write_legacy_env() {
+  local f="$1"
+  (
+    umask 077
+    cat >"$f" <<EOF
+LICENSE_KEY=${LICENSE_KEY}
+BIND_ADDRESS=127.0.0.1
+API_PORT=${API_PORT}
+CONNECTOR_PORT=${CONNECTOR_PORT}
+FRONTEND_PORT=${FRONTEND_PORT}
+SUPERADMIN_PORT=${SUPERADMIN_PORT}
+ADAPTER_MAILGUN_PORT=${LEGACY_MAILGUN_PORT}
+ADAPTER_VOISO_PORT=${LEGACY_VOISO_PORT}
+ADAPTER_SMS_RETAIL_PORT=${LEGACY_SMS_RETAIL_PORT}
+ADAPTER_INTERCOM_PORT=${LEGACY_INTERCOM_PORT}
+COMPOSE_PROFILES=voiso,mailgun,bundled-db,bundled-redis
+ALLOW_PRIVATE_WEBHOOK_URLS=true
+APP_PRODUCTION=true
+LOGIN_VERIFICATION_ENABLED=true
+BASE_DOMAIN=${CRM_HOST}
+SUPER_ADMIN_DOMAIN=${ADMIN_HOST}
+CORS_ORIGINS=https://${CRM_HOST},https://${ADMIN_HOST}
+CORS_HEADERS=Origin,Content-Type,Accept,Authorization
+CORS_METHODS=GET,POST,PUT,PATCH,DELETE,OPTIONS
+SERVER_READ_TIMEOUT=30s
+SERVER_WRITE_TIMEOUT=30s
+SERVER_IDLE_TIMEOUT=60s
+TRUSTED_PROXIES=
+DB_HOST=
+DB_PORT=
+DB_NAME=player_pulse
+DB_SSLMODE=disable
+DB_CA_CERT=
+DB_ADMIN_USER=
+DB_USER=postgres
+DB_PASSWORD=$(rand_hex)
+DB_OWNER_PASSWORD=$(rand_hex)
+DB_APP_PASSWORD=$(rand_hex)
+DB_WHATSAPP_PASSWORD=$(rand_hex)
+DB_MAX_CONNS=10
+DB_MIN_CONNS=2
+DB_MAX_CONN_LIFETIME=1h
+DB_MAX_CONN_IDLE_TIME=30m
+REDIS_HOST=
+REDIS_PORT=
+REDIS_USERNAME=
+REDIS_PASSWORD=$(rand_hex)
+REDIS_TLS=false
+REDIS_CA_CERT=
+REDIS_MAX_MEMORY=256mb
+REDIS_DB=0
+REDIS_MAX_RETRIES=3
+REDIS_MIN_RETRY_BACKOFF=8ms
+REDIS_MAX_RETRY_BACKOFF=512ms
+REDIS_DIAL_TIMEOUT=5s
+REDIS_READ_TIMEOUT=3s
+REDIS_WRITE_TIMEOUT=3s
+REDIS_POOL_SIZE=10
+REDIS_MIN_IDLE_CONNS=2
+REDIS_MAX_CONN_AGE=1h
+REDIS_POOL_TIMEOUT=4s
+REDIS_IDLE_TIMEOUT=5m
+SIGNING_KEY=$(rand_hex)
+ACCESS_TOKEN_EXPIRATION_DURATION=15m
+REFRESH_TOKEN_EXPIRATION_DURATION=168h
+BOOTSTRAP_SUPER_ADMIN_EMAIL=${SUPER_ADMIN_EMAIL}
+BOOTSTRAP_SUPER_ADMIN_PASSWORD=$(rand_hex)
+PII_MASTER_KEY=$(rand_hex)
+ADAPTER_CREDENTIALS_MASTER_KEY=$(rand_hex)
+S3_ENDPOINT=http://${GW}:${S3_PORT}
+S3_REGION=${S3_REGION}
+S3_BUCKET=pp-test
+S3_ACCESS_KEY=${S3_ACCESS_KEY}
+S3_SECRET_KEY=${S3_SECRET_KEY}
+MAIL_PROVIDER=smtp
+MAIL_SENDER_EMAIL=noreply@${CRM_HOST}
+MAIL_SIGNING_KEY=$(rand_hex)
+MAIL_RESET_EXPIRATION_DURATION=4h
+MAILGUN_DOMAIN=
+MAILGUN_API_KEY=
+MAILGUN_REGION=
+SMTP_HOST=${GW}
+SMTP_PORT=1
+SMTP_USERNAME=pp-test
+SMTP_PASSWORD=pp-test-smtp-unreachable
+RATE_LIMIT_IP_MAX=10
+RATE_LIMIT_IP_WINDOW=1m
+RATE_LIMIT_USER_MAX=300
+RATE_LIMIT_USER_WINDOW=1m
+RATE_LIMIT_PROJECT_MAX=1000
+RATE_LIMIT_PROJECT_WINDOW=1m
+EOF
+  )
+}
+
+# The update.sh of a test bundle, copied into install directory $2: a 1.7.0 update.sh has no --offline,
+# so an offline 1.7 → 1.8 update starts with the new script (spec 02 §8 note for 08).
+copy_bundle_update_sh() {
+  local tarfile="$1" dir="$2" archive top
+  archive="$(tar -tf "$tarfile" | grep -E '^player-pulse-.*\.tar\.gz$' | head -n1)"
+  top="${archive%.tar.gz}"
+  tar -xOf "$tarfile" "$archive" | tar -xzOf - "${top}/update.sh" >"${dir}/update.sh"
+  chmod 755 "${dir}/update.sh"
+}
+
+# run_update <dir> <log> <args...>: ./update.sh in <dir>, non-interactive; returns its exit code.
+run_update() {
+  local dir="$1" log="$2"
+  shift 2
+  (cd "$dir" && ./update.sh "$@" --non-interactive) >"$log" 2>&1
+}
+
+last_update_log_line() {
+  tail -n1 "$1/.update_log" 2>/dev/null || true
+}
+
+# The image (repo:tag) of service $2's container in project $1.
+service_image() {
+  local id
+  id="$(container_of "$1" "$2")"
+  [ -n "$id" ] && docker inspect -f '{{.Config.Image}}' "$id"
+}
+
+# ── 1.7.0 → 1.8.0-test ───────────────────────────────────────────────────────
+# The 1.7.0 compose's services that are not app roles: they stay up during a stopped migrate step.
+LEGACY_NOT_APP=" postgres redis frontend superadmin migrations "
+
+# legacy_upgrade <variant> <bundle label>: a new project pp-test-<variant>-<pid> with a 1.7.0 install, a super
+# admin session and a tenant "pp-test-before", then 1.8's update.sh <TEST_VERSION> --offline <bundle> --yes
+# --env-copied. While the update runs, the migrate step is watched (its `migrate up` container):
+#   MIGRATE_SEEN=true|false, RUNNING_DURING (services running then), API_DURING (GET /api/v1/tenants status).
+# Sets UPD_RC (update.sh's exit code), UPD_LOG, LEGACY_ROLES (the 1.7.0 app roles) and LEGACY_SERVICES
+# (every 1.7.0 service running before the update).
+legacy_upgrade() {
+  local variant="$1" label="$2" bundle pid cmd id
+  new_project "$variant"
+  start_s3
+  install_legacy
+  check "1.7.0: super admin login" sa_login "$DIR" -env
+  check "1.7.0: create tenant pp-test-before" create_tenant pp-test-before
+  bundle="$(bundle_path "$label")"
+  copy_bundle_update_sh "$bundle" "$DIR"
+  # the 1.7.0 hand-off's own checks on the fetched script (1.7.0 update.sh:252-264)
+  check "hand-off: update.sh carries SCRIPT_BUNDLE_VERSION=\"${TEST_VERSION}\"" grep -qx "SCRIPT_BUNDLE_VERSION=\"${TEST_VERSION}\"" "${DIR}/update.sh"
+  check "hand-off: bash -n update.sh" bash -n "${DIR}/update.sh"
+  LEGACY_ROLES="$(legacy_app_roles "$DIR" | tr '\n' ' ')"
+  LEGACY_SERVICES="$(running_services "$P" | tr '\n' ' ')"
+  ENV_SUM_BEFORE="$(sha256sum "${DIR}/.env" | cut -d' ' -f1)"
+
+  UPD_LOG="${PP_TEST_WORK}/${P}.update.log"
+  MIGRATE_SEEN=false
+  RUNNING_DURING=""
+  API_DURING=""
+  say "update.sh ${TEST_VERSION} --offline (${label})"
+  (cd "$DIR" && ./update.sh "$TEST_VERSION" --offline "$bundle" --yes --env-copied --non-interactive) >"$UPD_LOG" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$MIGRATE_SEEN" = false ]; then
+      for id in $(docker ps -q --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=migrate"); do
+        cmd="$(docker inspect -f '{{join .Config.Cmd " "}}' "$id" 2>/dev/null || true)"
+        if [ "$cmd" = "./player-pulse migrate up" ]; then
+          RUNNING_DURING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+          API_DURING="$(sa_api GET /api/v1/tenants)"
+          MIGRATE_SEEN=true
+        fi
+      done
+    fi
+    capture_restarts "$P" "${UPD_LOG}.restarts"
+    sleep 0.2
+  done
+  UPD_RC=0
+  wait "$pid" || UPD_RC=$?
+  if [ "$UPD_RC" != 0 ] && [ -s "${UPD_LOG}.restarts" ]; then
+    cat "${UPD_LOG}.restarts" >>"$UPD_LOG"
+  fi
+}
+
+# Appends the logs of every container of project $1 that restarted (once per container) to file $2: an
+# automatic rollback replaces those containers, and their logs with them.
+capture_restarts() {
+  local id line
+  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$1" 2>/dev/null); do
+    line="$(docker inspect -f '{{.RestartCount}} {{.Name}}' "$id" 2>/dev/null || true)"
+    [ -n "$line" ] && [ "${line%% *}" != 0 ] || continue
+    grep -qxF "$id" "$2.seen" 2>/dev/null && continue
+    echo "$id" >>"$2.seen"
+    {
+      echo "--- restarted container ${line#* }: last log lines"
+      docker logs --tail 20 "$id" 2>&1 | cut -c1-400
+    } >>"$2"
+  done
+}
+
+# The 1.7.0 app roles of an install's active profiles (the services a stopped update stops by default).
+legacy_app_roles() {
+  pp_compose "$1" config --services | while read -r s; do
+    [[ "$LEGACY_NOT_APP" == *" $s "* ]] || echo "$s"
+  done | sort -u
+}
