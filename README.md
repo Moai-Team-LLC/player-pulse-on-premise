@@ -64,7 +64,7 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md) and the
 | `postgres/`                     | Database roles and access rules, applied by the scripts above                  |
 | `proxy/`                        | The nginx config for the three hostnames (`render-nginx.sh`), Caddy and Traefik examples |
 | `monitoring/`                   | The monitoring profile: scrape config, Fluent Bit, Grafana dashboards and alert rules |
-| `docs/`                         | [Setup guide](docs/setup-guide.md), [sizing](docs/sizing.md), [pilot checklist](docs/pilot-checklist.md), [backups and restore](docs/backups.md), [monitoring](docs/monitoring.md), [distribution](docs/distribution.md); EN and RU |
+| `docs/`                         | [Setup guide](docs/setup-guide.md), [sizing](docs/sizing.md), [pilot checklist](docs/pilot-checklist.md), [backups and restore](docs/backups.md), [monitoring](docs/monitoring.md), [distribution](docs/distribution.md). In Russian: [setup guide](docs/setup-guide.ru.md), [sizing](docs/sizing.ru.md), [pilot checklist](docs/pilot-checklist.ru.md), [backups and restore](docs/backups.ru.md), [monitoring](docs/monitoring.ru.md), [distribution](docs/distribution.ru.md) |
 | `THIRD_PARTY.md`                | The open-source images the bundle runs, their licences and sources             |
 | `third-party.lock`              | The exact digests of those images                                              |
 | `CHANGELOG.md`                  | What changed in each version, with the upgrade notes                           |

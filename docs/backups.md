@@ -1,5 +1,7 @@
 # Backups and restore
 
+[Русская версия](backups.ru.md)
+
 What to back up, how to get back, and how to move from the bundled database
 to an external Postgres. The commands run in the install directory (the
 folder with `.env`), and use the default `DB_USER` and `DB_NAME`

@@ -1,5 +1,7 @@
 # Distribution
 
+[Русская версия](distribution.ru.md)
+
 Where the release files and images come from, how to pull them through your
 own registry, how to install and update without internet, and how to check
 that a release is ours.

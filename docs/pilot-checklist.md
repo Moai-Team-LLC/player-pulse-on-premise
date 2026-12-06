@@ -1,5 +1,7 @@
 # Pilot checklist
 
+[Русская версия](pilot-checklist.ru.md)
+
 A pilot runs Player Pulse on your own infrastructure, with your real
 integrations and data, which never leave you. The goal: a pilot running on
 one VM within an hour. Have everything below ready **before** the install
