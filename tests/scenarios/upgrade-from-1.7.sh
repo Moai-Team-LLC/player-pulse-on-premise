@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # upgrade-from-1.7: a 1.7.0 install (v1.7.0 files, fixture .env, the 1.6.0 backend, adapters voiso and mailgun,
 # a tenant) updated by 1.8's update.sh 1.8.0-test --offline. Variants, each on a fresh 1.7.0 install:
-#   live               MIGRATE_STOP_APP=""
+#   live               MIGRATE_STOP_APP="". Also starts with two old dumps in backups/ and ends with a second
+#                      update to 1.8.1-next: the dump rotation keeps 2, the images neither version uses go
 #   stopped-all        MIGRATE_STOP_APP=<stop migration>, MIGRATE_STOP_ROLES=""         (every app role stops)
 #   stopped-connector  MIGRATE_STOP_APP=<stop migration>, MIGRATE_STOP_ROLES="connector"
 #   badroles           MIGRATE_STOP_ROLES="no_such_role": stops before anything changes
+#   own-snapshot      live with --own-snapshot on a fresh backups/: no dump, exit 0 (the rotation finds none)
+#   no-env-copied      update.sh without --env-copied: stops, nothing changed
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 scenario_begin upgrade-from-1.7
 
-# The checks after a successful update ($1 = live|stopped).
+# The checks after a successful update ($1 = live|stopped, $2 = own-snapshot when the update had --own-snapshot).
 assert_upgraded() {
-  local mode="$1" line restore pg wh status
+  local mode="$1" own="${2:-}" line restore pg wh status role
   [ "$UPD_RC" = 0 ] || fail "update.sh exited ${UPD_RC}" "$UPD_LOG"
   say "ok  update.sh exited 0"
   check "healthy after the update" wait_healthy "$P" 300
@@ -24,9 +27,25 @@ assert_upgraded() {
   check_eq ".update_log: mode" "$(log_field "$line" mode)" "$mode"
   check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
   restore="$(log_field "$line" restore)"
-  check "the restore point ${restore} exists" test -s "${DIR}/${restore}"
   pg="$(container_of "$P" postgres)"
-  check "pg_restore --list reads the restore point" bash -c "docker exec -i '$pg' pg_restore --list < '${DIR}/${restore}' >/dev/null"
+  if [ "$own" = own-snapshot ]; then
+    check_eq ".update_log: restore (--own-snapshot skips the dump)" "$restore" "own-snapshot"
+    check "the output says the dump was skipped" grep -q 'Skipping the database dump' "$UPD_LOG"
+    check_eq "no dump in backups/" "$(find "${DIR}/backups" -name '*.dump' 2>/dev/null | wc -l | tr -d ' ')" "0"
+  else
+    # --yes answers the questions; it doesn't skip the dump
+    check "the restore point ${restore} exists" test -s "${DIR}/${restore}"
+    check "pg_restore --list reads the restore point" bash -c "docker exec -i '$pg' pg_restore --list < '${DIR}/${restore}' >/dev/null"
+    check_eq "backups/ mode" "$(stat -c '%a' "${DIR}/backups")" "700"
+    check_eq "the restore point's mode" "$(stat -c '%a' "${DIR}/${restore}")" "600"
+  fi
+  check_eq ".env mode" "$(stat -c '%a' "${DIR}/.env")" "600"
+  check_eq ".env.pre-${TEST_VERSION} mode" "$(stat -c '%a' "${DIR}/.env.pre-${TEST_VERSION}")" "600"
+  for role in DB_MONITOR_PASSWORD GRAFANA_ADMIN_PASSWORD; do
+    check "${role} was generated" test -n "$(env_value "$role" "${DIR}/.env")"
+  done
+  check_eq "pp_monitor has a SCRAM-SHA-256 verifier" "$(db_sql "$DIR" "SELECT left(rolpassword, 14) FROM pg_authid WHERE rolname = 'pp_monitor'")" 'SCRAM-SHA-256$'
+  check_eq "pp_monitor is a member of pg_monitor" "$(db_sql "$DIR" "SELECT pg_has_role('pp_monitor', 'pg_monitor', 'MEMBER')")" "t"
   check_eq "COMPOSE_PROFILES without adapter names" "$(env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -cxE 'voiso|mailgun|sms-retail|intercom|whatsapp' || true)" "0"
   check_eq "WEBHOOKS_PORT = the old ADAPTER_MAILGUN_PORT" "$(env_value WEBHOOKS_PORT "${DIR}/.env")" "$LEGACY_MAILGUN_PORT"
   check_eq "the old redis_data volume is gone" \
@@ -47,7 +66,8 @@ assert_upgraded() {
 
 # ── live ──
 step "variant live"
-legacy_upgrade upgrade-live live
+keep_legacy_images
+LEGACY_SEED_DUMPS=true legacy_upgrade upgrade-live live
 if [ "$MIGRATE_SEEN" = true ]; then
   for s in $LEGACY_SERVICES; do
     [[ " $RUNNING_DURING " == *" $s "* ]] || fail "live update: ${s} wasn't running during the migrate step (running: ${RUNNING_DURING})"
@@ -58,6 +78,28 @@ else
   say "note: the live migrate step finished between two polls; nothing to watch"
 fi
 assert_upgraded live
+# The rotation after a successful update: the 2 newest dumps stay (this update's and the newer old one).
+check "the oldest of the 3 dumps was rotated away" test ! -e "${DIR}/backups/pre-update-1.5.0-to-1.6.0-20200101T000000Z.dump"
+check_eq "2 dumps kept" "$(find "${DIR}/backups" -name 'pre-update-*.dump' | wc -l | tr -d ' ')" "2"
+
+# ── a second update: dump rotation again, and the images neither version uses are removed ──
+step "variant live: a second update to 1.8.1-next"
+log2="${PP_TEST_WORK}/${P}.update2.log"
+run_update "$DIR" "$log2" 1.8.1-next --offline "$(bundle_path next)" --yes || fail "the second update.sh failed" "$log2"
+say "ok  update.sh 1.8.1-next --yes exited 0"
+line="$(last_update_log_line "$DIR")"
+check_eq ".update_log: to" "$(log_field "$line" to)" "1.8.1-next"
+check_eq ".update_log: from" "$(log_field "$line" from)" "$TEST_VERSION"
+check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
+check "healthy after the second update" wait_healthy "$P" 300
+check_eq "2 dumps kept after the second update" "$(find "${DIR}/backups" -name 'pre-update-*.dump' | wc -l | tr -d ' ')" "2"
+check "the newest dump (this update's) is kept" test -s "${DIR}/$(log_field "$line" restore)"
+while read -r ref; do
+  check "the unused image ${ref} was removed" bash -c "! docker image inspect '$ref' >/dev/null 2>&1"
+done < <(legacy_image_refs)
+check "the previous version's backend image is kept" docker image inspect "${BACKEND_REPO}:${TEST_VERSION}"
+check "the new version's backend image is kept" docker image inspect "${BACKEND_REPO}:1.8.1-next"
+restore_legacy_images
 cleanup_project "$P"
 
 # ── stopped, every app role ──
@@ -102,6 +144,31 @@ check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_
 check "docker-compose.on-premise.yml is still 1.7.0's" bash -c "cd '$REPO_DIR' && git show 'v${LEGACY_VERSION}:docker-compose.on-premise.yml' | cmp -s - '${DIR}/docker-compose.on-premise.yml'"
 check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
 check "no staged release left" test ! -e "${DIR}/.update/${TEST_VERSION}"
+check "no .update_log line" test ! -s "${DIR}/.update_log"
+check "1.7.0 still healthy" wait_healthy "$P" 60
+cleanup_project "$P"
+
+# ── --own-snapshot on a fresh backups/: no dump file, so the rotation finds none and the update still exits 0 ──
+step "variant own-snapshot"
+legacy_upgrade upgrade-own-snapshot live --own-snapshot
+assert_upgraded live own-snapshot
+cleanup_project "$P"
+
+# ── no --env-copied: a non-interactive update stops before changing anything ──
+step "variant no-env-copied"
+legacy_prepare upgrade-no-env-copied live
+log="${PP_TEST_WORK}/${P}.update.log"
+if run_update "$DIR" "$log" "$TEST_VERSION" --offline "$(bundle_path live)" --yes; then
+  fail "update.sh without --env-copied succeeded" "$log"
+fi
+check "the message names --env-copied" grep -q -- '--env-copied' "$log"
+check "the message says nothing was changed" grep -q 'Nothing was changed' "$log"
+check_eq ".env unchanged" "$(sha256sum "${DIR}/.env" | cut -d' ' -f1)" "$ENV_SUM_BEFORE"
+check "no .env.pre-* copy" test -z "$(find "$DIR" -maxdepth 1 -name '.env.pre-*')"
+check_eq ".bundle_version unchanged" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
+check "docker-compose.on-premise.yml is still 1.7.0's" bash -c "cd '$REPO_DIR' && git show 'v${LEGACY_VERSION}:docker-compose.on-premise.yml' | cmp -s - '${DIR}/docker-compose.on-premise.yml'"
+check_eq "the same services run" "$(running_services "$P" | tr '\n' ' ')" "$LEGACY_SERVICES"
+check "no restore point taken" test ! -e "${DIR}/backups"
 check "no .update_log line" test ! -s "${DIR}/.update_log"
 check "1.7.0 still healthy" wait_healthy "$P" 60
 cleanup_project "$P"

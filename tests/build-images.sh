@@ -86,7 +86,7 @@ images_current() {
     fi
   fi
   if [ -z "$STALE" ]; then
-    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
+    for v in "$TEST_VERSION" 1.8.1-next 1.8.1-broken1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow "$LEGACY_BACKEND_TAG"; do
       docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
     done
   fi
@@ -174,6 +174,7 @@ build_bundles() {
   thin_bundle stopped-all "$TEST_VERSION" "$STOP_FROM" ""
   thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
   thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
+  thin_bundle next 1.8.1-next "" ""
   thin_bundle broken 1.8.1-broken "" ""
   thin_bundle brokenstop 1.8.1-brokenstop "$extra1" ""
   thin_bundle badmig 1.8.1-badmig "" ""
@@ -282,6 +283,9 @@ USER 10001:10001
 EOF
   b docker build --label "pp-test.harness=1" -t "$2" "${BUILD_DIR}/broken-wrap"
 }
+# next: a healthy later version, the 1.8.0-test backend under another tag (a second update after 1.7.0 → 1.8.0-test)
+guard_tag "${BACKEND_REPO}:1.8.1-next"
+b docker tag "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-next"
 # live: the same migrations as 1.8.0-test (the automatic rollback never migrates down, so an extra one would
 # stay applied and turn the next, stopped, case live)
 broken_wrap "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-broken"
@@ -303,7 +307,7 @@ add_migration "$s" "$EXTRA2" "CREATE TABLE pp_test_marker_${EXTRA2} (id int);" "
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmigbelow" "1.8.1-badmigbelow" "$LICENSE_PUBLIC_KEY"
 
 # ── 5. frontends, third-party and test images ────────────────────────────────
-VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow)
+VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-next 1.8.1-broken1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigbelow)
 step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURCE_IMAGE##*:}, linux/amd64)"
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"

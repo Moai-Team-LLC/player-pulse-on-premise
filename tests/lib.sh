@@ -617,14 +617,31 @@ service_image() {
 # The 1.7.0 compose's services that are not app roles: they stay up during a stopped migrate step.
 LEGACY_NOT_APP=" postgres redis frontend superadmin migrations "
 
-# legacy_upgrade <variant> <bundle label>: a new project pp-test-<variant>-<pid> with a 1.7.0 install, a super
-# admin session and a tenant "pp-test-before", then 1.8's update.sh <TEST_VERSION> --offline <bundle> --yes
-# --env-copied. While the update runs, the migrate step is watched (its `migrate up` container):
-#   MIGRATE_SEEN=true|false, RUNNING_DURING (services running then), API_DURING (GET /api/v1/tenants status).
-# Sets UPD_RC (update.sh's exit code), UPD_LOG, LEGACY_ROLES (the 1.7.0 app roles) and LEGACY_SERVICES
-# (every 1.7.0 service running before the update).
-legacy_upgrade() {
-  local variant="$1" label="$2" bundle pid cmd id
+# The images a 1.7.0 install runs (the 1.7.0 compose's refs). A second update removes them (they belong to
+# neither of its two versions), and later installs start with --pull never: keep_legacy_images puts a second
+# tag on each, restore_legacy_images puts the removed names back.
+legacy_image_refs() {
+  printf '%s\n' "${LEGACY_UPSTREAM_IMAGES[@]}" "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}" "$FRONTEND_SOURCE_IMAGE" "$SUPERADMIN_SOURCE_IMAGE"
+}
+keep_legacy_images() {
+  local ref
+  while read -r ref; do
+    docker tag "$ref" "pp-test-keep:${ref//[\/:]/_}"
+  done < <(legacy_image_refs)
+}
+restore_legacy_images() {
+  local ref
+  while read -r ref; do
+    docker image inspect "$ref" >/dev/null 2>&1 || docker tag "pp-test-keep:${ref//[\/:]/_}" "$ref"
+  done < <(legacy_image_refs)
+}
+
+# legacy_prepare <variant> <bundle label>: a new project pp-test-<variant>-<pid> with a 1.7.0 install, a super
+# admin session and a tenant "pp-test-before", and the bundle's update.sh copied in. Sets LEGACY_ROLES (the
+# 1.7.0 app roles), LEGACY_SERVICES (every 1.7.0 service running) and ENV_SUM_BEFORE. With
+# LEGACY_SEED_DUMPS=true, backups/ gets two old pre-update dumps (to see the rotation keep only 2).
+legacy_prepare() {
+  local variant="$1" label="$2" bundle
   new_project "$variant"
   start_s3
   install_legacy
@@ -638,13 +655,33 @@ legacy_upgrade() {
   LEGACY_ROLES="$(legacy_app_roles "$DIR" | tr '\n' ' ')"
   LEGACY_SERVICES="$(running_services "$P" | tr '\n' ' ')"
   ENV_SUM_BEFORE="$(sha256sum "${DIR}/.env" | cut -d' ' -f1)"
+  if [ "${LEGACY_SEED_DUMPS:-false}" = true ]; then
+    mkdir -p "${DIR}/backups"
+    chmod 700 "${DIR}/backups"
+    : >"${DIR}/backups/pre-update-1.5.0-to-1.6.0-20200101T000000Z.dump"
+    touch -t 202001010000 "${DIR}/backups/pre-update-1.5.0-to-1.6.0-20200101T000000Z.dump"
+    : >"${DIR}/backups/pre-update-1.6.0-to-1.7.0-20200102T000000Z.dump"
+    touch -t 202001020000 "${DIR}/backups/pre-update-1.6.0-to-1.7.0-20200102T000000Z.dump"
+  fi
+}
+
+# legacy_upgrade <variant> <bundle label> [update.sh flags...]: legacy_prepare, then 1.8's update.sh
+# <TEST_VERSION> --offline <bundle> --yes --env-copied (plus the extra flags). While the update runs, the
+# migrate step is watched (its `migrate up` container):
+#   MIGRATE_SEEN=true|false, RUNNING_DURING (services running then), API_DURING (GET /api/v1/tenants status).
+# Sets UPD_RC (update.sh's exit code) and UPD_LOG, besides what legacy_prepare sets.
+legacy_upgrade() {
+  local variant="$1" label="$2" bundle pid cmd id
+  shift 2
+  legacy_prepare "$variant" "$label"
+  bundle="$(bundle_path "$label")"
 
   UPD_LOG="${PP_TEST_WORK}/${P}.update.log"
   MIGRATE_SEEN=false
   RUNNING_DURING=""
   API_DURING=""
-  say "update.sh ${TEST_VERSION} --offline (${label})"
-  (cd "$DIR" && ./update.sh "$TEST_VERSION" --offline "$bundle" --yes --env-copied --non-interactive) >"$UPD_LOG" 2>&1 &
+  say "update.sh ${TEST_VERSION} --offline (${label}) $*"
+  (cd "$DIR" && ./update.sh "$TEST_VERSION" --offline "$bundle" --yes --env-copied "$@" --non-interactive) >"$UPD_LOG" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     # The migrate step runs from update.sh's "Running the database migrations" line to its "Database updated"
