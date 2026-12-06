@@ -24,15 +24,27 @@ crm.example.com {
 		}
 		reverse_proxy 127.0.0.1:8000
 	}
-	# old webhook URLs — remove after 2027-12-31
+	# old webhook URLs — remove after 2027-12-31; the same retryable 503 as on the integrations hostname
 	handle /webhooks/* {
 		request_body {
 			max_size 25MB
 		}
-		reverse_proxy 127.0.0.1:8002
+		reverse_proxy 127.0.0.1:8002 {
+			@down status 502 504
+			handle_response @down {
+				import unavailable
+			}
+		}
 	}
 	handle {
 		reverse_proxy 127.0.0.1:3000
+	}
+	# a webhooks upstream Caddy can't reach (stopped role during an update, a crash); other paths keep their 502
+	handle_errors {
+		@down expression `{err.status_code} in [502, 504] && path('/webhooks/*')`
+		handle @down {
+			import unavailable
+		}
 	}
 }
 

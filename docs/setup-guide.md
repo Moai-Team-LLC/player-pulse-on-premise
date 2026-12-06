@@ -837,6 +837,11 @@ proxy in front of `/api/v1/ws` needs read and send timeouts of at least
 paths. They're examples: replace the hostnames and ports with yours from
 `.env`. We test only the nginx config.
 
+The Caddy example answers the retryable `503` with `Retry-After: 120` on
+`/webhooks/` of both the integrations and the CRM hostname, as nginx does.
+The Traefik example answers `502` instead (see the comment at the top of the
+file): use nginx or Caddy if your platform needs the `503`.
+
 ### Old webhook URLs
 
 Before 1.8.0, provider webhooks went to `/webhooks/<type>` on the CRM
