@@ -92,6 +92,8 @@ UPD_FROM=""
 STOP_LIST_TEXT=""
 ROLLBACK_CURRENT=""
 ERR_REPORTED=false
+# the dump being written (backups/*.dump.partial, PII), removed at exit if the run stops before it is finished
+DUMP_PARTIAL=""
 OVERRIDE_ARGS=()
 ARGS=()
 
@@ -395,6 +397,22 @@ write_plan() {
   mv "${PLAN_FILE}.tmp" "$PLAN_FILE"
 }
 
+# Prints what an earlier, unfinished attempt of the update to $VERSION left behind, from the saved plan; prints
+# nothing when there is no such plan (then nothing was changed).
+plan_state_text() {
+  local roles
+  [ -f "$PLAN_FILE" ] && [ "$(plan_field to)" = "$VERSION" ] || return 0
+  if [ "$(plan_field phase)" = "switch" ]; then
+    printf 'An earlier attempt left this update unfinished: the database is already updated, the switch to %s is not done.' "$VERSION"
+  elif [ "$(plan_field mode)" = "stopped" ]; then
+    roles="$(plan_field stop_roles)"
+    [ "$roles" != "all" ] || roles="the CRM"
+    printf 'An earlier attempt left this update unfinished: %s stopped for it, and the database may be partly migrated.' "${roles//,/, }"
+  else
+    printf 'An earlier attempt left this update unfinished: %s keeps serving, and the database may be partly migrated.' "$(plan_field from)"
+  fi
+}
+
 # Succeeds when .update/previous/ holds the files of version $1.
 previous_holds() {
   [ -s "${PREVIOUS_DIR}/${BUNDLE_VERSION_FILE}" ] &&
@@ -478,6 +496,7 @@ print_manual_rollback() {
 
 # What a stop at the current phase (unexpected error or Ctrl-C) leaves behind, and the next command.
 phase_message() {
+  local state
   case "$PHASE" in
     plan)
       [ -z "$STAGE" ] || rm -rf "$STAGE"
@@ -526,7 +545,12 @@ phase_message() {
       print_manual_rollback "$ROLLBACK_CURRENT"
       ;;
     *)
-      err "Nothing was changed."
+      state="$(plan_state_text)"
+      if [ -n "$state" ]; then
+        err "$state" "The plan of this update is saved in ${PLAN_FILE}. Re-run: ./update.sh ${VERSION}"
+      else
+        err "Nothing was changed."
+      fi
       ;;
   esac
 }
@@ -579,6 +603,7 @@ start_run_log() {
 # shell prompt comes back.
 on_exit() {
   rm -f "$ROLES_COMPOSE_FILE"
+  [ -z "$DUMP_PARTIAL" ] || rm -f -- "$DUMP_PARTIAL"
   if [ -n "$TEE_PID" ]; then
     exec >&- 2>&-
     wait "$TEE_PID" 2> /dev/null || true
@@ -778,13 +803,14 @@ fs_of() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $1 }' || true; }
 # The offline bundle is unpacked into the install dir, and its images.tar alone is about the size of the file:
 # stop before the extraction fills the disk (a full root disk breaks sshd and journald, not just this update).
 check_offline_space() {
-  local size_kb avail need_kb
+  local size_kb avail need_kb state
   size_kb=$(( $(wc -c < "$OFFLINE_FILE") / 1024 ))
   need_kb=$(( size_kb * 11 / 10 + 102400 ))
   avail="$(avail_kb_of .)"
   if [[ "$avail" =~ ^[0-9]+$ ]] && (( avail < need_kb )); then
+    state="$(plan_state_text)"
     die "Not enough free disk space in ${PWD} to unpack the offline bundle: $(( avail / 1024 )) MB free, $(( need_kb / 1024 )) MB needed." \
-      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. Nothing was changed."
+      "Free some space (the bundle is unpacked into ${UPDATE_DIR}/), then re-run the same command. ${state:-Nothing was changed.}"
   fi
 }
 
@@ -948,10 +974,15 @@ write_restore_point() {
   fi
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
+  # a run that was killed (SIGKILL, power loss) can't clean up after itself: its half dump (PII) goes now. No
+  # other update.sh runs: this one holds the run lock.
+  rm -f -- "${BACKUP_DIR}"/*.dump.partial
   file="${BACKUP_DIR}/pre-update-${from}-to-${VERSION}-$(date -u +%Y%m%dT%H%M%SZ).dump"
   tmp="${file}.partial"
   say "Writing the restore point ${file}..."
+  DUMP_PARTIAL="$tmp"
   if ! compose_cur exec -T postgres pg_dump -Fc -U "$(env_value DB_USER)" "$(env_value DB_NAME)" > "$tmp"; then
+    DUMP_PARTIAL=""
     rm -f "$tmp"
     err "Writing the restore point failed (see the error above)."
     err "Check free disk space and: $(compose_hint) logs --tail 50 postgres"
@@ -959,6 +990,7 @@ write_restore_point() {
   fi
   chmod 600 "$tmp"
   mv "$tmp" "$file"
+  DUMP_PARTIAL=""
   # older dumps are rotated only after a successful update (rotate_dumps)
   RESTORE_POINT="$file"
 }
@@ -1342,7 +1374,7 @@ update() {
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
   local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
-  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc
+  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc state
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1378,13 +1410,17 @@ update() {
       rm -rf "$STAGE"
       die "The downloaded ${VERSION} files don't match their checksums any more. Nothing was changed." "Re-run: ./update.sh ${VERSION}"
     fi
+  elif [ "$plan_to" = "$VERSION" ] && [ -d "${STAGE}/bundle" ] && verify_stage > /dev/null 2>&1 && check_bundle > /dev/null 2>&1; then
+    # an earlier attempt of this update got this far: its stage is still intact, no need to download again
+    say "Reusing the ${VERSION} files an earlier attempt downloaded: their checksums match."
   elif { [ -z "$OFFLINE_FILE" ] || check_offline_space; } && { ! fetch_stage || ! check_bundle; }; then
     rm -rf "$STAGE"
+    state="$(plan_state_text)"
     if [ -n "$OFFLINE_FILE" ]; then
-      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). Nothing was changed." \
+      die "The offline bundle couldn't be unpacked or doesn't match its checksums: the file is damaged, or the disk in ${PWD} is full ($(df -Pk . 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }') MB free). ${state:-Nothing was changed.}" \
         "Check with: df -h . ; if there is room, download player-pulse-${VERSION}-offline.tar again from https://github.com/${REPO}/releases/tag/v${VERSION}"
     fi
-    die "Downloading or checking release v${VERSION} failed. Nothing was changed." \
+    die "Downloading or checking release v${VERSION} failed. ${state:-Nothing was changed.}" \
       "Check that v${VERSION} exists at https://github.com/${REPO}/releases, then re-run: ./update.sh ${VERSION}"
   fi
 

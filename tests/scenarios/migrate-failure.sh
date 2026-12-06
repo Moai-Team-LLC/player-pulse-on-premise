@@ -72,9 +72,14 @@ check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")"
 
 step "stopped, the bad file declared: 1.8.1-badmigstop"
 log="${PP_TEST_WORK}/${P}.badmigstop.log"
+# W39: the half dump of a run that was killed is removed when the next restore point is written
+mkdir -p "${DIR}/backups"
+printf 'half a dump' > "${DIR}/backups/pre-update-killed.dump.partial"
 if run_update "$DIR" "$log" 1.8.1-badmigstop --offline "$(bundle_path badmigstop)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
+check "no *.dump.partial is left in backups/ (W39)" test -z "$(find "${DIR}/backups" -name '*.dump.partial')"
+check "the restore point itself was written" test -n "$(find "${DIR}/backups" -name 'pre-update-*.dump')"
 # the restore point is taken after the app roles stopped, so it holds every write the old version made
 stop_line="$(grep -n '^Stopping ' "$log" | head -n1 | cut -d: -f1)"
 dump_line="$(grep -n '^Writing the restore point' "$log" | head -n1 | cut -d: -f1)"
@@ -99,6 +104,30 @@ for role in $APP_ROLE_LIST; do
   [[ " $running " != *" $role "* ]] || fail "app role ${role} runs after a refused --rollback (running: ${running})"
 done
 say "ok  the early --rollback was refused and the CRM stays stopped"
+
+# W38: the plan of the stopped update names this version, so a re-run re-verifies the stage it left instead of
+# downloading again
+log_again="${PP_TEST_WORK}/${P}.badmigstop.again.log"
+if run_update "$DIR" "$log_again" 1.8.1-badmigstop --offline "$(bundle_path badmigstop)" --yes; then
+  fail "the re-run of a stopped update on a half-migrated database exited 0" "$log_again"
+fi
+check "the re-run reused the verified stage (W38)" grep -q 'Reusing the 1.8.1-badmigstop files an earlier attempt downloaded' "$log_again"
+# a damaged stage and a damaged offline file: the fetch fails, and the message knows the CRM may be stopped
+stage="${DIR}/.update/1.8.1-badmigstop"
+cp -a "$stage" "${stage}.keep"
+for f in "$stage"/player-pulse-*.tar.gz; do printf 'x' >> "$f"; done
+head -c 4096 "$(bundle_path badmigstop)" > "${PP_TEST_WORK}/${P}.broken-offline.tar"
+log_broken="${PP_TEST_WORK}/${P}.badmigstop.broken.log"
+if run_update "$DIR" "$log_broken" 1.8.1-badmigstop --offline "${PP_TEST_WORK}/${P}.broken-offline.tar" --yes; then
+  fail "an update from a damaged offline bundle exited 0" "$log_broken"
+fi
+check "the failure says the earlier attempt is unfinished (W38)" grep -q 'An earlier attempt left this update unfinished: .* stopped for it' "$log_broken"
+if grep -q 'Nothing was changed' "$log_broken"; then
+  fail "the failure says nothing was changed while the CRM is stopped" "$log_broken"
+fi
+check "the plan is kept" test -s "${DIR}/.update/plan"
+rm -rf "$stage"
+mv "${stage}.keep" "$stage"
 mapfile -t restore_cmds < <(sed -n '/To get back to the state before the update/,/update.sh --rollback/p' "$log" \
   | sed -nE 's/^[[:space:]]+(docker compose .*)$/\1/p')
 [ "${#restore_cmds[@]}" -ge 3 ] || fail "the message has no restore commands to run" "$log"
