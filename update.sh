@@ -890,6 +890,18 @@ start_previous() {
   compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${services[@]}"
 }
 
+# After version $1 runs again on a database that has migrations of the newer version: the installed compose file
+# (1.7's) runs a `migrations` service before the app, which fails on that database ("no migration found for
+# version N") and starts nothing, so a plain `up -d` is no longer safe until the next update.
+warn_plain_up() {
+  compose_cur config --services 2>/dev/null | grep -qx migrations || return 0
+  say ""
+  say "Note: the database has migrations that ${1} doesn't know. Until you update again, a plain"
+  say "\"docker compose up -d\" fails: it runs the migrations service of ${1}, which stops on them, and the"
+  say "app services don't start. To start or restart them use:"
+  say "  $(rollback_command_hint)"
+}
+
 rollback_command_hint() {
   local item services=()
   while IFS= read -r item; do
@@ -1056,6 +1068,7 @@ rollback() {
   echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=ok db_after=${db_after}" >> "$UPDATE_LOG"
   say
   say "Rolled back to ${target}. All services are healthy."
+  warn_plain_up "$target"
   exit 0
 }
 
@@ -1486,6 +1499,9 @@ update() {
             "Send this output to support."
         fi
       fi
+      if [[ "${n:-}" =~ ^[0-9]+$ && "$db_before" =~ ^[0-9]+$ ]] && (( n > db_before )); then
+        warn_plain_up "$from"
+      fi
       die "The old version is still serving; nothing was switched." \
         "Re-run the same command, or send this output to support."
     fi
@@ -1509,6 +1525,7 @@ update() {
       if (( n < stop_from )); then
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
+        warn_plain_up "$from"
         if [ "$marked" = false ]; then
           die "The old version is serving again; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
             "Send this output to support."
@@ -1601,6 +1618,7 @@ finish_update() {
       PHASE=""
       if start_previous; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
+        warn_plain_up "$from"
         die "Updated to ${VERSION} but it didn't come up healthy; rolled back to ${from}. Nothing was lost." \
           "Send the output above (and the logs of the services named) to support."
       fi

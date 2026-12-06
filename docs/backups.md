@@ -101,7 +101,14 @@ update leaves the database between two versions.
 
    If the installed version **is** the dump's version (an update that stopped
    during its migrations, before the switch), `./update.sh --rollback` asks
-   whether the restore is done and starts that version again.
+   whether the restore is done and starts that version again. Before it
+   starts anything it reads the database version, and it refuses (the app
+   services stay stopped) when the database is half-migrated or still has
+   the stop migration applied: restore the dump first.
+
+   On a 1.7.x install, start it afterwards with the command `update.sh`
+   prints, not a plain `docker compose up -d`: see "Rolling back" in the
+   [setup guide](setup-guide.md).
 
 ### Point-in-time recovery (external Postgres)
 

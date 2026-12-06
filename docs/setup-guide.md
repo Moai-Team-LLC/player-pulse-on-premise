@@ -1261,6 +1261,22 @@ starts against before it asks.
 
 A second `--rollback` in a row is refused: update again, then roll back.
 
+**After a rollback to 1.7.x, don't run a plain `docker compose up -d`.** The
+1.7 compose file runs its `migrations` service before the app services, and
+on the newer database that service fails ("no migration found for version
+N"), so nothing is started. The same holds when an update failed and left
+1.7.x serving on a database that already has some of the new migrations.
+`update.sh` prints the command that works; it is the one the rollback itself
+used:
+
+```bash
+docker compose -f docker-compose.on-premise.yml up -d --no-deps --wait --remove-orphans <services>
+```
+
+(`<services>` is every service of the 1.7 compose except `migrations`; the
+message names them.) Use it after every `.env` change until you update
+again.
+
 ### Version jumps
 
 Each release names the oldest version it updates from directly

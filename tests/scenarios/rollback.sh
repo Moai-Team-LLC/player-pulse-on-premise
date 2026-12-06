@@ -14,7 +14,7 @@ scenario_begin rollback
 
 # rollback_variant <variant> <bundle label> <live|stopped>
 rollback_variant() {
-  local variant="$1" label="$2" mode="$3" before since started log
+  local variant="$1" label="$2" mode="$3" before since started log hint_cmd
   step "variant ${variant}"
   legacy_upgrade "rollback-${variant}" "$label"
   [ "$UPD_RC" = 0 ] || fail "update.sh exited ${UPD_RC}" "$UPD_LOG"
@@ -34,6 +34,17 @@ rollback_variant() {
     --filter event=start --format '{{index .Actor.Attributes "com.docker.compose.service"}}' | sort -u | tr '\n' ' ')"
   [[ " $started " != *" migrations "* ]] || fail "the rollback ran 1.7.0's migrations service (started: ${started})"
   say "ok  1.7.0's migrations service was not run (started: ${started})"
+  # W08: 1.7.0's compose runs its `migrations` service on a plain `up -d`, which fails on the newer database.
+  # The rollback says so and prints the command that works.
+  check "the rollback warns about a plain up -d" grep -q 'Until you update again' "$log"
+  if pp_compose "$DIR" up -d >"${log}.plainup" 2>&1; then
+    fail "a plain 'docker compose up -d' succeeded on 1.7.0 over the newer database (the warning would be wrong)" "${log}.plainup"
+  fi
+  say "ok  a plain 'docker compose up -d' fails, as the rollback said"
+  hint_cmd="$(sed -nE 's/^  (docker compose .*--no-deps .*)$/\1/p' "$log" | tail -n1)"
+  [ -n "$hint_cmd" ] || fail "the rollback printed no up -d --no-deps command" "$log"
+  (cd "$DIR" && bash -c "$hint_cmd") >"${log}.hintup" 2>&1 || fail "the printed command failed: ${hint_cmd}" "${log}.hintup"
+  check "1.7.0 healthy after the printed command" wait_healthy "$P" 300
   check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
   check_eq ".env restored: adapter profiles back" \
     "$(env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -xE 'voiso|mailgun' | sort | tr '\n' ' ')" "mailgun voiso "
