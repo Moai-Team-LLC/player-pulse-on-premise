@@ -52,7 +52,11 @@ jobs:
                "DB_MONITOR_PASSWORD": ["postgres_exporter"], "GRAFANA_ADMIN_PASSWORD": ["grafana"],
                "ALERT_SMTP_PASSWORD": ["grafana"], "SMTP_PASSWORD": ["api", "worker", "grafana"],
                "BOOTSTRAP_SUPER_ADMIN_PASSWORD": ["migrate"], "SIGNING_KEY": ["api"], "MAIL_SIGNING_KEY": ["api"],
-               "DB_ADMIN_USER": [], "PGPASSWORD": []} as $owners
+               "DB_ADMIN_USER": [], "PGPASSWORD": [],
+               "PII_MASTER_KEY": $app_roles, "ADAPTER_CREDENTIALS_MASTER_KEY": $app_roles, "LICENSE_KEY": $app_roles,
+               "DB_APP_PASSWORD": $app_roles, "REDIS_PASSWORD": ($app_roles + ["valkey"]),
+               "S3_SECRET_KEY": ["api", "webhooks", "worker", "import", "whatsapp"],
+               "MAILGUN_API_KEY": ["api", "worker"]} as $owners
             | (.services | keys) as $services
             | ($app_roles[] | select(among($services) | not) | "\(.): app role missing from the compose file"),
               (.services | to_entries[] | .key as $s | .value as $v | ($v | tostring) as $text
