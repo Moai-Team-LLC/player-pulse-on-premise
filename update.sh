@@ -699,10 +699,27 @@ step_1_8_0_docker_root() {
   say "Set DOCKER_ROOT_DIR=${root} in .env (Docker's data directory, where Fluent Bit reads the container logs)."
 }
 
+# Added in 1.8.0, phase pre: 1.7's install.sh wrote DB_MAX_CONNS=10, one pool size for every service. 1.8 sizes
+# the pool per role (api 10, connector 5, webhooks 4, ...) and the connection budget in the docs assumes those, so
+# the 1.7 default is dropped. Another value was set by the admin on purpose and stays (it still overrides every
+# role); only a 1.7 install is touched, so a deliberate 10 on a 1.8 install survives later updates.
+step_1_8_0_db_max_conns() {
+  local installed tmp
+  installed="$(installed_version)"
+  [ -n "$installed" ] && version_lt "$installed" "1.8.0" || return 0
+  [ "$(env_value DB_MAX_CONNS)" = "10" ] || return 0
+  tmp="$(mktemp ./.env.XXXXXX)"
+  grep -v '^DB_MAX_CONNS=' .env > "$tmp" || true
+  chmod 600 "$tmp"
+  mv "$tmp" .env
+  say "Removed DB_MAX_CONNS=10 from .env (the 1.7 default): each service now has its own pool size, see the connection table in the setup guide."
+}
+
 run_pre_env_steps() {
   step_1_8_0_webhooks_port
   step_1_8_0_alert_from
   step_1_8_0_docker_root
+  step_1_8_0_db_max_conns
 }
 
 run_switch_steps() {

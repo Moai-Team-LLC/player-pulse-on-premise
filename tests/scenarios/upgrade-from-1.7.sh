@@ -45,6 +45,9 @@ assert_upgraded() {
   # W28: DOCKER_ROOT_DIR comes from docker, not from .env.example's default
   check_eq "DOCKER_ROOT_DIR = docker's data directory" "$(env_value DOCKER_ROOT_DIR "${DIR}/.env")" "$(docker info -f '{{.DockerRootDir}}')"
   check "the output says DOCKER_ROOT_DIR was set" grep -q '^ *Set DOCKER_ROOT_DIR=' "$UPD_LOG"
+  # W29: 1.7's DB_MAX_CONNS=10 is dropped (the fixture .env has it), the old .env keeps it
+  check "DB_MAX_CONNS=10 was removed from .env" bash -c "! grep -q '^DB_MAX_CONNS=' '${DIR}/.env'"
+  check ".env.pre-${TEST_VERSION} still has DB_MAX_CONNS" grep -q '^DB_MAX_CONNS=10$' "${DIR}/.env.pre-${TEST_VERSION}"
   check "no stale-copy box after a copy confirmed in this run" test ! -e "${DIR}/.update/env-copy-stale"
   if [ "$own" = own-snapshot ]; then
     check_eq ".update_log: restore (--own-snapshot skips the dump)" "$restore" "own-snapshot"

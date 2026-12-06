@@ -256,7 +256,9 @@ Keep the total **below your database's connection limit**, with room left
 for your own admin sessions. Managed plans often have small limits: check
 yours. `DB_MAX_CONNS` in `.env` overrides the pool size of **every** service
 at once; set it only to lower the total, then run
-`docker compose -f docker-compose.on-premise.yml up -d`. The bundled database
+`docker compose -f docker-compose.on-premise.yml up -d`. Version 1.7 wrote
+`DB_MAX_CONNS=10` into `.env`; the 1.8.0 update removes that line so the
+defaults above apply (any other value you set stays). The bundled database
 allows `PG_MAX_CONNECTIONS` connections (150 by default).
 
 ---
