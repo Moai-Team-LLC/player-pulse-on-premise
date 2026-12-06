@@ -340,7 +340,8 @@ for arg in "$@"; do
       exit 0
       ;;
     *)
-      echo "Unknown argument: $arg" >&2
+      # the flag name only: a mistyped secret flag (--smtp-pasword=<secret>) must not print its value
+      echo "Unknown argument: ${arg%%=*}" >&2
       echo "Nothing was changed. See ./install.sh --help (adapters need no flags since 1.8.0: they all run in the app)." >&2
       exit 1
       ;;
