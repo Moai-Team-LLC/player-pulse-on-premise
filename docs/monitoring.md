@@ -162,6 +162,22 @@ what to do in its description.
 | `PanicLogged`     | critical | a service recovered from a crash (panic) in the last 5 minutes                 |
 | `Watchdog`        | —        | always: the watchdog ping (above)                                              |
 
+### Silencing alerts for a stopped update
+
+A stopped update ([Live and stopped updates](setup-guide.md#live-and-stopped-updates))
+stops the app services on purpose, so `ProcessDown` fires for each of them and
+sends one critical email per service. To avoid the noise, silence it before
+you start `update.sh`:
+
+1. In Grafana, open **Alerting → Silences → Add silence**.
+2. Set the duration to your update window plus about 15 minutes.
+3. Add the matcher `alertname` `=` `ProcessDown` and save.
+
+The silence ends by itself. Silence only `ProcessDown`: `RestartLoop`,
+`DatabaseDown` and the others still tell you if something else goes wrong
+during the window. If the update fails and you stay stopped past the window,
+the alert comes back, which is what you want.
+
 ## Dashboards
 
 In Grafana, folder **Player Pulse**:
