@@ -110,15 +110,49 @@ for role in pp_owner pp_app pp_whatsapp pp_monitor; do
   check_eq "${role} has a SCRAM-SHA-256 verifier" "$(db_sql "$DIR" "SELECT left(rolpassword, 14) FROM pg_authid WHERE rolname = '${role}'")" 'SCRAM-SHA-256$'
 done
 check_eq "pp_monitor is a member of pg_monitor" "$(db_sql "$DIR" "SELECT pg_has_role('pp_monitor', 'pg_monitor', 'MEMBER')")" "t"
-check "apply-roles.sh again is a no-op that succeeds" bash -c "cd '$DIR' && ./postgres/apply-roles.sh docker-compose.on-premise.yml"
+roles_sql="SELECT string_agg(rolname || ':' || rolcanlogin::text || ':' || rolsuper::text, ',' ORDER BY rolname) FROM pg_roles WHERE rolname LIKE 'pp\_%'"
+roles_before="$(db_sql "$DIR" "$roles_sql")"
+monitor_oid_before="$(db_sql "$DIR" "SELECT oid FROM pg_roles WHERE rolname = 'pp_monitor'")"
+# A second run stores a new random salt, so rolpassword itself changes (03 §9 impl note); "passwords unchanged"
+# means the same .env passwords still log in, and the roles are the same ones.
+apply_log="${PP_TEST_WORK}/${P}.apply-roles-2.log"
+check "apply-roles.sh again succeeds" run_logged "$apply_log" bash -c "cd '$DIR' && ./postgres/apply-roles.sh docker-compose.on-premise.yml"
+check_eq "roles after the second apply-roles.sh" "$(db_sql "$DIR" "$roles_sql")" "$roles_before"
+check_eq "pp_monitor kept its oid (not dropped and recreated)" "$(db_sql "$DIR" "SELECT oid FROM pg_roles WHERE rolname = 'pp_monitor'")" "$monitor_oid_before"
+check_eq "pp_monitor is still a member of pg_monitor" "$(db_sql "$DIR" "SELECT pg_has_role('pp_monitor', 'pg_monitor', 'MEMBER')")" "t"
+for pair in pp_owner:DB_OWNER_PASSWORD pp_app:DB_APP_PASSWORD pp_whatsapp:DB_WHATSAPP_PASSWORD pp_monitor:DB_MONITOR_PASSWORD; do
+  check_eq "${pair%%:*} still has a SCRAM-SHA-256 verifier" "$(db_sql "$DIR" "SELECT left(rolpassword, 14) FROM pg_authid WHERE rolname = '${pair%%:*}'")" 'SCRAM-SHA-256$'
+  check "${pair%%:*} logs in with ${pair#*:} from .env after the second run" db_role_login "$DIR" "${pair%%:*}" "${pair#*:}"
+done
 pp_compose "$DIR" logs --no-color >"${PP_TEST_WORK}/${P}.compose.log" 2>&1 || true
 for key in DB_OWNER_PASSWORD DB_APP_PASSWORD DB_WHATSAPP_PASSWORD DB_MONITOR_PASSWORD; do
   value="$(env_value "$key" "${DIR}/.env")"
-  if grep -qF -- "$value" "$INSTALL_LOG" "${PP_TEST_WORK}/${P}.compose.log"; then
-    fail "${key}'s value appears in the install output or docker compose logs"
+  if grep -qF -- "$value" "$INSTALL_LOG" "$apply_log" "${PP_TEST_WORK}/${P}.compose.log"; then
+    fail "${key}'s value appears in the install output, the second apply-roles.sh output or docker compose logs"
   fi
 done
-say "ok  no role password in the install output or docker compose logs"
+say "ok  no role password in the install output, the second apply-roles.sh output or docker compose logs"
+
+step "--resume with an 11-character BOOTSTRAP_SUPER_ADMIN_PASSWORD stops before any step, naming the rule and not the value"
+env_backup="${PP_TEST_WORK}/${P}.env.backup"
+short_password="pp-short-11" # 11 characters
+cp -p "${DIR}/.env" "$env_backup"
+{ grep -v '^BOOTSTRAP_SUPER_ADMIN_PASSWORD=' "$env_backup" || true; printf 'BOOTSTRAP_SUPER_ADMIN_PASSWORD=%s\n' "$short_password"; } >"${DIR}/.env"
+resume_log="${PP_TEST_WORK}/${P}.resume.log"
+if (cd "$DIR" && ./install.sh --resume --non-interactive --env-copied </dev/null) >"$resume_log" 2>&1; then
+  cp -p "$env_backup" "${DIR}/.env"
+  fail "install.sh --resume accepted an 11-character BOOTSTRAP_SUPER_ADMIN_PASSWORD" "$resume_log"
+fi
+cp -p "$env_backup" "${DIR}/.env"
+check "the message names the rule (12 characters to 72 bytes)" grep -q '12 characters to 72 bytes' "$resume_log"
+check "the message names the key" grep -q 'BOOTSTRAP_SUPER_ADMIN_PASSWORD' "$resume_log"
+if grep -qF -- "$short_password" "$resume_log"; then
+  fail "--resume printed the BOOTSTRAP_SUPER_ADMIN_PASSWORD value" "$resume_log"
+fi
+say "ok  the output has the rule and no password value"
+check "it stopped before any step (no preflight output)" bash -c "! grep -qiE 'preflight|Pulling|docker load|Installation complete' '$resume_log'"
+check "the install is still healthy after the refused --resume" wait_healthy "$P" 60
+rm -f "$env_backup" "$resume_log"
 
 step "no container restarted or OOM-killed, the monitoring ones included (W21)"
 assert_no_restarts "$P"

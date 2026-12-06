@@ -96,6 +96,27 @@ if docker logs "$gid" 2>&1 | grep -qi 'grafana\.com'; then
 fi
 say "ok  grafana's log has no grafana.com request"
 
+# assert_grafana_env <description> <project> <KEY=value>...: the grafana container of <project> runs with every
+# KEY=value. A failure names the key only: GF_SMTP_PASSWORD's value never reaches the output.
+assert_grafana_env() {
+  local what="$1" project="$2" id env kv
+  shift 2
+  id="$(container_of "$project" grafana)"
+  [ -n "$id" ] || fail "${what}: no grafana container in ${project}"
+  env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id")"
+  for kv in "$@"; do
+    grep -qxF -- "$kv" <<<"$env" || fail "${what}: grafana runs without ${kv%%=*} set as expected"
+  done
+  say "ok  ${what}"
+}
+
+step "alert email: MAIL_PROVIDER=smtp reuses SMTP_* (GF_SMTP_*)"
+check_eq "ALERT_SMTP_ENABLED in .env" "$(env_value ALERT_SMTP_ENABLED "${DIR}/.env")" "true"
+check_eq "ALERT_SMTP_HOST in .env stays empty (SMTP_* are reused)" "$(env_value ALERT_SMTP_HOST "${DIR}/.env")" ""
+assert_grafana_env "grafana's GF_SMTP_* come from SMTP_*" "$P" \
+  "GF_SMTP_ENABLED=true" "GF_SMTP_HOST=${GW}:1" "GF_SMTP_USER=pp-test" \
+  "GF_SMTP_FROM_ADDRESS=noreply@${CRM_HOST}" "GF_SMTP_PASSWORD=$(env_value SMTP_PASSWORD "$INSTALL_SECRETS")"
+
 step "ProcessDown fires within 3 minutes of stopping worker"
 check "stop worker" pp_compose "$DIR" stop worker
 t0="$SECONDS"
@@ -112,5 +133,42 @@ check "ProcessDown fired within 180 s (took ${took} s)" test "$took" -le 180
 check "grafana not OOM-killed" test "$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' "$gid")" = "false 0"
 # every container (victoriametrics, victorialogs, fluentbit and the exporters have no healthcheck): W21
 assert_no_restarts "$P"
+
+# Two more installs, with MAIL_PROVIDER=mailgun (the app only needs the key's presence to start; nothing is
+# sent). The first project goes away first: the next installs use the same host ports. Settings only, no delivery.
+MAILGUN_FLAGS=(--mail-provider=mailgun --mailgun-domain=mg.pp-test.invalid --mailgun-region=us)
+MAILGUN_SECRETS="MAILGUN_API_KEY=key-pp-test-unreachable"
+
+step "alert email: MAIL_PROVIDER=mailgun with --alert-smtp=skip turns Grafana's SMTP off"
+cleanup_project "$P"
+new_project monitoring-mg-skip
+start_s3
+INSTALL_EXTRA_SECRETS="$MAILGUN_SECRETS" fresh_install live yes "${MAILGUN_FLAGS[@]}" --alert-smtp=skip
+check_eq "ALERT_SMTP_ENABLED in .env" "$(env_value ALERT_SMTP_ENABLED "${DIR}/.env")" "false"
+for key in ALERT_SMTP_HOST ALERT_SMTP_PORT ALERT_SMTP_USER ALERT_SMTP_PASSWORD; do
+  check_eq "${key} in .env is empty" "$(env_value "$key" "${DIR}/.env")" ""
+done
+assert_grafana_env "GF_SMTP_ENABLED=false" "$P" "GF_SMTP_ENABLED=false"
+check "the summary warns that email alerts are off" grep -q 'email alerts are off' "$INSTALL_LOG"
+
+step "alert email: MAIL_PROVIDER=mailgun with --alert-smtp-* set feeds Grafana's SMTP from them"
+cleanup_project "$P"
+new_project monitoring-mg-smtp
+start_s3
+alert_password="pp-test-alert-smtp-pw"
+INSTALL_EXTRA_SECRETS="${MAILGUN_SECRETS}"$'\n'"ALERT_SMTP_PASSWORD=${alert_password}" \
+  fresh_install live yes "${MAILGUN_FLAGS[@]}" \
+  --alert-smtp-host=smtp.mg.pp-test.invalid --alert-smtp-port=2525 --alert-smtp-user=postmaster@mg.pp-test.invalid
+check_eq "ALERT_SMTP_ENABLED in .env" "$(env_value ALERT_SMTP_ENABLED "${DIR}/.env")" "true"
+check_eq "ALERT_SMTP_HOST in .env" "$(env_value ALERT_SMTP_HOST "${DIR}/.env")" "smtp.mg.pp-test.invalid"
+check_eq "ALERT_SMTP_PORT in .env" "$(env_value ALERT_SMTP_PORT "${DIR}/.env")" "2525"
+check_eq "--alert-smtp-password reached .env through --secrets-file" "$(env_value ALERT_SMTP_PASSWORD "${DIR}/.env")" "$alert_password"
+assert_grafana_env "grafana's GF_SMTP_* come from ALERT_SMTP_*" "$P" \
+  "GF_SMTP_ENABLED=true" "GF_SMTP_HOST=smtp.mg.pp-test.invalid:2525" "GF_SMTP_USER=postmaster@mg.pp-test.invalid" \
+  "GF_SMTP_PASSWORD=${alert_password}"
+if grep -qF -- "$alert_password" "$INSTALL_LOG"; then
+  fail "the alert SMTP password appears in the install output"
+fi
+say "ok  the alert SMTP password is not in the install output"
 
 scenario_end
