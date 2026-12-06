@@ -131,4 +131,31 @@ check_eq "the database stays dirty at the bad migration" "$(db_version "$DIR")" 
 db_sql "$DIR" "UPDATE schema_migrations SET version = ${MIGRATION_TOP}, dirty = false" >/dev/null
 check_eq "migrate version reset" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
+step "a second update.sh while one holds the lock is refused, and changes nothing (W11)"
+(cd "$DIR" && exec flock .update/lock sleep 31) &
+sleep 2
+log="${PP_TEST_WORK}/${P}.lock.log"
+if run_update "$DIR" "$log" 1.8.1-badmig --offline "$(bundle_path badmig)" --yes; then
+  fail "a second update.sh ran while the lock was held" "$log"
+fi
+check "the message says another update.sh is running" grep -q 'Another update.sh is already running' "$log"
+check "the second run left no stage" test ! -e "${DIR}/.update/1.8.1-badmig"
+pkill -f 'sleep 31' || true
+wait || true
+assert_serving
+
+step "a running migrate container of the project is refused (W11)"
+pg_tag="$(awk '$1 == "postgres" { print $3 }' "${REPO_DIR}/third-party.lock")"
+docker run -d --rm --name "${P}-fake-migrate" --label "pp-test.project=${P}" \
+  --label "com.docker.compose.project=${P}" --label "com.docker.compose.service=migrate" --label "com.docker.compose.oneoff=True" \
+  --entrypoint sleep "${IMAGE_PREFIX}/third-party/postgres:${pg_tag}" 120 >/dev/null
+log="${PP_TEST_WORK}/${P}.running-migrate.log"
+if run_update "$DIR" "$log" 1.8.1-badmig --offline "$(bundle_path badmig)" --yes; then
+  fail "update.sh ran while a migrate container was running" "$log"
+fi
+docker rm -f "${P}-fake-migrate" >/dev/null
+check "the message says a migration is still running" grep -q 'migration of this install is still running' "$log"
+check "the refused run left no stage" test ! -e "${DIR}/.update/1.8.1-badmig"
+check_eq "migrate version unchanged" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+
 scenario_end

@@ -1112,6 +1112,34 @@ clean_images() {
   done
 }
 
+# ── One run at a time ───────────────────────────────────────────────────────────────────────────────────────
+
+# An exclusive lock on .update/lock for the whole run (update and --rollback). A second run during a long
+# migrate would delete the first run's stage, read the migration in progress as a failure and print the restore
+# steps. A hand-off from another update.sh of this kind inherits the lock (PP_UPDATE_LOCKED, file descriptor 9).
+acquire_run_lock() {
+  [ "${PP_UPDATE_LOCKED:-}" != 1 ] || return 0
+  if ! command -v flock > /dev/null 2>&1; then
+    err "Warning: flock isn't installed, so nothing stops a second update.sh from running at the same time."
+    return 0
+  fi
+  exec 9> "${UPDATE_DIR}/lock"
+  if ! flock -n 9; then
+    die "Another update.sh is already running in ${PWD} (it holds ${UPDATE_DIR}/lock). Nothing was changed." \
+      "Wait for it to finish; its output is in the terminal it was started in."
+  fi
+  export PP_UPDATE_LOCKED=1
+}
+
+# A migrate container of this project that is still running (an update whose terminal was lost) is a migration
+# in progress, not a failed one: refuse before anything reads the dirty mark or deletes the stage.
+refuse_while_migrating() {
+  local ids
+  ids="$(docker ps -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=migrate" 2>/dev/null || true)"
+  [ -z "$ids" ] || die "A database migration of this install is still running (container ${ids%%$'\n'*}). Nothing was changed." \
+    "Let it finish (docker logs -f ${ids%%$'\n'*}), then re-run the same command."
+}
+
 # ── Update ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 # Prints the stopped-mode impact line for a role.
@@ -1773,10 +1801,13 @@ main() {
   fi
   mkdir -p "$UPDATE_DIR"
   chmod 700 "$UPDATE_DIR"
+  acquire_run_lock
   trap 'rm -f "$ROLES_COMPOSE_FILE"' EXIT
   # an unexpected failure (set -e) or Ctrl-C / a dropped SSH session says what it left behind and what to run
   trap 'on_error $LINENO' ERR
   trap on_signal INT TERM HUP
+
+  refuse_while_migrating
 
   if [ "$MODE" = "rollback" ]; then
     rollback
