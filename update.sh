@@ -1683,7 +1683,7 @@ update() {
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out live_part=false
   local db_text="The database was not changed."
   local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out state
-  local doctor_rc answer
+  local doctor_rc doctor_areas answer
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1919,7 +1919,13 @@ update() {
   if [ -z "$plan_mode" ]; then
     say "Checking the settings and services with ${VERSION} (player-pulse doctor)..."
     doctor_rc=0
-    run_doctor compose_staged CFG,DB,KV,S3,TIME,LIC,KEY,NET || doctor_rc=$?
+    doctor_areas="CFG,DB,KV,S3,TIME,LIC,KEY,NET"
+    # An update from 1.7 runs the bundled Redis, not Valkey: the new image's cache check has nothing to reach until
+    # the switch starts Valkey (verify checks it after the start).
+    if profile_active bundled-redis && [ -z "$(compose_cur ps -q valkey 2>/dev/null || true)" ]; then
+      doctor_areas="CFG,DB,S3,TIME,LIC,KEY,NET"
+    fi
+    run_doctor compose_staged "$doctor_areas" || doctor_rc=$?
     case "$doctor_rc" in
       0) ;;
       3)
