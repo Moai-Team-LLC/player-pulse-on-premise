@@ -7,7 +7,8 @@
 #      fenced code blocks that are byte-identical, block by block
 #   3. every relative link in docs/*.md, README.md and CHANGELOG.md points to a file that exists and, for a .md
 #      target, to a heading that exists (GitHub's anchor rules)
-#   4. every --flag a doc shows next to install.sh, update.sh, preflight.sh or render-nginx.sh is in that script
+#   4. every --flag a doc shows next to install.sh, update.sh, restore.sh, preflight.sh or render-nginx.sh is in
+#      that script
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -120,9 +121,12 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
   }
 
   # 4. flags next to a script name; a command may continue on the next line after a trailing backslash
-  my @scripts = ("install.sh", "update.sh", "preflight.sh", "proxy/render-nginx.sh");
-  my %script_text;
-  for my $s (@scripts) { $script_text{$s} = join("\n", read_lines($s)); }
+  my @scripts = ("install.sh", "update.sh", "restore.sh", "preflight.sh", "proxy/render-nginx.sh");
+  my (%script_text, %script_lines);
+  for my $s (@scripts) {
+    $script_text{$s} = join("\n", read_lines($s));
+    for my $l (read_lines($s)) { (my $t = $l) =~ s/^\s+|\s+$//g; $script_lines{$s}{$t} = 1; }
+  }
   my $flags = 0;
   for my $f (glob("docs/*.md"), "README.md") {
     my @logical;
@@ -135,6 +139,11 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
     for my $line (@logical) {
       my @named = grep { (my $base = $_) =~ s{.*/}{}; $line =~ /(?<![\w.-])\Q$base\E(?![\w-])/ } @scripts;
       next if !@named;
+      # a doc line equal to a whole line of another script (its --help text) is that script speaking, not a
+      # command: install.sh prints "./restore.sh --dump <file>, not --resume"
+      (my $trimmed = $line) =~ s/^\s+|\s+$//g;
+      my %is_named = map { $_ => 1 } @named;
+      next if length($trimmed) >= 20 && grep { !$is_named{$_} && $script_lines{$_}{$trimmed} } @scripts;
       while ($line =~ /(?<![\w-])(--[a-z][a-z0-9-]*)/g) {
         my $flag = $1;
         $flags++;
