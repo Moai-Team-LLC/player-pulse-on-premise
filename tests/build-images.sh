@@ -13,7 +13,7 @@
 #      (database/migrations/manifest.go, read by `player-pulse migrate status`), so each declaration is its own
 #      build of a copy of the source with extra migrations (extra1 = the highest migration + 1, extra2 = + 2):
 #        1.8.1-live        extra1 valid, SingleTx                          (a live update that migrates)
-#        1.8.1-livepart    extra1 valid SingleTx; extra2 valid SingleTx + stop (the live part, then the stop)
+#        1.8.1-livepart    extra1 valid SingleTx, sleeps 4 s; extra2 valid SingleTx + stop (the live part, then the stop)
 #        1.8.1-brokenstop  extra1 valid, SingleTx + stop; healthcheck always fails
 #        1.8.1-managed     the same base, healthy (the managed-database update)
 #        1.8.1-badmig      extra1 invalid SQL, SingleTx                    (the binary marks it clean)
@@ -126,8 +126,11 @@ add_migration() { # <src dir> <number> <up sql> <down sql>
   printf '%s\n' "$3" >"$1/database/migrations/$2_pp_test_marker_$2.up.sql"
   printf '%s\n' "$4" >"$1/database/migrations/$2_pp_test_marker_$2.down.sql"
 }
-add_valid_migration() { # <src dir> <number>: creates a marker table; its down step drops it
-  add_migration "$1" "$2" "CREATE TABLE pp_test_marker_$2 (id int);" "DROP TABLE IF EXISTS pp_test_marker_$2;"
+add_valid_migration() { # <src dir> <number> [sleep s]: creates a marker table; its down step drops it
+  local up="CREATE TABLE pp_test_marker_$2 (id int);"
+  # The sleep keeps the migration running long enough for the harness's watcher to see it (one poll can take ~1 s)
+  [ -z "${3:-}" ] || up="SELECT pg_sleep($3); ${up}"
+  add_migration "$1" "$2" "$up" "DROP TABLE IF EXISTS pp_test_marker_$2;"
 }
 add_bad_migration() { # <src dir> <number>: invalid SQL, so `migrate up` fails on it
   add_migration "$1" "$2" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
@@ -370,9 +373,10 @@ add_valid_migration "$s" "$EXTRA1"
 manifest_add "$s" SingleTx "$EXTRA1"
 backend_build "$s" "${BACKEND_REPO}:1.8.1-live" "1.8.1-live" "$LICENSE_PUBLIC_KEY"
 
-# 1.8.1-livepart: extra1 runs in the live part (below the stop migration), extra2 with the app stopped
+# 1.8.1-livepart: extra1 runs in the live part (below the stop migration), extra2 with the app stopped.
+# extra1 sleeps 4 s, so the live part always lasts several polls of run_update_watched (migrate-failure asserts it)
 s="$(variant_source livepart)"
-add_valid_migration "$s" "$EXTRA1"
+add_valid_migration "$s" "$EXTRA1" 4
 manifest_add "$s" SingleTx "$EXTRA1"
 add_valid_migration "$s" "$EXTRA2"
 manifest_add "$s" SingleTx "$EXTRA2"
