@@ -57,14 +57,16 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md) and the
 | ------------------------------- | ------------------------------------------------------------------------------ |
 | `docker-compose.on-premise.yml` | The services and the image versions of this bundle                             |
 | `.env.example`                  | Every setting, with comments; `install.sh` writes your `.env` from it          |
-| `release.env`                   | The release manifest `update.sh` reads (versions it updates from, stopped migrations) |
+| `release.env`                   | The release manifest `update.sh` reads (the versions it updates from)          |
 | `install.sh`                    | First-time setup: writes `.env`, creates the database roles, migrates, starts  |
 | `update.sh`                     | Moves an installation to another bundle version, or one step back              |
+| `restore.sh`                    | Brings an installation back to a restore point: a dump of the bundled database, or your provider's point-in-time recovery |
 | `preflight.sh`                  | Read-only server checks, also run by `install.sh`                              |
 | `postgres/`                     | Database roles and access rules, applied by the scripts above                  |
+| `backup/`                       | The two loop scripts of the nightly backup of the bundled database (dump and upload) |
 | `proxy/`                        | The nginx config for the three hostnames (`render-nginx.sh`), Caddy and Traefik examples |
 | `monitoring/`                   | The monitoring profile: scrape config, Fluent Bit, Grafana dashboards and alert rules |
-| `docs/`                         | [Setup guide](docs/setup-guide.md), [sizing](docs/sizing.md), [pilot checklist](docs/pilot-checklist.md), [backups and restore](docs/backups.md), [monitoring](docs/monitoring.md), [distribution](docs/distribution.md). In Russian: [setup guide](docs/setup-guide.ru.md), [sizing](docs/sizing.ru.md), [pilot checklist](docs/pilot-checklist.ru.md), [backups and restore](docs/backups.ru.md), [monitoring](docs/monitoring.ru.md), [distribution](docs/distribution.ru.md) |
+| `docs/`                         | [Setup guide](docs/setup-guide.md), [sizing](docs/sizing.md), [pilot checklist](docs/pilot-checklist.md), [backups and restore](docs/backups.md), [monitoring](docs/monitoring.md), [distribution](docs/distribution.md), [check codes](docs/checks.md), [sample data for staging](docs/sample-data.md). In Russian: [setup guide](docs/setup-guide.ru.md), [sizing](docs/sizing.ru.md), [pilot checklist](docs/pilot-checklist.ru.md), [backups and restore](docs/backups.ru.md), [monitoring](docs/monitoring.ru.md), [distribution](docs/distribution.ru.md), [check codes](docs/checks.ru.md), [sample data for staging](docs/sample-data.ru.md) |
 | `THIRD_PARTY.md`                | The open-source images the bundle runs, their licences and sources             |
 | `third-party.lock`              | The exact digests of those images                                              |
 | `CHANGELOG.md`                  | What changed in each version, with the upgrade notes                           |

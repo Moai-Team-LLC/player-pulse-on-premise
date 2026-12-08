@@ -26,13 +26,15 @@ one image that runs in several roles:
 | `api`        | Main CRM backend, used by the CRM and the super admin panel                                                      |
 | `connector`  | The Connector API your game platform pushes player data into                                                     |
 | `webhooks`   | Receives provider webhooks (email delivery, SMS, calls, chats) for every integration                             |
-| `worker`     | Background jobs: outgoing email, SMS and events                                                                  |
+| `worker`     | Background jobs: outgoing email, SMS and events, bonus grants, campaigns, periodic jobs                          |
 | `import`     | Player and lead imports from CSV / Excel files                                                                   |
 | `whatsapp`   | WhatsApp chats with players and leads                                                                            |
 | `migrate`    | Database migrations. It doesn't run all the time: `install.sh` and `update.sh` run it as a step of their own      |
+| `tools`      | The checks and one-off commands (`player-pulse doctor`, `verify`, `restore`, `sample-data`). Like `migrate`, it runs only when called (profile `tools`) |
 | `frontend`   | The CRM web interface your team uses                                                                             |
 | `superadmin` | The super admin panel: tenants, projects, users                                                                  |
 | `postgres`   | Bundled database (profile `bundled-db`): for pilots and evaluation; production uses an external Postgres          |
+| `backup`, `backup_upload` | Bundled database only: the nightly dump into your S3 bucket (`BACKUP_NIGHTLY`, `BACKUP_TIME_UTC`; see [Backups and restore](backups.md#nightly-backup)) |
 | `valkey`     | Bundled cache (profile `bundled-redis`): rate limits and caches, fine for production                             |
 | monitoring   | Optional (profile `monitoring`, on by default): metrics, logs, Grafana and alerts; see [Monitoring](monitoring.md) |
 
@@ -244,13 +246,13 @@ Every app service keeps its own pool of database connections. The defaults:
 | `api`       |    10 |
 | `connector` |     5 |
 | `webhooks`  |     4 |
-| `worker`    |    10 |
+| `worker`    |    20 |
 | `import`    |     6 |
-| `whatsapp`  |     5, plus up to 10 for its session store (`WHATSAPP_DB_MAX_CONNS`) |
+| `whatsapp`  |    10, plus up to 10 for its session store (`WHATSAPP_DB_MAX_CONNS`) |
 
-`migrate` connects briefly during an install or an update, and the
-monitoring profile's `postgres_exporter` holds a few connections as
-`pp_monitor`.
+`migrate` and `tools` connect briefly during an install, an update or a
+check, `backup_upload` once a night, and the monitoring profile's
+`postgres_exporter` holds a few connections as `pp_monitor`.
 
 Keep the total **below your database's connection limit**, with room left
 for your own admin sessions. Managed plans often have small limits: check
@@ -260,6 +262,42 @@ at once; set it only to lower the total, then run
 `DB_MAX_CONNS=10` into `.env`; the 1.8.0 update removes that line so the
 defaults above apply (any other value you set stays). The bundled database
 allows `PG_MAX_CONNECTIONS` connections (150 by default).
+
+#### Background jobs
+
+`worker` runs the CRM's background jobs from queues in the database: sends,
+calls, bonus grants, campaigns and periodic jobs. `whatsapp` runs the
+WhatsApp queues. The defaults fit size S and M; change them only when the
+dashboard **App: Jobs and queues** shows jobs waiting while the database has
+room ([Monitoring](monitoring.md#background-jobs)). The keys are commented
+out in `.env`, with their defaults:
+
+| Key                              | Default | What it sets                                                           |
+| -------------------------------- | ------: | ---------------------------------------------------------------------- |
+| `RIVER_INTERACTIVE_WORKERS`      |      20 | jobs at once that users start: sends, calls                            |
+| `RIVER_GRANT_WORKERS`            |      20 | bonus grants at once                                                   |
+| `RIVER_BULK_WORKERS`             |      10 | campaign and batch jobs at once                                        |
+| `RIVER_MAINTENANCE_WORKERS`      |      12 | maintenance jobs at once                                               |
+| `RIVER_SWEEP_WORKERS`            |       4 | periodic jobs at once                                                  |
+| `RIVER_WHATSAPP_CONTROL_WORKERS` |       5 | WhatsApp session jobs at once (`whatsapp`)                             |
+| `RIVER_WHATSAPP_MESSAGE_WORKERS` |      32 | WhatsApp messages at once (`whatsapp`)                                 |
+| `RIVER_COMPLETED_RETENTION`      |    336h | how long finished jobs are kept (14 days)                              |
+| `RIVER_FAILED_RETENTION`         |   2160h | how long failed or cancelled jobs are kept (90 days)                   |
+| `RIVER_POLL_ONLY`                |   false | `true` only behind PgBouncer in transaction mode (below)               |
+
+More jobs at once need more database connections: raise `DB_MAX_CONNS` only
+within the connection budget above. To apply a change, uncomment the line,
+set the value, and run `docker compose -f docker-compose.on-premise.yml up -d`.
+
+`RIVER_POLL_ONLY=true` is for a database reached through PgBouncer in
+transaction mode, which doesn't pass the notifications that start a job at
+once: jobs then start by polling, about a second later. The CRM's own
+connections still need a direct or session-mode connection (see "Database
+connections" in the support matrix above).
+
+**Provider send limits are not in `.env`.** Each integration has its own
+rate limit per second, set in the CRM on the integration's settings
+(project settings). Set it to what your provider allows.
 
 ---
 
@@ -361,7 +399,7 @@ You'll be asked for:
 | Domain for the main CRM                                                  | e.g. `crm.yourcompany.com`                                                                                     |
 | Domain for integrations                                                  | e.g. `int.yourcompany.com`: the Connector API and provider webhooks                                            |
 | Domain for the super admin panel                                         | e.g. `admin.yourcompany.com`: also serves Grafana                                                              |
-| License key                                                              | Provided at contract signing (input is hidden)                                                                 |
+| License key                                                              | Provided at contract signing (input is hidden). Read on the first start, then kept in the database: renew it later in the super admin panel (section 9, "Licence") |
 | Mail provider                                                            | `mailgun` or `smtp`                                                                                            |
 | _(if mailgun)_ Mailgun domain, API key, region                           | From your Mailgun dashboard: region is `us` or `eu`                                                            |
 | _(if smtp)_ SMTP host, port, username, password                          | From your mail provider                                                                                        |
@@ -419,20 +457,33 @@ collide.
 4. Pulls the Docker images (or loads them from the offline bundle)
 5. Sets up the database roles (see "Database access" in section 7). On an
    external database, this is where it asks for the admin user's password
-6. Runs the database migrations, as a step of their own, and creates the
+6. Runs the checks (`player-pulse doctor`) on the settings, the database,
+   Valkey, the storage and the keys, before any migration. A problem stops
+   the install here. Warnings are expected on a new database (no schema yet,
+   no keys stored yet) and it goes on
+7. Runs the database migrations, as a step of their own, and creates the
    super admin
-7. Sets `TRUSTED_PROXIES` for you (section 6), then starts every service and
+8. Sets `TRUSTED_PROXIES` for you (section 6), then starts every service and
    waits until every service reports healthy (up to 5 minutes)
-8. Moves the initial super admin password out of `.env` into the file
-   `initial-admin-password`, readable only by you (section 5)
-9. Asks you to **copy `.env` off this server** and to type `copied` once
-   it's done (section 5)
-10. Records the bundle version in `.bundle_version`, and prints your login,
-    the ports and the next steps
+9. Checks that every service reports in on this version (`player-pulse
+   verify`), and runs the doctor once more on every area: the summary says
+   whether it passed
+10. Moves the initial super admin password out of `.env` into the file
+    `initial-admin-password`, readable only by you (section 5)
+11. Asks you to **copy `.env` off this server** and to type `copied` once
+    it's done (section 5)
+12. Records the bundle version in `.bundle_version`, and prints your login,
+    the ports, the nightly backup (bundled database) and the next steps
 
 If it fails partway through, **don't re-run it from scratch**: your secrets
 are already generated and saved. Run `./install.sh --resume` instead, which
 picks up where it left off without regenerating anything.
+
+The checks print one line per check with a code, such as `PP-DB-003`: what
+each code means and what to do is in [Check codes](checks.md). When a check
+gives a warning where the installer can ask (a dead-server install, below),
+it shows the report and asks "Continue? [Y/n]": the warnings don't stop the
+CRM from working, but read them first. `--non-interactive` goes on.
 
 ### Flags
 
@@ -514,9 +565,15 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 
   --offline=<file>               Install from the offline bundle (player-pulse-<version>-offline.tar):
                                  its images are loaded instead of pulled
-  --existing-env=<path>          Dead server: set up this new server from the saved .env of an
-                                 install whose database is an external Postgres. No prompts,
-                                 and no secret is generated or changed
+  --existing-env=<path>          Dead server: set up this new server from the saved .env of the
+                                 old one. No prompts, and no secret is generated or changed.
+                                 External Postgres: the data stays there. Bundled database:
+                                 add --restore-dump
+  --restore-dump=<file>          Dead server on the bundled database, with --existing-env (or
+                                 --resume of such an install): the latest dump you kept (a
+                                 backups/pre-update-*.dump or a nightly dump), restored by
+                                 ./restore.sh. A failed restore is retried with
+                                 ./restore.sh --dump <file>, not --resume
   --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
                                  instead of their flags, which every user on the server can see
                                  in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
@@ -625,10 +682,16 @@ More on offline installs and updates: [Distribution](distribution.md#offline-ins
 
 ### Dead server: a new server for an existing install
 
-When the server is lost but the database is an **external Postgres**, set up
-a new server with the `.env` you saved (section 5). The database and the S3
-files are the existing ones: no prompt, and no secret is generated or
-changed.
+When the server is lost, set up a new server with the `.env` you saved
+(section 5). No prompt, and no secret is generated or changed. Two cases:
+
+- **External Postgres** (`DB_HOST` set in the saved `.env`): the database and
+  the S3 files are the existing ones; the steps below.
+- **Bundled database:** its data was on the lost disk. The new server is set
+  up from the saved `.env` and the latest dump (a nightly dump from your
+  bucket, or a pre-update dump you kept), restored by `./restore.sh`. Add
+  `--restore-dump=<dump>` to the command in step 3. The full steps:
+  [Dead server (bundled database)](backups.md#dead-server-bundled-database).
 
 1. Prepare the new server as in sections 2 and 3, with the **same version**
    the old server ran. To move to a newer version, install that same version
@@ -653,16 +716,20 @@ changed.
 
    Add `--offline=<file>` for a server without internet.
 
-The installer checks the saved file first: it must name an external database
-(`DB_HOST`) and come from a server that ran 1.8.0 or newer. It sets
+The installer checks the saved file first: it must come from a server that
+ran 1.8.0 or newer, and a saved file without `DB_HOST` (the bundled
+database) needs `--restore-dump`. On an external database it reads the
+database's state (`player-pulse migrate status`) and changes nothing when the
+database has no schema, a migration stopped halfway, or the database is
+newer than this bundle. It runs the doctor before it starts anything; on
+warnings it shows them and asks whether to continue. It sets
 `TRUSTED_PROXIES` and `DOCKER_ROOT_DIR` to this server's values when they
 were the old server's, and prints what it changed. Then point DNS (or your
 reverse proxy) at the new server, and set up the reverse proxy as in
 section 6.
 
-A bundled database lives on the lost server's disk. It can't be set up this
-way: bring the server back from a snapshot of its disk instead (see
-[Backups and restore](backups.md)).
+A server you can bring back from a snapshot of its disk needs none of this:
+see [Backups and restore](backups.md).
 
 ### When the installer is done
 
@@ -720,9 +787,10 @@ it as a new setting and writes a fresh random value back.
 ### Backups
 
 On an external database, make sure automated backups and point-in-time
-recovery are on in your provider's console. On the bundled database, take
-regular snapshots of the server's disk. What a full backup is, and how to
-restore: [Backups and restore](backups.md).
+recovery are on in your provider's console. On the bundled database, the
+nightly backup uploads a dump to your S3 bucket every night (on by default):
+check its log the day after the install, as the installer's summary shows.
+What a full backup is, and how to restore: [Backups and restore](backups.md).
 
 ---
 
@@ -1092,7 +1160,7 @@ A new install has no tenant. Create it in the super admin panel
 (`https://<SUPER_ADMIN_DOMAIN>`):
 
 1. Create the tenant: its name, its projects and settings, within your
-   licence.
+   licence ("Licence" below).
 2. **Single-tenant install:** set the tenant's domain to your CRM hostname
    (`BASE_DOMAIN`, e.g. `crm.yourcompany.com`). That's all: the rendered nginx
    config already serves it, so no tenant DNS record, certificate or proxy
@@ -1151,6 +1219,36 @@ certificate for as long as the redirect is useful.
 You (the installation owner) only do this once per tenant. Day-to-day
 management is self-service for that tenant's own Admin.
 
+### Licence
+
+The licence key you gave the installer (`LICENSE_KEY`) is read on the first
+start only, then kept in the database. From then on, the licence lives in
+the super admin panel, page **Licence**: its state, expiry date, the tenants
+it allows and the ones in use, and where the key came from. Editing
+`LICENSE_KEY` in `.env` later changes nothing.
+
+**To renew or replace it**, paste the new key on that page and click
+**Apply licence**. It applies within a minute, with no restart.
+
+**What happens as it expires:**
+
+- **30 days before:** a banner in the super admin panel, and for the
+  tenants' Admins, says when it expires.
+- **Expired:** 14 days of grace. Everything works; a banner for everyone says
+  when the grace period ends.
+- **After the grace period** (restricted): outbound actions pause. Sending
+  email, SMS, chat and WhatsApp messages, calls, bonus grants and dialer
+  campaigns are refused; the CRM answers them with the error
+  `license_restricted`. Viewing, notes, statuses, assignments and imports
+  keep working. Nothing is deleted, and the CRM keeps running. Paste a new
+  key and everything resumes within a minute.
+
+The same holds with no valid key at all (missing, or not one of ours):
+outbound actions pause until you enter one. With monitoring on, the alerts
+`LicenceExpiresSoon`, `LicenceGrace` and `LicenceRestricted` tell you
+([Monitoring](monitoring.md#licence)), and the doctor shows the state as
+[PP-LIC-001](checks.md#pp-lic-001).
+
 ---
 
 ## 10. Updating
@@ -1185,21 +1283,25 @@ installed version is in `.bundle_version`.
 3. When the archive brings a newer `update.sh`, hands over to it, so every
    release's own update steps run. You don't need to get a new `update.sh`
    yourself.
-4. Reads the release's `release.env` and plans the update: live or stopped
-   (below).
+4. Reads the release's `release.env`: the versions it updates from.
 5. Checks free disk space.
 6. Adds the release's new settings to `.env` (a copy is kept as
    `.env.pre-<version>`).
 7. Pulls the new images while the old version keeps serving.
-8. Brings the database roles up to date.
-9. Takes a **restore point** (below).
-10. Runs the database migrations as a step of their own.
-11. Switches to the new files and starts the new version.
-12. Waits until every service reports healthy (up to 5 minutes).
-13. Records the update, runs the release's one-time steps, and removes the
+8. Runs the new version's checks (`player-pulse doctor`) against your
+   settings and database, and reads from the new image which migrations are
+   pending: the plan, live or stopped (below). A problem stops the update
+   here, with the old version untouched.
+9. Brings the database roles up to date.
+10. Takes a **restore point** (below).
+11. Runs the database migrations as a step of their own.
+12. Switches to the new files and starts the new version.
+13. Waits until every service reports healthy (up to 5 minutes), then checks
+    that every service reports in on the new version (`player-pulse verify`).
+14. Records the update, runs the release's one-time steps, and removes the
     images neither the new nor the previous version uses.
 
-If anything fails up to step 9, the running version is untouched. Every
+If anything fails up to step 10, the running version is untouched. Every
 message says what happened, whether anything changed, and the command to run
 next. A re-run of the same `./update.sh <version>` continues an update that
 was interrupted.
@@ -1217,16 +1319,31 @@ is still running.
 
 - **Live (most updates):** the migrations run while the CRM keeps serving;
   the switch to the new version is the only interruption.
-- **Stopped:** a release can declare migrations that need the CRM stopped
-  (`MIGRATE_STOP_APP` in its `release.env`), for example one that converts a
-  big table. When your update crosses one, the script says so, with the
-  time estimate the release gives, and asks before it goes on. It then stops
-  the CRM for the migration step and starts the new version. Staff can't
+- **Stopped:** a version can have migrations that need the CRM stopped, for
+  example one that converts a big table. The new image declares them itself
+  (`player-pulse migrate status` lists them), and `update.sh` reads them from
+  there. When your update crosses one, the script says so, with the time
+  estimate the image gives, and asks before it goes on. The migrations below
+  the first stop migration run first, while the old version keeps serving;
+  then it stops the CRM for the rest and starts the new version. Staff can't
   work meanwhile; your game platform and the providers get `503` with
   `Retry-After` through the shipped proxy config, and retry.
 
 **Plan a window for a stopped update**, and read the release's Upgrade notes
 first: they say whether it stops the CRM, and for how long.
+
+The update to 1.8.0 is a stopped one. From 1.7.x its stopped part covers
+migrations 49 to 52 (the transactions table conversion, the new job queue
+tables, and moving the events still waiting in the old queue to the new
+one). Rolling it back goes down to migration 48 first, with the CRM stopped
+again.
+
+**Warnings from the checks.** The new version's checks run in step 8. On
+warnings only, an interactive run shows the report and asks "Continue the
+update to <version>? [Y/n]"; `--yes` and runs without a terminal go on. The
+warnings say what needs your attention, not that the update will fail: look
+the codes up in [Check codes](checks.md). A problem stops the update before
+anything changes.
 
 ### Restore point
 
@@ -1267,6 +1384,10 @@ them, then re-run the same `./update.sh <version>` command.
 
 ### If the new version isn't healthy
 
+The new version counts as healthy when every service reports healthy and
+`player-pulse verify` finds every service running the new version on a
+database at that version (codes `PP-VER-*` in [Check codes](checks.md)).
+
 - **After a live update**, `update.sh` rolls back to the previous version by
   itself: the database stays as it is, the previous version runs on it, and
   nothing is lost.
@@ -1299,7 +1420,7 @@ starts against before it asks.
 
 A second `--rollback` in a row is refused: update again, then roll back.
 
-**After a rollback to 1.7.x, don't run a plain `docker compose up -d`.** The
+**After a rollback to 1.7.x, don't run a plain `docker compose -f docker-compose.on-premise.yml up -d`.** The
 1.7 compose file runs its `migrations` service before the app services, and
 on the newer database that service fails ("no migration found for version
 N"), so nothing is started. The same holds when an update failed and left
@@ -1384,7 +1505,13 @@ The update from 1.7.x runs as above. It also:
   data (caches only) is removed after a healthy start;
 - on an external database, asks for the `DB_ADMIN_USER` password, because the
   roles change (the new `pp_monitor`; see "Preparing a managed database" in
-  section 2).
+  section 2);
+- moves the licence into the database: 1.8.0 reads `LICENSE_KEY` on its first
+  start, and from then on you renew it in the super admin panel (section 9,
+  "Licence");
+- starts the nightly backup of a bundled database (03:00 UTC, into your S3
+  bucket; [Backups and restore](backups.md#nightly-backup)), or writes
+  `BACKUP_NIGHTLY=false` into `.env` on an external database.
 
 **Flags on the first run.** The `update.sh` installed on a 1.7.x server knows
 only `--yes` and `--non-interactive`. It stops with "Unknown option" on
@@ -1436,8 +1563,10 @@ docker compose -f docker-compose.on-premise.yml ps -a
 ```
 
 The status column shows `(healthy)`, `(unhealthy)` or `(health: starting)`
-for each service. Common causes: a wrong license key, a database connection
-issue, or a port conflict with something else already running on the server.
+for each service. Common causes: a database connection issue, a wrong
+setting, or a port conflict with something else already running on the
+server. The doctor names the setting or the check that fails: see
+[Check codes](checks.md).
 
 **A container restarts and `docker inspect` says it was killed for memory**
 Check with (replace `api` with the service):
@@ -1563,13 +1692,18 @@ editing `.env` by hand. Run `./postgres/apply-roles.sh docker-compose.on-premise
 (it sets the database to match `.env`), then
 `docker compose -f docker-compose.on-premise.yml up -d`.
 
-**A log line like `[license] WARNING: license expired - N day(s) left in grace period, renew immediately`**
-This is expected, not a bug. Your license has a fixed term; once it expires,
-the app keeps running for a 14-day grace period so you have time to renew,
-logging this warning daily. Contact us to renew before the grace period
-ends: after that, the app refuses to start
-(`license expired and grace period has ended`) until a new license key is
-in place.
+**A licence banner, or sends and calls refused with `license_restricted`**
+The licence has a fixed term. 30 days before it ends a banner says so; after
+it ends, everything keeps working for a 14-day grace period. After that the
+CRM is restricted: it keeps running, viewing, notes, statuses and imports
+keep working, but sending, calls, bonus grants and campaigns pause and
+answer `license_restricted`. Ask us for a renewal, then paste the new key in
+the super admin panel, page **Licence** (section 9, "Licence"). It applies
+within a minute, with no restart. Editing `LICENSE_KEY` in `.env` doesn't
+help: it is read on the first start only.
+
+**The doctor, `install.sh` or `update.sh` prints a check code such as `PP-DB-003`**
+Each code has its own entry, with what to do, in [Check codes](checks.md).
 
 ---
 
