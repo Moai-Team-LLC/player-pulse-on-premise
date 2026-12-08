@@ -1,0 +1,479 @@
+{
+  "uid": "pp-app-jobs",
+  "title": "App: Jobs and queues",
+  "description": "Background job queues (River), job results, periodic jobs, loops, partitions, imports and panics. Explains the alert rules InteractiveQueueStuck, BulkQueueSlow, MaintenanceQueueSlow, WhatsAppQueueStuck, JobsFailing, PeriodicJobsLate, LoopNotRunning, ImportWorkerStalled, ImportJobsFailing, PanicsRecovered, PartitionMissing and PartitionsRunningLow.",
+  "tags": [
+    "player-pulse"
+  ],
+  "timezone": "browser",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "role",
+        "label": "Role",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+        "query": {
+          "query": "label_values(pp_build_info, role)",
+          "refId": "role"
+        },
+        "definition": "label_values(pp_build_info, role)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "queue",
+        "label": "Queue",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+        "query": {
+          "query": "label_values(pp_river_jobs, queue)",
+          "refId": "queue"
+        },
+        "definition": "label_values(pp_river_jobs, queue)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Jobs per queue and state",
+      "description": "Jobs waiting (available, scheduled, retryable) and running, per queue. Counted by worker for every queue, the whatsapp ones too.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (queue, state) (pp_river_jobs{queue=~\"$queue\"})",
+          "editorMode": "code",
+          "legendFormat": "{{queue}} {{state}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 1
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest waiting job per queue",
+      "description": "Age of the oldest available job; 0 when none waits. Alerts: interactive over 5 minutes (InteractiveQueueStuck), bulk over 1 hour (BulkQueueSlow), maintenance over 30 minutes (MaintenanceQueueSlow), whatsapp_control or whatsapp_messages over 5 minutes (WhatsAppQueueStuck).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (queue) (pp_river_oldest_available_job_age_seconds{queue=~\"$queue\"})",
+          "editorMode": "code",
+          "legendFormat": "{{queue}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 2
+    },
+    {
+      "type": "timeseries",
+      "title": "Finished job attempts by kind and result",
+      "description": "failed = discarded after the last attempt; retried = will run again. worker and whatsapp (its whatsapp.* kinds) each count their own.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (kind, result) (rate(pp_river_job_results_total{role=~\"$role\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{kind}} {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 3
+    },
+    {
+      "type": "table",
+      "title": "Failed jobs by kind (last 24 hours)",
+      "description": "Jobs discarded after their last attempt. JobsFailing fires on more than 5 of one kind in 30 minutes.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (kind) (increase(pp_river_job_results_total{role=~\"$role\",result=\"failed\"}[24h])) > 0",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {"Time": true},
+            "indexByName": {"kind": 0, "Value": 1},
+            "renameByName": {"kind": "Kind", "Value": "Failed (24h)"}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "Failed (24h)", "desc": true}]
+      },
+      "id": 4
+    },
+    {
+      "type": "table",
+      "title": "Last completion per job kind",
+      "description": "Time since a job of the kind last completed in this install's processes. Kinds that have not run since the last restart are not listed.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "time() - max by (kind) (pp_river_job_last_completed_timestamp_seconds{role=~\"$role\"} > 0)",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {"Time": true},
+            "indexByName": {"kind": 0, "Value": 1},
+            "renameByName": {"kind": "Kind", "Value": "Ago"}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "Ago", "desc": true}]
+      },
+      "id": 5
+    },
+    {
+      "type": "table",
+      "title": "Last run per periodic job",
+      "description": "Time since each periodic sweep last completed (they run in worker). PeriodicJobsLate fires when a sweep has not completed for twice its interval: the rule (Alerting, Alert rules, PeriodicJobsLate) lists each sweep's limit. Sweeps that have not run since worker started are not listed.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds > 0)",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {"Time": true},
+            "indexByName": {"sweep": 0, "Value": 1},
+            "renameByName": {"sweep": "Periodic job", "Value": "Ago"}
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "Ago", "desc": true}]
+      },
+      "id": 6
+    },
+    {
+      "type": "timeseries",
+      "title": "Loops running",
+      "description": "1 while a role's background loop runs, 0 while it waits to restart after a panic or after it ended. LoopNotRunning fires after 10 minutes at 0.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "min by (role, loop) (pp_loop_running{role=~\"$role\"})",
+          "editorMode": "code",
+          "legendFormat": "{{role}} {{loop}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Time since the last loop pass",
+      "description": "Pass-based loops only (import_worker, import_purge_sweeper). ImportWorkerStalled fires when import_worker has not finished a pass in 15 minutes.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "time() - max by (role, loop) (pp_loop_last_pass_timestamp_seconds{role=~\"$role\"} > 0)",
+          "editorMode": "code",
+          "legendFormat": "{{role}} {{loop}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 8
+    },
+    {
+      "type": "stat",
+      "title": "Partitions ahead (months)",
+      "description": "Months of partitions after the current month, per table; -1 = the current month has none. Red below 1 (PartitionMissing), orange below 2 (PartitionsRunningLow).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 32, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "min by (table) (pp_partitions_months_ahead)",
+          "editorMode": "code",
+          "legendFormat": "{{table}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "orange", "value": 1},
+              {"color": "green", "value": 2}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "Imports running and finished",
+      "description": "Import jobs running now, and runs finished in the last hour by result (released = paused, shutdown or retry). ImportJobsFailing fires on a failed or lease_lost run in the last hour.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 8, "y": 32, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum(pp_import_jobs_running)",
+          "editorMode": "code",
+          "legendFormat": "running",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (result) (increase(pp_import_jobs_finished_total[1h]))",
+          "editorMode": "code",
+          "legendFormat": "finished {{result}} (1h)",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "Import rows by result",
+      "description": "Rows written after each committed chunk.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 16, "y": 32, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (result) (rate(pp_import_rows_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 11
+    },
+    {
+      "type": "timeseries",
+      "title": "Panics recovered (last hour)",
+      "description": "Panics a role recovered from, by role and goroutine; each is logged as \"panic recovered\". PanicsRecovered fires on any.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 40, "w": 24, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (role, goroutine) (increase(pp_panics_total{role=~\"$role\"}[1h]))",
+          "editorMode": "code",
+          "legendFormat": "{{role}} {{goroutine}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 12
+    }
+  ]
+}

@@ -1,0 +1,546 @@
+{
+  "uid": "pp-app-providers",
+  "title": "App: Providers and WhatsApp",
+  "description": "Calls to providers (SMS, email, telephony, chat), sends, the provider rate limiter, incoming webhooks, email events and WhatsApp. Explains the alert rules ProviderSendsFailing, ProviderSendsUncertain, ProviderRateLimited, WebhooksSilent, WebhookAuthFailures, EmailBounceRateHigh, EmailComplaints, WhatsAppManyDisconnected and WhatsAppNeedsRelink (the WhatsApp queues are on App: Jobs and queues).",
+  "tags": [
+    "player-pulse"
+  ],
+  "timezone": "browser",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Provider HTTP calls by adapter and status",
+      "description": "Outbound calls to providers (worker, and api for synchronous calls). 429 = the provider rate-limited the CRM; error = no response.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter, status) (rate(pp_provider_http_requests_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} {{status}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 1
+    },
+    {
+      "type": "timeseries",
+      "title": "Provider 429s and transport errors",
+      "description": "429 = the provider rate-limited the CRM: ProviderRateLimited fires on more than 10 in 15 minutes; lower the credential's rate limit in the CRM. Transport error = no response at all.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter) (rate(pp_provider_http_requests_total{status=\"429\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} 429",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter) (rate(pp_provider_http_requests_total{status=\"error\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} transport error",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 2
+    },
+    {
+      "type": "timeseries",
+      "title": "Sends by adapter and result",
+      "description": "Send attempts. uncertain = the request left and no answer came: it may or may not have arrived (ProviderSendsUncertain fires on any).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter, result) (rate(pp_provider_sends_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 3
+    },
+    {
+      "type": "timeseries",
+      "title": "Send failure share per adapter",
+      "description": "Failed sends out of all sends. ProviderSendsFailing fires above 20% (with at least 10 sends in 15 minutes).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter) (rate(pp_provider_sends_total{result=\"failed\"}[$__rate_interval])) / (sum by (adapter) (rate(pp_provider_sends_total[$__rate_interval])) > 0)",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 4
+    },
+    {
+      "type": "timeseries",
+      "title": "Provider rate limiter waits",
+      "description": "Jobs the CRM's own provider rate limiter snoozed, per adapter (the limit is set per credential in the CRM).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter) (rate(pp_provider_limiter_waits_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 5
+    },
+    {
+      "type": "timeseries",
+      "title": "Seconds waited per second",
+      "description": "Total snooze the provider rate limiter gave, per second of wall time, per adapter.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter) (rate(pp_provider_limiter_wait_seconds_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 6
+    },
+    {
+      "type": "timeseries",
+      "title": "Webhooks by adapter and result",
+      "description": "Provider webhooks received by the webhooks role. WebhooksSilent fires when an adapter's webhooks stop for 6 hours after arriving in the day before.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter, result) (rate(pp_webhooks_received_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Webhooks with a bad token or signature",
+      "description": "The secret in the provider's console and in the CRM differ, or someone else calls the URL. WebhookAuthFailures fires on more than 20 in 15 minutes.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (adapter, result) (rate(pp_webhooks_received_total{result=~\"bad_token|bad_signature\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{adapter}} {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 8
+    },
+    {
+      "type": "timeseries",
+      "title": "Email events",
+      "description": "Delivery events from the mail provider: delivered, failed (permanent bounce), complained (marked as spam; EmailComplaints fires on any in a day).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 32, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (event) (rate(pp_email_events_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{event}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 9
+    },
+    {
+      "type": "timeseries",
+      "title": "Email bounce rate (last hour)",
+      "description": "failed / (delivered + failed) over the last hour, as the rule EmailBounceRateHigh counts it; it fires above 5% with at least 20 events.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 32, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum(increase(pp_email_events_total{event=\"failed\"}[1h])) / clamp_min(sum(increase(pp_email_events_total{event=~\"delivered|failed\"}[1h])), 1)",
+          "editorMode": "code",
+          "legendFormat": "bounce rate",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp sessions by state per process",
+      "description": "Sessions each whatsapp process holds. WhatsAppManyDisconnected fires when more than half of at least 2 sessions are disconnected for 10 minutes.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 40, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (instance, state) (pp_whatsapp_sessions)",
+          "editorMode": "code",
+          "legendFormat": "{{instance}} {{state}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 11
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp accounts by status",
+      "description": "Accounts in the database by status, all tenants together. logged_out or banned = the number needs a new link (WhatsAppNeedsRelink).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 40, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (status) (pp_whatsapp_accounts)",
+          "editorMode": "code",
+          "legendFormat": "{{status}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 12
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp disconnects and reconnects",
+      "description": "Disconnected events, and connected events that ended a disconnect.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 48, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum(rate(pp_whatsapp_disconnects_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "disconnects",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum(rate(pp_whatsapp_reconnects_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "reconnects",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 13
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp status changes and sends",
+      "description": "Account status changes stored, by the new status (logged_out = needs a new link), and message send attempts by result.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 48, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (status) (rate(pp_whatsapp_status_changes_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "changed to {{status}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (result) (rate(pp_whatsapp_sends_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "send {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 14
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp session store connections",
+      "description": "The whatsapp role's own database pool for the session store (whatsmeow), per process.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 56, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (instance) (go_sql_max_open_connections{db_name=\"whatsmeow\"})",
+          "editorMode": "code",
+          "legendFormat": "{{instance}} max",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (instance) (go_sql_in_use_connections{db_name=\"whatsmeow\"})",
+          "editorMode": "code",
+          "legendFormat": "{{instance}} in use",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (instance) (go_sql_idle_connections{db_name=\"whatsmeow\"})",
+          "editorMode": "code",
+          "legendFormat": "{{instance}} idle",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 15
+    },
+    {
+      "type": "timeseries",
+      "title": "WhatsApp session store waits",
+      "description": "Time the session store spent waiting for a free connection, per second; above 0 for long = its pool is too small.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 56, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (instance) (rate(go_sql_wait_duration_seconds_total{db_name=\"whatsmeow\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 16
+    }
+  ]
+}
