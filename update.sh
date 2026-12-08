@@ -530,17 +530,26 @@ run_doctor() {
 }
 
 # After a rollback to version $1: player-pulse verify with that version's compose (now the installed one), when
-# it has the tools service (1.8.0 or newer; 1.7.0 has none and keeps the health wait only). $2: the time before
-# its services were started (heartbeats of copies started earlier don't count), empty = every live copy counts.
-# Its tools image is that version's, so verify's default target is that version. Returns 1 after printing why.
+# it has the tools service (1.8.0 or newer; 1.7.0 has none and keeps the health wait only). Its tools image is
+# that version's, so verify's default target is that version. No --since: a copy start_previous didn't recreate
+# started before the rollback and still counts, and PP-VER-002 already fails any copy that reports another
+# version. A rollback usually leaves the database ahead of $1 (a live rollback keeps it as it is), and verify's
+# PP-VER-003 fails a schema that isn't exactly at the binary's latest migration: verify runs only when that
+# version's `migrate status` says current, otherwise the health wait decides. Returns 1 after printing why.
 verify_rolled_back() {
-  local rc=0 args=(verify) services
+  local rc=0 services json state
   services="$(compose_cur --profile tools config --services 2>/dev/null || true)"
   grep -qx tools <<< "$services" || return 0
-  [ -z "${2:-}" ] || args+=(--since "$2")
-  args+=(--roles "$(app_roles_csv compose_cur)")
+  json="$(compose_cur run --rm --no-deps -T migrate ./player-pulse migrate status --json 2>> "${RUN_LOG:-/dev/null}" < /dev/null |
+    grep -E '^\{' | tail -n1 || true)"
+  state="$(json_string "$json" state)"
+  if [ "$state" != "current" ]; then
+    say "Skipping player-pulse verify: the database isn't exactly at the schema of $1 (state: ${state:-unknown};"
+    say "a rollback can keep newer migrations), and verify fails any other schema. The health wait passed."
+    return 0
+  fi
   say "Checking that every role runs $1 (player-pulse verify)..."
-  run_tool compose_cur "${args[@]}" || rc=$?
+  run_tool compose_cur verify --roles "$(app_roles_csv compose_cur)" || rc=$?
   case "$rc" in
     0 | 3) return 0 ;;
     1) err "Not every role reports $1 (see the verify report above)." ;;
@@ -1317,7 +1326,7 @@ rollback_db_down() {
 
 rollback() {
   local last current history_count mode result to from stop_roles stop_from migrate_s restore target
-  local version_line n dirty k db_after="-" roles=() role db_before check_out t_back
+  local version_line n dirty k db_after="-" roles=() role db_before check_out
   current="$(installed_version)"
   ROLLBACK_CURRENT="$current"
   last="$(tail -n1 "$UPDATE_LOG" 2>/dev/null || true)"
@@ -1364,9 +1373,8 @@ rollback() {
       [ -n "$role" ] && roles+=("$role")
     done < <(services_without_migrations compose_cur)
     [ ${#roles[@]} -gt 0 ] || die "The compose file lists no services to start. Contact support."
-    # the roles the update didn't stop kept running from before: verify without --since
     if ! compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${roles[@]}" ||
-      ! verify_rolled_back "$current" ""; then
+      ! verify_rolled_back "$current"; then
       echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
       err "${current} didn't come up healthy:"
       report_stuck_services compose_cur || true
@@ -1423,8 +1431,7 @@ rollback() {
   sed -i.bak '$d' "$VERSION_HISTORY_FILE" && rm -f "${VERSION_HISTORY_FILE}.bak"
   rm -f "$PLAN_FILE"
   PHASE=""
-  t_back="$(utc_now)"
-  if ! start_previous || ! verify_rolled_back "$target" "$t_back"; then
+  if ! start_previous || ! verify_rolled_back "$target"; then
     echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
     err "${target} didn't come up healthy:"
     report_stuck_services compose_cur || true
@@ -1664,7 +1671,7 @@ update() {
     [ -z "$OFFLINE_FILE" ] || tag_loaded_images || die "Tagging the loaded images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     verify_staged_images || die "The images of ${VERSION} are not the ones its release was built with (see above). The switch to ${VERSION} is unfinished; nothing was started." \
       "Download the release again and re-run the same command."
-    finish_update
+    finish_update continued
     return 0
   fi
 
@@ -2143,9 +2150,9 @@ update() {
 
 # Steps 11-14: the switch, the checks after it, and recording the update. Runs inside update() (its locals:
 # from, update_mode, db_before, db_after, stop_from, stop_roles_log, migrate_s, restore), also when a re-run
-# continues an interrupted switch.
+# continues an interrupted switch ($1 = continued).
 finish_update() {
-  local f item ok old_image t_switch t_back rc
+  local f item ok old_image rc since=()
 
   # 11. switch. The plan says so first: a re-run after a stop from here on only continues the switch.
   PHASE="switch"
@@ -2181,7 +2188,10 @@ finish_update() {
   chmod 755 certs
   say "Starting ${VERSION} and waiting until it's healthy (up to $(( WAIT_TIMEOUT_SECONDS / 60 )) minutes)..."
   ok=true
-  t_switch="$(utc_now)"
+  # verify counts only the copies started since the switch. Not on a continued switch: the copies the first
+  # attempt already recreated are left running by this up and started before it. PP-VER-002 still fails any
+  # copy that reports another version.
+  [ "${1:-}" = continued ] || since=(--since "$(utc_now)")
   compose_cur up -d --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans || ok=false
 
   # 12. post-checks: the image label (cheap, before verify's wait), then player-pulse verify of the new compose
@@ -2199,7 +2209,7 @@ finish_update() {
   if [ "$ok" = true ]; then
     say "Checking that every role runs ${VERSION} (player-pulse verify)..."
     rc=0
-    run_tool compose_cur verify --since "$t_switch" --roles "$(app_roles_csv compose_cur)" || rc=$?
+    run_tool compose_cur verify "${since[@]}" --roles "$(app_roles_csv compose_cur)" || rc=$?
     case "$rc" in
       # 3: verify has no warning codes today; a future one is shown, not fatal
       0 | 3) ;;
@@ -2228,8 +2238,7 @@ finish_update() {
       PHASE=""
       # the update is over: its stage (with images.tar on an offline update) is dead weight
       rm -rf "$STAGE"
-      t_back="$(utc_now)"
-      if start_previous && verify_rolled_back "$from" "$t_back"; then
+      if start_previous && verify_rolled_back "$from"; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
         warn_plain_up "$from"
         die "Updated to ${VERSION} but it didn't come up healthy; rolled back to ${from}. Nothing was lost." \
