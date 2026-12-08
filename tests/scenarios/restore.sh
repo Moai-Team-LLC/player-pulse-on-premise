@@ -62,6 +62,13 @@ mkdir -p "${DIR}/.update"
 : >"${DIR}/.update/plan"
 assert_refused "an update in progress (.update/plan)" --dump backups/manual.dump --yes --non-interactive
 rm -f "${DIR}/.update/plan"
+# a <DB_NAME>_pre_restore left by a restore that finished (its drop failed) is a stale copy, not an unfinished
+# attempt: the live database must never be dropped for it
+stale="$(env_value DB_NAME "${DIR}/.env")_pre_restore"
+db_sql "$DIR" "CREATE DATABASE \"${stale}\"" >/dev/null
+assert_refused "a stale ${stale} from a finished restore" --dump backups/manual.dump --yes --non-interactive
+check "the message names the stale copy and the dropdb command" grep -q "dropdb --force .* ${stale}" "${PP_TEST_WORK}/${P}.refused.log"
+db_sql "$DIR" "DROP DATABASE \"${stale}\"" >/dev/null
 check_eq "no restore line in .update_log after the refusals" "$(restore_lines)" "0"
 check "still healthy" wait_healthy "$P" 60
 
