@@ -13,8 +13,9 @@
 #   4. reads the release manifest (release.env) and plans the update
 #   5. checks free disk space
 #   6. adds new keys to .env (a copy is kept as .env.pre-<version>)
-#   7. pulls (or loads) the new images while the old version keeps serving, and reads the database state and the
-#      migration plan from the new image (player-pulse migrate status)
+#   7. pulls (or loads) the new images while the old version keeps serving, then the new version's doctor checks
+#      the settings and services (player-pulse doctor), and the database state and the migration plan are read
+#      from the new image (player-pulse migrate status)
 #   8. updates the database roles
 #   9. asks about the restore point (managed database: PITR or a snapshot; bundled: your own snapshot or the dump)
 #  10. runs the database migrations as their own step. Live: the restore point is taken, then the migrations run
@@ -22,9 +23,11 @@
 #      stopped): the files below the first stop migration run while the old version serves, then the app stops,
 #      the restore point is taken (so it holds every write) and the rest run
 #  11. switches to the new files and starts the new version
-#  12. checks every service runs the new version
-#  13. when something isn't healthy: after a live update the previous version is rolled back automatically; after a
-#      stopped update nothing is rolled back and the two ways back are printed
+#  12. checks every service runs the new version: player-pulse verify checks every role reports the new version
+#      and the workers are alive
+#  13. when something isn't healthy or verify fails: after a live update the previous version is rolled back
+#      automatically (and verified, when it is 1.8.0 or newer); after a stopped update nothing is rolled back
+#      and the two ways back are printed
 #  14. records the update, runs the one-time steps and removes images neither version uses
 # Nothing the running version uses changes before step 8.
 set -Eeuo pipefail
@@ -468,6 +471,93 @@ migrate_up() {
   fi
 }
 
+# Prints the app roles of compose function $1 comma-separated, for --roles; with $2 = no-whatsapp all but
+# whatsapp.
+app_roles_csv() {
+  if [ "${2:-}" = no-whatsapp ]; then
+    app_roles_of "$1" | grep -vx whatsapp | paste -sd, - || true
+  else
+    app_roles_of "$1" | paste -sd, - || true
+  fi
+}
+
+# run_in_service <compose fn> <service> <args…>: runs ./player-pulse <args> in that service of compose function
+# $1. stdout is the human report: on the screen and, through the tee, in the run log. stderr (JSON log lines, and
+# Docker Compose's own messages) goes to the run log only; on an exit code other than 0 or 3 its last 20 lines are
+# printed too, so a stop always shows its reason. Returns the tool's exit code; bash never parses the report.
+run_in_service() {
+  local compose="$1" service="$2" rc=0 errlog
+  shift 2
+  errlog="$(mktemp)"
+  "$compose" run --rm --no-deps -T "$service" ./player-pulse "$@" 2> "$errlog" < /dev/null || rc=$?
+  [ -z "$RUN_LOG" ] || cat "$errlog" >> "$RUN_LOG" 2>/dev/null || true
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ -s "$errlog" ]; then
+    err "The last lines the ${service} service printed on stderr:"
+    tail -n 20 "$errlog" >&2 || true
+  fi
+  rm -f "$errlog"
+  return "$rc"
+}
+
+# run_tool <compose fn> <args…>: ./player-pulse <args> in the tools service of compose function $1 (see
+# run_in_service).
+run_tool() {
+  run_in_service "$1" tools "${@:2}"
+}
+
+# run_doctor <compose fn> <areas>: doctor in tools for every app role but whatsapp, and, when whatsapp is an app
+# role, doctor --only CFG in the whatsapp service itself (its own env holds its database password; tools never
+# does; index Settled 12). Returns the worse exit code: any code other than 0/1/3, else 1, else 3, else 0.
+run_doctor() {
+  local rc=0 wa_rc=0 code
+  run_tool "$1" doctor --roles "$(app_roles_csv "$1" no-whatsapp)" --only "$2" || rc=$?
+  if [[ ",$(app_roles_csv "$1")," == *",whatsapp,"* ]]; then
+    run_in_service "$1" whatsapp doctor --only CFG --roles whatsapp || wa_rc=$?
+  fi
+  for code in "$rc" "$wa_rc"; do
+    case "$code" in
+      0 | 1 | 3) ;;
+      *) return "$code" ;;
+    esac
+  done
+  if [ "$rc" -eq 1 ] || [ "$wa_rc" -eq 1 ]; then
+    return 1
+  fi
+  if [ "$rc" -eq 3 ] || [ "$wa_rc" -eq 3 ]; then
+    return 3
+  fi
+  return 0
+}
+
+# After a rollback to version $1: player-pulse verify with that version's compose (now the installed one), when
+# it has the tools service (1.8.0 or newer; 1.7.0 has none and keeps the health wait only). Its tools image is
+# that version's, so verify's default target is that version. No --since: a copy start_previous didn't recreate
+# started before the rollback and still counts, and PP-VER-002 already fails any copy that reports another
+# version. A rollback usually leaves the database ahead of $1 (a live rollback keeps it as it is), and verify's
+# PP-VER-003 fails a schema that isn't exactly at the binary's latest migration: verify runs only when that
+# version's `migrate status` says current, otherwise the health wait decides. Returns 1 after printing why.
+verify_rolled_back() {
+  local rc=0 services json state
+  services="$(compose_cur --profile tools config --services 2>/dev/null || true)"
+  grep -qx tools <<< "$services" || return 0
+  json="$(compose_cur run --rm --no-deps -T migrate ./player-pulse migrate status --json 2>> "${RUN_LOG:-/dev/null}" < /dev/null |
+    grep -E '^\{' | tail -n1 || true)"
+  state="$(json_string "$json" state)"
+  if [ "$state" != "current" ]; then
+    say "Skipping player-pulse verify: the database isn't exactly at the schema of $1 (state: ${state:-unknown};"
+    say "a rollback can keep newer migrations), and verify fails any other schema. The health wait passed."
+    return 0
+  fi
+  say "Checking that every role runs $1 (player-pulse verify)..."
+  run_tool compose_cur verify --roles "$(app_roles_csv compose_cur)" || rc=$?
+  case "$rc" in
+    0 | 3) return 0 ;;
+    1) err "Not every role reports $1 (see the verify report above)." ;;
+    *) err "update.sh called verify wrongly (exit ${rc}): send this output to support." ;;
+  esac
+  return 1
+}
+
 utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # Prints field $2 of an .update_log line $1 (key=value pairs).
@@ -831,6 +921,14 @@ step_1_8_0_obsolete_docs() {
   rm -f docs/upgrading-to-1.7.md docs/upgrading-to-1.7.ru.md
 }
 
+# Added in 1.8.0, phase post: the licence moved into the database; 1.8.0 copies LICENSE_KEY from .env on its
+# first start only. Print only, on an update from a version before 1.8.0 (update()'s from).
+step_1_8_0_licence_note() {
+  # 1.8.0-0 sorts before every 1.8.0 pre-release: any 1.7 install, never a 1.8.0-rc
+  version_lt "$from" "1.8.0-0" || return 0
+  say "The licence now lives in the database: 1.8.0 copied LICENSE_KEY from .env on its first start. Renew or replace it in the super admin panel (Licence); editing .env no longer changes it."
+}
+
 run_pre_steps() {
   step_1_8_0_env_copy
 }
@@ -887,6 +985,7 @@ run_switch_steps() {
 run_post_steps() {
   step_1_8_0_redis_volume
   step_1_8_0_obsolete_docs
+  step_1_8_0_licence_note
 }
 
 # ── --check ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1274,7 +1373,8 @@ rollback() {
       [ -n "$role" ] && roles+=("$role")
     done < <(services_without_migrations compose_cur)
     [ ${#roles[@]} -gt 0 ] || die "The compose file lists no services to start. Contact support."
-    if ! compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${roles[@]}"; then
+    if ! compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${roles[@]}" ||
+      ! verify_rolled_back "$current"; then
       echo "time=$(utc_now) action=rollback from=${to} to=${current} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
       err "${current} didn't come up healthy:"
       report_stuck_services compose_cur || true
@@ -1331,7 +1431,7 @@ rollback() {
   sed -i.bak '$d' "$VERSION_HISTORY_FILE" && rm -f "${VERSION_HISTORY_FILE}.bak"
   rm -f "$PLAN_FILE"
   PHASE=""
-  if ! start_previous; then
+  if ! start_previous || ! verify_rolled_back "$target"; then
     echo "time=$(utc_now) action=rollback from=${current} to=${target} mode=${mode} result=unhealthy db_after=${db_after}" >> "$UPDATE_LOG"
     err "${target} didn't come up healthy:"
     report_stuck_services compose_cur || true
@@ -1500,6 +1600,7 @@ update() {
   local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out live_part=false
   local db_text="The database was not changed."
   local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out state
+  local doctor_rc answer
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1570,7 +1671,7 @@ update() {
     [ -z "$OFFLINE_FILE" ] || tag_loaded_images || die "Tagging the loaded images failed (see the error above). The switch to ${VERSION} is unfinished." "Re-run the same command."
     verify_staged_images || die "The images of ${VERSION} are not the ones its release was built with (see above). The switch to ${VERSION} is unfinished; nothing was started." \
       "Download the release again and re-run the same command."
-    finish_update
+    finish_update continued
     return 0
   fi
 
@@ -1721,6 +1822,35 @@ update() {
     rm -rf "$STAGE"
     die "The images of ${VERSION} are not the ones its release was built with (see above). Nothing was changed; the running version was not touched." \
       "Download the release again and re-run: ./update.sh ${VERSION}"
+  fi
+
+  # the new image's doctor, while the old version still serves (index Settled 15): the installed version may have
+  # none. MIG is left out (migrate status below reads the schema and decides; a pending migration would make every
+  # update warn). A run that continues a saved plan skips it: the first attempt ran it, and roles may be stopped.
+  if [ -z "$plan_mode" ]; then
+    say "Checking the settings and services with ${VERSION} (player-pulse doctor)..."
+    doctor_rc=0
+    run_doctor compose_staged CFG,DB,KV,S3,TIME,LIC,KEY,NET || doctor_rc=$?
+    case "$doctor_rc" in
+      0) ;;
+      3)
+        # the report above shows the warnings; --yes and a run without a terminal continue
+        if [ "$ASSUME_YES" = false ] && interactive; then
+          read -r -p "Continue the update to ${VERSION}? [Y/n] " answer || answer=n
+          if [[ "$answer" =~ ^[Nn] ]]; then
+            die "Stopped. Nothing was changed; the running version was not touched."
+          fi
+        fi
+        ;;
+      1)
+        # the stage stays: a re-run reuses the pulled images and the checked files
+        die "The checks of ${VERSION} found a problem (above). The running version was not touched." \
+          "Fix it, then re-run: ./update.sh ${VERSION}"
+        ;;
+      *)
+        die "update.sh called doctor wrongly (exit ${doctor_rc}). Nothing was changed; send this output to support."
+        ;;
+    esac
   fi
 
   # the database state and the migration plan, from the new image (migrate status)
@@ -2020,9 +2150,9 @@ update() {
 
 # Steps 11-14: the switch, the checks after it, and recording the update. Runs inside update() (its locals:
 # from, update_mode, db_before, db_after, stop_from, stop_roles_log, migrate_s, restore), also when a re-run
-# continues an interrupted switch.
+# continues an interrupted switch ($1 = continued).
 finish_update() {
-  local f item ok old_image
+  local f item ok old_image rc since=()
 
   # 11. switch. The plan says so first: a re-run after a stop from here on only continues the switch.
   PHASE="switch"
@@ -2058,9 +2188,14 @@ finish_update() {
   chmod 755 certs
   say "Starting ${VERSION} and waiting until it's healthy (up to $(( WAIT_TIMEOUT_SECONDS / 60 )) minutes)..."
   ok=true
+  # verify counts only the copies started since the switch. Not on a continued switch: the copies the first
+  # attempt already recreated are left running by this up and started before it. PP-VER-002 still fails any
+  # copy that reports another version.
+  [ "${1:-}" = continued ] || since=(--since "$(utc_now)")
   compose_cur up -d --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans || ok=false
 
-  # 12. post-checks
+  # 12. post-checks: the image label (cheap, before verify's wait), then player-pulse verify of the new compose
+  # (every role reports ${VERSION} with a copy started since the switch, the workers are alive)
   if [ "$ok" = true ]; then
     while IFS= read -r item; do
       [ -n "$item" ] || continue
@@ -2070,6 +2205,23 @@ finish_update() {
         ok=false
       fi
     done < <(compose_cur ps -q 2>/dev/null || true)
+  fi
+  if [ "$ok" = true ]; then
+    say "Checking that every role runs ${VERSION} (player-pulse verify)..."
+    rc=0
+    run_tool compose_cur verify "${since[@]}" --roles "$(app_roles_csv compose_cur)" || rc=$?
+    case "$rc" in
+      # 3: verify has no warning codes today; a future one is shown, not fatal
+      0 | 3) ;;
+      1)
+        err "Not every role reports ${VERSION} (see the verify report above)."
+        ok=false
+        ;;
+      *)
+        err "Not every role reports ${VERSION}: update.sh called verify wrongly (exit ${rc}); send this output to support."
+        ok=false
+        ;;
+    esac
   fi
 
   # 13. not healthy
@@ -2086,7 +2238,7 @@ finish_update() {
       PHASE=""
       # the update is over: its stage (with images.tar on an offline update) is dead weight
       rm -rf "$STAGE"
-      if start_previous; then
+      if start_previous && verify_rolled_back "$from"; then
         echo "time=$(utc_now) action=rollback from=${VERSION} to=${from} mode=live result=ok db_after=-" >> "$UPDATE_LOG"
         warn_plain_up "$from"
         die "Updated to ${VERSION} but it didn't come up healthy; rolled back to ${from}. Nothing was lost." \
@@ -2136,6 +2288,16 @@ finish_update() {
   # 1.8.0-0 sorts before every 1.8.0 pre-release: any 1.7 install, never a 1.8.0-rc
   if version_lt "$from" "1.8.0-0"; then
     say "Everyone logs in once more: sessions moved to the database."
+  fi
+  if profile_active monitoring; then
+    if [ "$(env_value ALERT_SMTP_ENABLED)" != true ]; then
+      err ""
+      err "Monitoring is on but email alerts are off: alerts show only in Grafana. Set ALERT_SMTP_* in .env (docs/monitoring.md)."
+    fi
+    if [ -z "$(env_value WATCHDOG_URL)" ]; then
+      err ""
+      err "Monitoring has no watchdog: nothing tells you if the monitoring stack itself stops. Set WATCHDOG_URL in .env (docs/monitoring.md)."
+    fi
   fi
   if grep -qE "^BIND_ADDRESS=[\"']?0\.0\.0\.0[\"']?([[:space:]]|$)" .env; then
     err ""
