@@ -1629,13 +1629,9 @@ update() {
     die "The running version was not touched. Send this output to support."
   fi
   read -r db_now dirty <<< "$version_line"
-  if [ "$dirty" = "true" ] && [ "$plan_mode" = "stopped" ] && [[ "$plan_stop_from" =~ ^[0-9]+$ ]] && (( db_now <= plan_stop_from )) &&
-    mark_failed_migration_clean "$db_now" "$(plan_field db_before)"; then
-    # the earlier attempt failed in a single-transaction file at or below its stop migration: nothing was
-    # left behind, so this run plans the update again from the version below it (the roles may still be stopped)
-    db_now=$(( db_now - 1 ))
-    dirty="false"
-  fi
+  # A version found dirty here is never marked clean: the earlier run may have been killed after the database
+  # committed the file but before it wrote the clean mark (W02), and forcing the version back would run the file
+  # twice. Only a failure this script's own migrate step just saw is marked clean (further down).
   if [ "$dirty" = "true" ]; then
     if [ "$plan_mode" = "stopped" ]; then
       # the earlier attempt's migrate step failed or was cut off: record it, so --rollback can start the
