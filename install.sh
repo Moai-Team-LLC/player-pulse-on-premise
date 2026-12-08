@@ -1096,6 +1096,17 @@ ALERT_SMTP_FROM=${ALERT_SMTP_FROM}
 WATCHDOG_URL=${WATCHDOG_URL}
 "
   fi
+  # the nightly backup runs only with the bundled database; false on your own Postgres keeps the backup alert off
+  if [ -z "$DB_HOST" ]; then
+    BACKUP_BLOCK="# Each night the backup service dumps the bundled database and uploads it to your S3 bucket (S3_BUCKET); dumps
+# older than 14 days are deleted there. On by default. Set false if you take your own backups.
+BACKUP_NIGHTLY=true
+# Time of the dump, UTC, HH:MM. Pick a quiet hour.
+BACKUP_TIME_UTC=03:00"
+  else
+    BACKUP_BLOCK="# Your own Postgres: no backup service; keeps the backup alert off. Back it up with your provider.
+BACKUP_NIGHTLY=false"
+  fi
   RELEASE_CHECK_BLOCK=""
   if [ -n "$OFFLINE_FILE" ]; then
     RELEASE_CHECK_BLOCK="# Installed from the offline bundle: no in-app check for new releases
@@ -1188,6 +1199,8 @@ S3_REGION=${S3_REGION}
 S3_BUCKET=${S3_BUCKET}
 S3_ACCESS_KEY=${S3_ACCESS_KEY}
 S3_SECRET_KEY=${S3_SECRET_KEY}
+
+${BACKUP_BLOCK}
 
 MAIL_PROVIDER=${MAIL_PROVIDER}
 MAIL_SENDER_EMAIL=${MAIL_SENDER_EMAIL}
@@ -1726,9 +1739,18 @@ echo
 if [ "$DATABASE_MODE" = "bundled" ]; then
   echo "The database runs in the bundled container: for pilots and evaluation. Production moves"
   echo "to an external Postgres — docs/backups.md."
+  BACKUP_NIGHTLY_VALUE="$(env_value BACKUP_NIGHTLY)"
+  if [ "${BACKUP_NIGHTLY_VALUE:-true}" = true ]; then
+    BACKUP_TIME_VALUE="$(env_value BACKUP_TIME_UTC)"
+    echo "Nightly backup: on, ${BACKUP_TIME_VALUE:-03:00} UTC, into your S3 bucket. Check it the day after:"
+    echo "  docker compose -f ${COMPOSE_FILE} logs --tail 20 backup_upload"
+  else
+    echo "Nightly backup: off (BACKUP_NIGHTLY=${BACKUP_NIGHTLY_VALUE} in ${ENV_FILE}); back the database up yourself (docs/backups.md)."
+  fi
 else
   echo "Turn on automated backups and point-in-time recovery in your database provider,"
   echo "if they aren't on by default."
+  echo "Backups of your own Postgres are yours (docs/backups.md)."
 fi
 echo
 echo "Next steps (details in docs/setup-guide.md):"

@@ -8,7 +8,7 @@
 # A restore:
 #   1. checks the install and the arguments (changes nothing) and works out the restore point time
 #   2. asks for a confirmation: everything entered after the restore point is lost
-#   3. stops the app roles (api connector webhooks worker import whatsapp)
+#   3. stops the app roles (api connector webhooks worker import whatsapp) and the nightly backup services
 #   4. bundled database: drops it and creates it again from the dump, then applies the database roles;
 #      external database: nothing, your provider's point-in-time recovery already put it back
 #   5. brings the schema to this version (migrate up when the restored database is behind)
@@ -33,6 +33,8 @@ GUIDE_CHECKS="docs/checks.md"
 
 # the app roles this script stops and checks, when the compose runs them
 APP_ROLES="api connector webhooks worker import whatsapp"
+# the nightly backup services (profile bundled-db): stopped with the roles, never app roles
+BACKUP_SERVICES="backup backup_upload"
 
 DUMP=""
 PITR_TIME=""
@@ -43,6 +45,7 @@ SHOW_HELP=false
 PROJECT=""
 OVERRIDE_ARGS=()
 ROLES=()
+STOP_EXTRA=()
 RUN_LOG=""
 TEE_PID=""
 # what a stop at this point leaves behind (phase_message): "" nothing changed, stopped, started
@@ -487,6 +490,14 @@ restore() {
       ROLES+=("$service")
     fi
   done
+  # the nightly backup (bundled database only): stopped with the roles, so no dump runs on a half-restored
+  # database; step 7's up starts it again. A dump already in its spool is the database before the restore and is
+  # uploaded as it is.
+  for service in $BACKUP_SERVICES; do
+    if grep -qx "$service" <<< "$services"; then
+      STOP_EXTRA+=("$service")
+    fi
+  done
 
   # 1. restore point time
   if [ -n "$DUMP" ]; then
@@ -521,9 +532,9 @@ restore() {
   else
     DB_TOUCHED=true
   fi
-  if [ ${#ROLES[@]} -gt 0 ]; then
-    say "" "Stopping ${ROLES[*]}..."
-    compose_cur stop "${ROLES[@]}"
+  if [ $(( ${#ROLES[@]} + ${#STOP_EXTRA[@]} )) -gt 0 ]; then
+    say "" "Stopping ${ROLES[*]} ${STOP_EXTRA[*]}..."
+    compose_cur stop ${ROLES[@]+"${ROLES[@]}"} ${STOP_EXTRA[@]+"${STOP_EXTRA[@]}"}
   fi
 
   # 4. database

@@ -77,7 +77,11 @@ GUIDE_BACKUPS="docs/backups.md"
 DB_CONNECTION_KEYS="DB_HOST DB_PORT DB_NAME DB_SSLMODE DB_CA_CERT"
 
 # services that are not app roles: the stop list of a stopped update never includes them
-NOT_APP_ROLES=" postgres redis valkey frontend superadmin migrations migrate tools victoriametrics victorialogs grafana fluentbit node_exporter postgres_exporter "
+NOT_APP_ROLES=" postgres redis valkey frontend superadmin migrations migrate tools backup backup_upload victoriametrics victorialogs grafana fluentbit node_exporter postgres_exporter "
+# the nightly backup of the bundled database (1.8.0+): stopped before the migrations, see stop_backup
+BACKUP_SERVICES="backup backup_upload"
+# the ones stop_backup stopped, started again by start_backup_again
+BACKUP_STOPPED=()
 
 NON_INTERACTIVE=false
 ASSUME_YES=false
@@ -970,12 +974,32 @@ step_1_8_0_project_name() {
   say "Set COMPOSE_PROJECT_NAME=$(project_name) in .env (the project name compose already uses), so the monitoring log filter knows it."
 }
 
+# Added in 1.8.0, phase pre (before the switch, so the new worker reads it): an install on its own Postgres has no
+# backup service, so BACKUP_NIGHTLY=false keeps worker's pp_backup_nightly_enabled at 0 and the last-dump alert
+# quiet. A value the admin set stays.
+step_1_8_0_backup_setting() {
+  [ -n "$(env_value DB_HOST)" ] || return 0
+  grep -q '^BACKUP_NIGHTLY=' .env && return 0
+  set_env_value BACKUP_NIGHTLY false
+  say "Set BACKUP_NIGHTLY=false in .env: your own Postgres has no nightly backup, so no backup alert fires."
+}
+
+# Added in 1.8.0, phase post: the bundled database gets the nightly backup by default. Print only, on an update
+# from a version before 1.8.0 (update()'s from) with the bundled database and no BACKUP_NIGHTLY in .env.
+step_1_8_0_backup_note() {
+  version_lt "$from" "1.8.0-0" || return 0
+  profile_active bundled-db || return 0
+  grep -q '^BACKUP_NIGHTLY=' .env && return 0
+  say "The bundled database is now backed up every night at 03:00 UTC to your S3 bucket (docs/backups.md, Nightly backup). Set BACKUP_NIGHTLY=false in .env if you take your own backups."
+}
+
 run_pre_env_steps() {
   step_1_8_0_project_name
   step_1_8_0_webhooks_port
   step_1_8_0_alert_from
   step_1_8_0_docker_root
   step_1_8_0_db_max_conns
+  step_1_8_0_backup_setting
 }
 
 run_switch_steps() {
@@ -986,6 +1010,7 @@ run_post_steps() {
   step_1_8_0_redis_volume
   step_1_8_0_obsolete_docs
   step_1_8_0_licence_note
+  step_1_8_0_backup_note
 }
 
 # ── --check ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1249,6 +1274,34 @@ start_previous() {
   fi
   say "Starting the previous version and waiting until it's healthy..."
   compose_cur up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" --remove-orphans "${services[@]}"
+}
+
+# The running version's nightly backup services (bundled database, 1.8.0+) stop before the first migration: a
+# running pg_dump holds locks a migration waits for. Every path that leaves the running version serving starts
+# them again (start_backup_again); the switch's up -d starts the new version's.
+stop_backup() {
+  local services service
+  BACKUP_STOPPED=()
+  services="$(compose_cur config --services 2>/dev/null || true)"
+  for service in $BACKUP_SERVICES; do
+    if grep -qx "$service" <<< "$services"; then
+      BACKUP_STOPPED+=("$service")
+    fi
+  done
+  [ ${#BACKUP_STOPPED[@]} -gt 0 ] || return 0
+  say "Stopping the nightly backup (${BACKUP_STOPPED[*]}) for the database update..."
+  if ! compose_cur stop "${BACKUP_STOPPED[@]}"; then
+    start_backup_again
+    die "Stopping the nightly backup failed (see the error above). The running version was not touched." \
+      "Re-run: ./update.sh ${VERSION}"
+  fi
+}
+
+start_backup_again() {
+  [ ${#BACKUP_STOPPED[@]} -gt 0 ] || return 0
+  if ! compose_cur up -d --no-deps "${BACKUP_STOPPED[@]}"; then
+    err "Warning: the nightly backup didn't start again; start it with: $(compose_hint) up -d --no-deps ${BACKUP_STOPPED[*]}"
+  fi
 }
 
 # After version $1 runs again on a database that has migrations of the newer version: the installed compose file
@@ -1995,6 +2048,9 @@ update() {
     ask_restore_point
   fi
 
+  # the nightly backup stops before the first migration of either mode (the live part below included)
+  stop_backup
+
   # 10. A stopped update first runs the files below its first stop migration while the old version still serves
   # (index Settled 11): they are expand-only, and migrate up marks a failed single-transaction file clean itself.
   # No plan is saved yet: a stop in this part leaves the old version serving, and a re-run plans again.
@@ -2015,6 +2071,7 @@ update() {
         # an earlier attempt may have left the roles stopped: the database is one the old version runs on
         compose_cur up -d --no-deps "${stop_list[@]}" || true
       fi
+      start_backup_again
       rm -f "$PLAN_FILE"
       if [ "$MU_STATE" = "failed" ]; then
         (( MU_AFTER <= db_before )) || warn_plain_up "$from"
@@ -2044,6 +2101,7 @@ update() {
         die "Stopping ${stop_list[*]} failed (see the error above). Re-run the same command."
       fi
       compose_cur up -d --no-deps "${stop_list[@]}" || true
+      start_backup_again
       rm -f "$PLAN_FILE"
       [ "$live_part" = false ] || warn_plain_up "$from"
       die "Stopping ${stop_list[*]} failed (see the error above); they were started again. ${db_text}" \
@@ -2052,6 +2110,7 @@ update() {
   fi
   if [ "$continuing" = false ]; then
     if ! write_restore_point "$from"; then
+      start_backup_again
       if [ "$update_mode" = "stopped" ]; then
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
@@ -2096,6 +2155,7 @@ update() {
       # every migration ran; only the setup after them (super admin, default email templates) failed
       err "The database has every migration of ${VERSION} (version ${MU_AFTER}); only the setup after the migrations failed (see the error above)."
       if [ "$update_mode" = "live" ]; then
+        start_backup_again
         rm -f "$PLAN_FILE"
         (( MU_AFTER <= db_before )) || warn_plain_up "$from"
         die "The old version is still serving; nothing was switched." "Re-run: ./update.sh ${VERSION}"
@@ -2108,6 +2168,7 @@ update() {
       exit 1
     fi
     if [ "$update_mode" = "live" ]; then
+      start_backup_again
       rm -f "$PLAN_FILE"
       if [ "$MU_STATE" = "failed" ]; then
         (( MU_AFTER <= db_before )) || warn_plain_up "$from"
@@ -2128,6 +2189,7 @@ update() {
     # is past the stop migration already: it never starts the old roles.
     if [ "$continuing" = false ] && [ "$MU_STATE" = "failed" ] && (( MU_AFTER >= db_before && MU_AFTER < stop_from )); then
       compose_cur up -d --no-deps "${stop_list[@]}" || true
+      start_backup_again
       rm -f "$PLAN_FILE"
       warn_plain_up "$from"
       die "The old version is serving again; nothing was switched." \
