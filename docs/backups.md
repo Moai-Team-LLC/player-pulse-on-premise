@@ -139,7 +139,22 @@ Anyone with access to the bucket can download them. Keep the bucket private
 and its keys limited to it ("Preparing Object Storage" in the
 [setup guide](setup-guide.md#preparing-object-storage)). The players'
 personal data fields stay encrypted in a dump with `PII_MASTER_KEY`, which no
-dump holds; the rest of the data (amounts, notes, history) is readable.
+dump holds. The rest is readable: amounts, notes, history, and the session
+keys of the linked WhatsApp numbers. Someone with a dump can act as those
+numbers until they are unlinked. If a dump leaks, unlink every WhatsApp number
+on the phone (Linked devices) and link it again in the CRM.
+
+The same S3 keys (`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are in `.env`
+and in every app container, and they can also delete or overwrite the dumps.
+So a leak of `.env`, or an attacker on the server, could remove your only
+copy off the server. Protect the dumps on the bucket's side:
+
+- turn on **versioning** for the bucket, so a deleted or overwritten dump can
+  still be recovered for a while (keep old versions for at least 14 days);
+- or, where your provider offers it, **object lock** (retention) on the
+  `backups/db/` prefix, so a dump can't be deleted before its retention ends;
+- or copy the dumps on to a second bucket or account whose keys aren't on
+  this server (your provider's replication, or `rclone sync` from elsewhere).
 
 #### Get a dump back
 
@@ -167,7 +182,8 @@ It reads the time the dump was taken from the file, shows it and asks before
 it changes anything (`--yes` skips the question). Then it:
 
 1. stops the CRM's services and the nightly backup;
-2. drops the database and creates it again from the dump;
+2. sets the current database aside (renamed `<DB_NAME>_pre_restore`) and
+   creates the database again from the dump;
 3. applies the database roles;
 4. brings the database up to the installed version, when the dump is older
    (the migrations run as in an update);
@@ -178,11 +194,30 @@ it changes anything (`--yes` skips the question). Then it:
 
 Everything entered after the dump was taken is lost. The CRM is stopped from
 step 1 to step 6: minutes for a database of a few GB, longer for a big one.
-Use a dump of the installed version or an older one. `restore.sh` checks
-the dump's version only after step 2: a dump newer than the installed
-version (or one taken during a failed migration) has already replaced the
-database when it stops, and it leaves the CRM stopped. Install the version
-the data came from, then run `./restore.sh --dump <file>` again.
+Use a dump of the installed version or an older one. Before it changes
+anything, `restore.sh` reads the dump's schema version and refuses a dump
+from a newer version (install the version the data came from, then restore)
+and a dump taken during a failed migration (use an older one). After a live
+rollback the database is newer than the installed version, which runs on it:
+a dump from before the rollback is accepted there.
+
+The restore needs free disk for a second copy of the database: the database
+from before the restore is kept, unchanged, until the restore finished, and
+dropped then. If a step fails, it is still there; run the same command again
+once fixed, or put it back (below).
+
+#### Putting the database from before a restore back
+
+When a restore failed and you want the old data back instead, with the CRM
+stopped (`<DB_USER>` and `<DB_NAME>` from `.env`):
+
+```bash
+C="docker compose -f docker-compose.on-premise.yml"
+$C exec -T postgres dropdb --force --if-exists -U <DB_USER> <DB_NAME>
+$C exec -T postgres psql -U <DB_USER> -d postgres -c 'ALTER DATABASE "<DB_NAME>_pre_restore" RENAME TO "<DB_NAME>"'
+$C exec -T postgres psql -U <DB_USER> -d postgres -c 'ALTER DATABASE "<DB_NAME>" WITH ALLOW_CONNECTIONS true'
+$C up -d --wait
+```
 
 After `restore.sh`, `update.sh --rollback` is refused: the previous version
 isn't the one the restored data belongs to. Update again instead.

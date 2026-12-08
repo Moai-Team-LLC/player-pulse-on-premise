@@ -1256,6 +1256,8 @@ put_back_previous() {
       cp -p "$item" .
     fi
   done
+  # a version from before restore.sh (1.7) gets none: the newer one calls subcommands that version lacks
+  [ -f "${PREVIOUS_DIR}/restore.sh" ] || rm -f restore.sh
   if [ -f ".env.pre-${current}" ]; then
     restore_env_from ".env.pre-${current}"
     rm -f ".env.pre-${current}"
@@ -1961,6 +1963,15 @@ update() {
     die "The database is newer than ${VERSION} (version ${MS_DB}; ${VERSION} knows up to ${MS_LATEST}). Nothing was changed." \
       "An update can't go onto a newer database. To go back one step use: ./update.sh --rollback"
   fi
+  # An installed version always has a schema: an empty database is a failed restore or a wrong DB_NAME, and
+  # migrating it would build a fresh CRM and, once healthy, rotate a real restore point away.
+  if [ "$MS_STATE" = "empty" ]; then
+    if [ "$plan_mode" = "stopped" ]; then
+      err "An earlier attempt of this update stopped ${plan_roles//,/, }; they may still be stopped."
+    fi
+    die "The database has no Player Pulse schema, but ${from} is installed. Nothing was changed." \
+      "Check DB_NAME in .env, or finish the restore first (./restore.sh, ${GUIDE_BACKUPS}), then re-run: ./update.sh ${VERSION}"
+  fi
   # A version found dirty here is never marked clean (migrate up runs without --clean-dirty): the earlier run may
   # have been killed after the database committed the file but before it wrote the clean mark (W02), and forcing
   # the version back would run the file twice. Only a failure migrate up itself just saw is marked clean by it.
@@ -1977,7 +1988,7 @@ update() {
     die "A database migration stopped halfway (version ${db_now}, dirty). The running version was not touched." \
       "Send this output to support."
   fi
-  # state behind or empty: the plan below; current: nothing to apply, migrate up still runs (a no-op for the
+  # state behind: the plan below; current: nothing to apply, migrate up still runs (a no-op for the
   # schema; it bootstraps the super admin and backfills the default email templates, as every update did)
   db_before="$db_now"
   if (( MS_STOP_FROM > 0 )); then
@@ -2275,12 +2286,15 @@ finish_update() {
     [ ! -d "$INSTALLED_POSTGRES_DIR" ] || cp -Rp "$INSTALLED_POSTGRES_DIR" "${PREVIOUS_NEW_DIR}/postgres"
     [ ! -d docs ] || cp -Rp docs "${PREVIOUS_NEW_DIR}/docs"
     [ ! -d backup ] || cp -Rp backup "${PREVIOUS_NEW_DIR}/backup"
+    # restore.sh belongs to its version (it calls that version's subcommands): a rollback puts the old one
+    # back, or removes it when the old version had none (put_back_previous)
+    [ ! -f restore.sh ] || cp -p restore.sh "${PREVIOUS_NEW_DIR}/"
     echo "$from" > "${PREVIOUS_NEW_DIR}/${BUNDLE_VERSION_FILE}"
     rm -rf "$PREVIOUS_DIR"
     mv "$PREVIOUS_NEW_DIR" "$PREVIOUS_DIR"
   fi
   rm -rf "$INSTALLED_POSTGRES_DIR"
-  for f in "$COMPOSE_FILE" install.sh preflight.sh "$RELEASE_FILE" .env.example README.md CHANGELOG.md THIRD_PARTY.md third-party.lock; do
+  for f in "$COMPOSE_FILE" install.sh preflight.sh restore.sh "$RELEASE_FILE" .env.example README.md CHANGELOG.md THIRD_PARTY.md third-party.lock; do
     [ ! -f "${STAGE}/bundle/${f}" ] || cp -p "${STAGE}/bundle/${f}" "$f"
   done
   for item in docs proxy monitoring postgres backup; do

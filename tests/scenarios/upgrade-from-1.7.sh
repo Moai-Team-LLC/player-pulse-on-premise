@@ -88,6 +88,19 @@ assert_upgraded() {
   check "DB_MAX_CONNS=10 was removed from .env" bash -c "! grep -q '^DB_MAX_CONNS=' '${DIR}/.env'"
   check ".env.pre-${TEST_VERSION} still has DB_MAX_CONNS" grep -q '^DB_MAX_CONNS=10$' "${DIR}/.env.pre-${TEST_VERSION}"
   check "no stale-copy box after a copy confirmed in this run" test ! -e "${DIR}/.update/env-copy-stale"
+  # the 1.8.0 files and notes an update from 1.7 brings (audit A1, A8)
+  check "restore.sh was installed and is executable" test -x "${DIR}/restore.sh"
+  check "restore.sh is 1.8.0's" grep -q '^SCRIPT_BUNDLE_VERSION="' "${DIR}/restore.sh"
+  check "the output has the licence note" grep -q '^The licence now lives in the database' "$UPD_LOG"
+  if [ -z "$(env_value DB_HOST "${DIR}/.env")" ]; then
+    check "BACKUP_NIGHTLY isn't written on a bundled database (on by default)" bash -c "! grep -q '^BACKUP_NIGHTLY=' '${DIR}/.env'"
+    check "the output has the nightly backup note" grep -q '^The bundled database is now backed up every night' "$UPD_LOG"
+  else
+    check_eq "BACKUP_NIGHTLY=false on an external database" "$(env_value BACKUP_NIGHTLY "${DIR}/.env")" "false"
+  fi
+  if env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -qx monitoring && [ -z "$(env_value WATCHDOG_URL "${DIR}/.env")" ]; then
+    check "the output warns about the missing watchdog" grep -q '^Monitoring has no watchdog' "$UPD_LOG"
+  fi
   if [ "$own" = own-snapshot ]; then
     check_eq ".update_log: restore (--own-snapshot skips the dump)" "$restore" "own-snapshot"
     check "the output says the dump was skipped" grep -q 'Skipping the database dump' "$UPD_LOG"

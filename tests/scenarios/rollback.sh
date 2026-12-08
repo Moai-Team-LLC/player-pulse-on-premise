@@ -75,6 +75,7 @@ rollback_variant() {
   (cd "$DIR" && bash -c "$hint_cmd") >"${log}.hintup" 2>&1 || fail "the printed command failed: ${hint_cmd}" "${log}.hintup"
   check "1.7.0 healthy after the printed command" wait_healthy "$P" 300
   check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$LEGACY_VERSION"
+  check "restore.sh is gone (${LEGACY_VERSION} has none; the newer one calls subcommands it lacks)" test ! -e "${DIR}/restore.sh"
   check_eq ".env restored: adapter profiles back" \
     "$(env_value COMPOSE_PROFILES "${DIR}/.env" | tr ',' '\n' | grep -xE 'voiso|mailgun' | sort | tr '\n' ' ')" "mailgun voiso "
   for role in api connector; do
@@ -136,6 +137,7 @@ check "no verify report" bash -c "! grep -q '^player-pulse verify, version ' '$l
 check "1.8.0-test healthy again" wait_healthy "$P" 300
 check_eq "migrate version unchanged by the rollback (extra1, not dirty)" "$(db_version "$DIR")" "${extra1} f"
 check_eq ".bundle_version" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
+check "restore.sh is still there after the rollback" test -x "${DIR}/restore.sh"
 check_eq "api runs ${TEST_VERSION}" "$(service_image "$P" api)" "${BACKEND_REPO}:${TEST_VERSION}"
 line="$(last_update_log_line "$DIR")"
 check_eq ".update_log: action" "$(log_field "$line" action)" "rollback"

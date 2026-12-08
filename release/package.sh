@@ -18,6 +18,8 @@
 #   --dry-run   print the archive's file list and the image list, build nothing
 #   --out       where the files go (default: dist/ in the repository root; a relative path is taken from the
 #               current directory)
+# Env: PP_PLUGIN_CACHE   a directory of Grafana plugin zips kept between runs (the test harness sets it): a zip
+#                        whose sha256 matches the lock is taken from there instead of downloaded
 set -euo pipefail
 
 usage() {
@@ -222,10 +224,22 @@ done
 for p in ${plugin_lines[@]+"${plugin_lines[@]}"}; do
   read -r p_id p_version p_url p_sum <<<"$p"
   zip="$work/plugin-${p_id}.zip"
-  echo "Downloading Grafana plugin ${p_id} ${p_version}"
-  curl -fsSL --retry 3 -o "$zip" "$p_url" || die "downloading ${p_url} failed. Nothing was built. Check the URL in $plugins_lock and the network, then run this again."
+  cached="${PP_PLUGIN_CACHE:+${PP_PLUGIN_CACHE}/${p_id}-${p_sum}.zip}"
+  if [ -n "$cached" ] && [ -f "$cached" ] && [ "$(sha256 "$cached" | cut -d' ' -f1)" = "$p_sum" ]; then
+    echo "Using cached Grafana plugin ${p_id} ${p_version}"
+    cp "$cached" "$zip"
+  else
+    echo "Downloading Grafana plugin ${p_id} ${p_version}"
+    # --max-time per attempt: a stalled connection fails and is retried instead of hanging the build
+    curl -fsSL --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 5 --retry-all-errors -o "$zip" "$p_url" \
+      || die "downloading ${p_url} failed. Nothing was built. Check the URL in $plugins_lock and the network, then run this again."
+  fi
   got="$(sha256 "$zip" | cut -d' ' -f1)"
   [ "$got" = "$p_sum" ] || die "${p_id}: the download's sha256 is ${got}, $plugins_lock says ${p_sum}. Nothing was built. Don't change the lock to match without checking where the file changed."
+  if [ -n "$cached" ] && [ ! -f "$cached" ]; then
+    mkdir -p "$PP_PLUGIN_CACHE"
+    cp "$zip" "${cached}.tmp" && mv "${cached}.tmp" "$cached"
+  fi
   unpacked="$work/plugin-${p_id}"
   mkdir -p "$unpacked"
   unzip -q "$zip" -d "$unpacked"

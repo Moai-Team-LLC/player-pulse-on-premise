@@ -27,6 +27,9 @@ LEGACY_VERSION="1.7.0"
 # the backend tag the 1.7.0 compose runs; the harness builds it from the 1.6.0 release branch
 LEGACY_BACKEND_TAG="1.6.0"
 HARNESS_LABEL="pp-test.harness=1"
+# update.sh's line for stopping app roles ("Stopping api worker ... for the database update...", "Stopping api..."),
+# not the nightly backup's ("Stopping the nightly backup (backup backup_upload) ..."), which a live update prints too
+ROLE_STOP_LINE='^Stopping [^(]*$'
 
 # Hostnames (index §5 / spec 07 §3.3) and the ports every scenario uses (one scenario runs at a time).
 CRM_HOST="crm.test"

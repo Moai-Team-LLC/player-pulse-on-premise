@@ -192,7 +192,11 @@ slow, and the error codes the Connector answers.
 The `worker` service carries out the CRM's background jobs in five queues:
 `interactive` (what users start: sends, calls), `grants` (bonus grants),
 `bulk` (campaigns and big batches), `maintenance` and `sweeps` (periodic
-jobs). `import` runs the imports.
+jobs). `import` runs the imports. The queue metrics, the alerts below and the
+dashboard **App: Jobs and queues** cover `interactive`, `bulk` and
+`maintenance` (and the two WhatsApp queues); in 1.8.0 `grants` and `sweeps`
+have no queue metrics yet. A stuck bonus grant shows in the job results of
+`worker` (kind `platform.bonus_grant.send`, result `failed`), not as a queue alert.
 
 | Alert                   | Severity | Fires when                                                             |
 | ----------------------- | -------- | ---------------------------------------------------------------------- |

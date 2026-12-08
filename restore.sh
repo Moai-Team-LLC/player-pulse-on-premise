@@ -60,6 +60,10 @@ DB_NAME=""
 # that writes the restore line, so update.sh --rollback refuses
 DB_TOUCHED=false
 RECORDED=false
+# the dump's schema version (schema_migrations), read in step 1
+DUMP_VERSION=""
+# the database as it was before the restore, renamed aside in step 4 and dropped only once a restore finished
+KEPT_DB=""
 
 usage() {
   echo "Player Pulse restore script for bundle ${SCRIPT_BUNDLE_VERSION}"
@@ -82,6 +86,10 @@ say() { printf '%s\n' "$@"; }
 err() { printf '%s\n' "$@" >&2; }
 die() {
   err "$@"
+  if [ -n "$KEPT_DB" ]; then
+    err "Your database from before the restore is kept, unchanged, as ${KEPT_DB}: ${GUIDE_BACKUPS}, section"
+    err "\"Putting the database from before a restore back\", says how to go back to it."
+  fi
   [ -z "$RUN_LOG" ] || err "The full output of this run is in ${RUN_LOG}."
   exit 1
 }
@@ -276,11 +284,87 @@ check_dump() {
     refuse "The dump holds the database ${dump_db}, but this install uses DB_NAME=${DB_NAME} (.env)." \
       "Use a dump of this install, or contact support."
   fi
+  check_dump_schema
   [ -z "$RESTORE_POINT" ] || return 0
   line="$(sed -n 's/^;[[:space:]]*Archive created at //p' <<< "$list" | head -n1)"
   [ -z "$line" ] || RESTORE_POINT="$(date -u -d "$line" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
   [ -n "$RESTORE_POINT" ] || refuse "The dump is a valid archive, but its creation time can't be read:" \
     "pass --restore-point <UTC time of the dump>."
+}
+
+# Step 1, dump: reads the dump's schema version and refuses, before anything changes, a dump this version can't
+# run on: no schema, taken during a failed migration, or from a newer version. A schema newer than this version
+# knows is accepted when the current database is at least as new: that is the state after a live rollback, which
+# this version runs on (the newer migrations are expand-only).
+check_dump_schema() {
+  local data line dirty out rc=0 latest live state
+  data="$(compose_cur exec -T postgres pg_restore --data-only --table=schema_migrations -f - < "$DUMP" 2>&1)" \
+    || refuse "Reading the schema version from ${DUMP} failed:" "$(printf '%s\n' "$data" | tail -n 5)"
+  # the table's COPY block: one "<version><TAB><t|f>" line
+  line="$(awk '/^COPY [^ ]*schema_migrations /{ getline; print; exit }' <<< "$data")"
+  DUMP_VERSION="${line%%$'\t'*}"
+  dirty="${line##*$'\t'}"
+  [[ "$DUMP_VERSION" =~ ^[0-9]+$ ]] || refuse "${DUMP} holds no Player Pulse schema version (schema_migrations is missing or empty)." \
+    "Use a dump of this install, or contact support."
+  [ "$dirty" = f ] || refuse "The dump was taken during a failed migration (schema ${DUMP_VERSION}, dirty)." \
+    "Use an older dump, or contact support."
+
+  say "Reading the schema version this version expects..."
+  out="$(compose_cur run --rm --no-deps -T migrate ./player-pulse migrate status --json < /dev/null 2>> "$RUN_LOG")" || rc=$?
+  line="$(json_line "$out")"
+  latest="$(json_field binary_latest "$line")"
+  live="$(json_field db_version "$line")"
+  state="$(json_field state "$line")"
+  if [ "$rc" -ne 0 ] || ! [[ "$latest" =~ ^[0-9]+$ && "$live" =~ ^[0-9]+$ ]] || [ -z "$state" ]; then
+    err "Reading the schema version failed (exit code ${rc}). The last lines it printed:"
+    printf '%s\n' "$out" | tail -n 20 >&2
+    refuse "The logs of that command are in the run log."
+  fi
+  if (( DUMP_VERSION > latest )); then
+    if [ "$state" = ahead ] && (( DUMP_VERSION <= live )); then
+      say "The dump's schema ${DUMP_VERSION} is newer than this version's ${latest}, as the current database's is"
+      say "(${live}, after a live rollback): this version runs on it."
+    else
+      refuse "The dump is from a newer version (schema ${DUMP_VERSION}, this version expects ${latest})." \
+        "Install the version it came from, then restore."
+    fi
+  fi
+}
+
+# psql as the database owner on the maintenance database; $1 = one SQL statement. Prints the rows, tuples only.
+pg_sql() {
+  compose_cur exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -At -U "$(env_value DB_USER)" -d postgres -c "$1"
+}
+
+db_exists() {
+  [ "$(pg_sql "SELECT 1 FROM pg_database WHERE datname = '$1'")" = 1 ]
+}
+
+# Renames database $1 to $2, after closing its connections (the monitoring exporter may hold some).
+rename_db() {
+  local i
+  pg_sql "ALTER DATABASE \"$1\" WITH ALLOW_CONNECTIONS false" || return 1
+  for i in 1 2 3 4 5; do
+    pg_sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$1' AND pid <> pg_backend_pid()" > /dev/null || true
+    if pg_sql "ALTER DATABASE \"$1\" RENAME TO \"$2\"" 2> /dev/null; then
+      return 0
+    fi
+    sleep "$i"
+  done
+  pg_sql "ALTER DATABASE \"$1\" RENAME TO \"$2\""
+}
+
+# After a finished restore: the database set aside in step 4 isn't needed any more. A failed drop only warns.
+drop_kept_db() {
+  local kept="$KEPT_DB"
+  [ -n "$kept" ] || return 0
+  KEPT_DB=""
+  if pg_sql "DROP DATABASE IF EXISTS \"${kept}\" WITH (FORCE)"; then
+    say "Removed ${kept}, the database from before the restore."
+  else
+    err "Warning: removing ${kept}, the database from before the restore, failed (above). It only takes disk space:"
+    err "  $(compose_hint) exec -T postgres dropdb --force -U $(env_value DB_USER) ${kept}"
+  fi
 }
 
 # Appends the restore to .update_log, once per run; $1 = ok | unhealthy | check-failed | not-started.
@@ -302,18 +386,32 @@ print_after() {
   say "  - Files deleted from storage within the last 35 days are still there; nothing to do for them."
 }
 
-# Step 4, bundled database: drop it and create it again from the dump, so tables a later migration added don't
-# survive; then the roles' grants and default privileges for the restored tables.
+# Step 4, bundled database: set the current database aside (renamed, never dropped here) and create it again
+# from the dump, so tables a later migration added don't survive; then the roles' grants and default privileges
+# for the restored tables. The database set aside is dropped once the restore finished (drop_kept_db).
 restore_dump() {
-  local db_user
+  local db_user kept="${DB_NAME:0:50}_pre_restore"
   db_user="$(env_value DB_USER)"
   say "Replacing the database ${DB_NAME} with ${DUMP}..."
   DB_TOUCHED=true
-  if ! compose_cur exec -T postgres dropdb --force --if-exists -U "$db_user" "$DB_NAME" \
-    || ! compose_cur exec -T postgres pg_restore --create -U "$db_user" -d postgres < "$DUMP"; then
+  if db_exists "$kept"; then
+    # an earlier attempt already set the database aside: what DB_NAME holds now is that attempt's restore
+    KEPT_DB="$kept"
+    say "The database from before the first restore attempt is kept as ${kept}; replacing ${DB_NAME} again."
+    compose_cur exec -T postgres dropdb --force --if-exists -U "$db_user" "$DB_NAME" \
+      || die_stopped "Removing the earlier attempt's database ${DB_NAME} failed (above)."
+  elif db_exists "$DB_NAME"; then
+    say "Setting the current database aside as ${kept} until the restore is finished..."
+    rename_db "$DB_NAME" "$kept" \
+      || die_stopped "Setting the current database aside failed (above); it was not changed. If it now refuses" \
+        "connections: $(compose_hint) exec -T postgres psql -U ${db_user} -d postgres -c 'ALTER DATABASE \"${DB_NAME}\" WITH ALLOW_CONNECTIONS true'"
+    KEPT_DB="$kept"
+  fi
+  if ! compose_cur exec -T postgres pg_restore --create -U "$db_user" -d postgres < "$DUMP"; then
     record check-failed
-    die "Restoring the dump failed (above). The CRM is stopped and the database may be empty." \
-      "Fix the cause and run the same command again: ${RERUN}"
+    die "Restoring the dump failed (above). The CRM is stopped." \
+      "Fix the cause (free disk space: the restore needs room for a second copy of the database) and run the" \
+      "same command again: ${RERUN}"
   fi
   say "Applying the database roles..."
   if ! ./postgres/apply-roles.sh "$COMPOSE_FILE"; then
@@ -345,7 +443,10 @@ migrate_schema() {
       die_stopped "The restored database was taken during a failed migration (version ${db_version}, dirty). Use an older dump, or contact support."
       ;;
     ahead)
-      die_stopped "The restored database is from a newer version (schema ${db_version}, this version expects ${latest}). Install the version it came from, then restore."
+      # a dump from a newer version was refused in step 1; here it is the state after a live rollback (expand-only
+      # migrations this version runs on), or a recovered external database: the checks and verify below decide
+      say "The schema is at version ${db_version}, newer than this version's ${latest} (the state after a live"
+      say "rollback): this version runs on it; the checks below confirm it."
       ;;
     empty)
       die_stopped "The restored database has no schema: it doesn't hold a Player Pulse database. Check the dump or the recovered database."
@@ -550,6 +651,7 @@ restore() {
   # 7. start, 8. verify, 9. record, 10. after
   start_and_verify
   record ok
+  drop_kept_db
   say "" "The restore is finished: the database is back at ${RESTORE_POINT} (schema ${DB_AFTER}) and the CRM runs."
   print_after
 }

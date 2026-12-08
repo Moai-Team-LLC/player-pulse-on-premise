@@ -80,6 +80,10 @@ check ".update_log: the restore line says result=ok" bash -c "grep 'action=resto
 check_eq ".update_log: source" "$(log_field "$(grep 'action=restore' "${DIR}/.update_log")" source)" "manual.dump"
 check_eq "migrate version = the top, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 check "super admin login after the restore" sa_login "$DIR" "${DIR}/initial-admin-password"
+# audit A2: the database was set aside, not dropped, and removed only once the restore finished
+check "the database was set aside before the dump went in" grep -q '^Setting the current database aside as ' "$log"
+check "the database set aside was removed after the restore" grep -q '^Removed .*_pre_restore, the database from before the restore' "$log"
+check_eq "no *_pre_restore database is left" "$(db_sql "$DIR" "SELECT count(*) FROM pg_database WHERE datname LIKE '%\\_pre\\_restore'")" "0"
 
 step "an older schema: update to 1.8.1-live (one extra migration), then restore the same dump"
 extra1=$((MIGRATION_TOP + 1))

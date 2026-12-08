@@ -56,6 +56,8 @@ LEGACY_COMMIT="$(git -C "$BACKEND_DIR" rev-parse "${BACKEND_LEGACY_REF}^{commit}
 
 mkdir -p "$BUILD_DIR" "$BUNDLE_DIR"
 LOG="${BUILD_DIR}/build.log"
+# every bundle's package.sh takes the Grafana plugin zips from here after the first download (sha256-checked)
+export PP_PLUGIN_CACHE="${BUILD_DIR}/plugin-cache"
 : >"$LOG"
 STARTED="$SECONDS"
 # every product version the harness builds (the backend, frontend and super-admin images of each)

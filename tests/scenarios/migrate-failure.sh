@@ -51,7 +51,7 @@ assert_serving
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 check_eq "migrate status: not dirty" "$(migrate_status_field "$DIR" dirty)" "false"
 check_eq "migrate status: state current (1.8.0-test's schema)" "$(migrate_status_field "$DIR" state)" "current"
-check "no Stopping line (a live update)" bash -c "! grep -q '^Stopping ' '$log'"
+check "no Stopping line (a live update)" bash -c "! grep -q '${ROLE_STOP_LINE}' '$log'"
 
 step "live: the re-run the message asks for"
 log="${PP_TEST_WORK}/${P}.badmig.rerun.log"
@@ -71,7 +71,7 @@ log="${PP_TEST_WORK}/${P}.badmigsingle.log"
 if run_update "$DIR" "$log" 1.8.1-badmigsingle --offline "$(bundle_path badmigsingle)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
-check "the roles were stopped for the stop migration" grep -q '^Stopping ' "$log"
+check "the roles were stopped for the stop migration" grep -q "$ROLE_STOP_LINE" "$log"
 check "the old version is serving again" grep -q 'old version is serving again' "$log"
 if grep -q 'To get back to the state before the update' "$log"; then
   fail "the message sends the admin to the restore point although nothing was left behind" "$log"
@@ -90,7 +90,7 @@ fi
 check "no *.dump.partial is left in backups/ (W39)" test -z "$(find "${DIR}/backups" -name '*.dump.partial')"
 check "the restore point itself was written" test -n "$(find "${DIR}/backups" -name 'pre-update-*.dump')"
 # the restore point is taken after the app roles stopped, so it holds every write the old version made
-stop_line="$(grep -n '^Stopping ' "$log" | head -n1 | cut -d: -f1)"
+stop_line="$(grep -n "$ROLE_STOP_LINE" "$log" | head -n1 | cut -d: -f1)"
 dump_line="$(grep -n '^Writing the restore point' "$log" | head -n1 | cut -d: -f1)"
 [ -n "$stop_line" ] && [ -n "$dump_line" ] && [ "$stop_line" -lt "$dump_line" ] \
   || fail "the restore point wasn't written after the app roles stopped (stop line '${stop_line}', dump line '${dump_line}')" "$log"
@@ -160,7 +160,7 @@ if run_update "$DIR" "$log" 1.8.1-badmigbelow --offline "$(bundle_path badmigbel
 fi
 check "the failure is in the live part" grep -q "^Running the database migrations below $((MIGRATION_TOP + 2)) while ${TEST_VERSION} keeps serving" "$log"
 check "the message says the old version still serves and nothing was stopped" grep -q 'old version is still serving; nothing was stopped' "$log"
-check "nothing was stopped" bash -c "! grep -q '^Stopping ' '$log'"
+check "nothing was stopped" bash -c "! grep -q '${ROLE_STOP_LINE}' '$log'"
 check "no restore point was written" bash -c "! grep -q '^Writing the restore point' '$log'"
 check_eq "no new dump in backups/" "$(find "${DIR}/backups" -name 'pre-update-*.dump' 2>/dev/null | wc -l | tr -d ' ')" "$dumps_before"
 assert_serving
@@ -220,8 +220,8 @@ run_update_watched "$DIR" "$log" 1.8.1-livepart --offline "$(bundle_path livepar
 say "ok  update.sh 1.8.1-livepart exited 0"
 check "the output has the live part below ${extra2}" grep -q "^Running the database migrations below ${extra2} while ${TEST_VERSION} keeps serving" "$log"
 check "the live part ran up to ${extra1}" grep -q "^The migrations up to ${extra1} ran in " "$log"
-assert_before "$log" '^The migrations up to ' '^Stopping '
-assert_before "$log" '^Stopping ' '^Writing the restore point'
+assert_before "$log" '^The migrations up to ' "$ROLE_STOP_LINE"
+assert_before "$log" "$ROLE_STOP_LINE" '^Writing the restore point'
 assert_before "$log" '^Writing the restore point' "^Running the database migrations of 1.8.1-livepart"
 [ "$LIVE_SEEN" = true ] || fail "the live part was never seen running" "$log"
 for role in $APP_ROLE_LIST; do
