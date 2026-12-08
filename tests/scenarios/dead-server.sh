@@ -6,6 +6,11 @@
 # Then, on the same managed database, update.sh to a release that changes roles.sql and has a stop migration
 # (PITR question and UTC target, no dump, roles as the admin user over TLS, migrate over verify-full, exit 0)
 # and update.sh --rollback (migrate down). Audit W24.
+# W2 (on-prem spec 10): the external-DB install has no backup service and BACKUP_NIGHTLY=false; ./restore.sh
+# --pitr-time <now> runs on the rebuilt install (the flow only); a database updated by 1.8.1-live is refused by
+# install.sh --existing-env with 1.8.0-test ("newer than"). Then a bundled-database server dies: install.sh
+# --existing-env without --restore-dump is refused before any container, with the kept dump it comes back through
+# restore.sh with the tenant and the old super admin.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -60,6 +65,10 @@ check_eq "DB_SSLMODE" "$(env_value DB_SSLMODE "${DIR}/.env")" "verify-full"
 check "super admin login" sa_login "$DIR" "${DIR}/initial-admin-password"
 check "create tenant pp-test-before" create_tenant pp-test-before
 check_eq "the tenant is in the external DB" "$(tenant_count "$DIR" pp-test-before)" "1"
+# the nightly backup is for the bundled database only (D-77, spec 13 §3.7): no service, and the alert gate off
+services="$(pp_compose "$DIR" config --services)"
+check "config --services lists neither backup nor backup_upload" bash -c "! grep -qxE 'backup|backup_upload' <<<'${services}'"
+check_eq "BACKUP_NIGHTLY in .env" "$(env_value BACKUP_NIGHTLY "${DIR}/.env")" "false"
 cp -p "${DIR}/.env" "${SAVED}/env"
 cp -p "${DIR}/initial-admin-password" "${SAVED}/initial-admin-password"
 ca_rel="$(env_value DB_CA_CERT "${DIR}/.env")"
@@ -118,6 +127,18 @@ check "the elapsed time is printed" grep -qE '^Took [0-9]+m [0-9]+s\.$' "$log"
 changed="$(diff <(grep -v '^TRUSTED_PROXIES=' "${SAVED}/env") <(grep -v '^TRUSTED_PROXIES=' "${DIR}/.env") | grep -E '^[<>]' | cut -c3- | cut -d= -f1 | sort -u | tr '\n' ' ' || true)"
 check_eq "keys of .env changed against the saved copy (TRUSTED_PROXIES aside)" "$changed" ""
 check "super admin login on the new server" sa_login "$DIR" "${SAVED}/initial-admin-password"
+
+# The external-database restore flow (on-prem spec 04): the provider's PITR is not run here, so the data stays as it
+# is; restore.sh stops the roles, reads the schema, runs the after-restore checks, starts and verifies.
+step "./restore.sh --pitr-time <now> on the external Postgres (the flow only)"
+log="${PP_TEST_WORK}/${P}.restore-pitr.log"
+(cd "$DIR" && ./restore.sh --pitr-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --yes --non-interactive </dev/null) >"$log" 2>&1 \
+  || fail "restore.sh --pitr-time failed" "$log"
+say "ok  restore.sh --pitr-time exited 0"
+check "healthy after the restore" wait_healthy "$P" 300
+check "player-pulse verify ran" grep -q '^player-pulse verify, version ' "$log"
+check ".update_log: action=restore source=pitr result=ok" bash -c "tail -n1 '${DIR}/.update_log' | grep -qE 'action=restore source=pitr .*result=ok\$'"
+check_eq "the tenant made before is still there" "$(tenant_count "$DIR" pp-test-before)" "1"
 
 # The managed-database update path (audit W24): the same install, now updated to 1.8.1-managed, a healthy
 # release whose roles.sql differs and whose one extra migration is its stop migration. Against a managed
@@ -204,5 +225,110 @@ fi
 check "the download passes a connect timeout and a stall limit" grep -qE -- '--connect-timeout 15 --speed-limit 1024 --speed-time 60' "${shim}/curl.args"
 check "the failure names the firewall or proxy and --offline" bash -c "grep -q 'firewall' '$log' && grep -q -- '--offline' '$log'"
 check "1.8.1-next still healthy" wait_healthy "$P" 60
+
+# destroy_server: the project's containers, volumes and networks go, and its install directory; the harness's own
+# containers (RustFS, the external Postgres: label pp-test.project) stay.
+destroy_server() {
+  local kind ids
+  for kind in container volume network; do
+    case "$kind" in
+      container) ids="$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ;;
+      volume) ids="$(docker volume ls -q --filter "label=com.docker.compose.project=${P}")" ;;
+      network) ids="$(docker network ls -q --filter "label=com.docker.compose.project=${P}")" ;;
+    esac
+    # shellcheck disable=SC2086
+    [ -z "$ids" ] || case "$kind" in
+      container) docker rm -f -v $ids >/dev/null ;;
+      volume) docker volume rm -f $ids >/dev/null ;;
+      network) docker network rm $ids >/dev/null ;;
+    esac
+  done
+  rm -rf "$DIR"
+}
+
+# assert_no_app_container: no app role of project $P has a container (install.sh may have started the frontend
+# and the cache before it stopped; no app role).
+assert_no_app_container() {
+  local role
+  for role in "${APP_ROLES[@]}"; do
+    [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=${role}" --filter "label=com.docker.compose.oneoff=False")" ] \
+      || fail "an ${role} container exists after the refused install"
+  done
+  say "ok  no app container"
+}
+
+step "a database ahead of the bundle: updated by 1.8.1-live, then install.sh --existing-env with ${TEST_VERSION}"
+export PGPASSWORD="$EXT_PG_PASSWORD"
+# 1.8.1-live sorts before 1.8.1-next (pre-release order), so update.sh refuses it from 1.8.1-next: back one step
+# to ${TEST_VERSION} first (the last .update_log line is the update to 1.8.1-next)
+log="${PP_TEST_WORK}/${P}.next.rollback.log"
+run_update "$DIR" "$log" --rollback --yes || fail "update.sh --rollback from 1.8.1-next failed" "$log"
+check_eq ".bundle_version after the rollback" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
+log="${PP_TEST_WORK}/${P}.update-live.log"
+run_update "$DIR" "$log" 1.8.1-live --offline "$(bundle_path nextlive)" --yes || fail "the update to 1.8.1-live failed" "$log"
+check_eq "migrate version = extra1" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) f"
+cp -p "${DIR}/.env" "${SAVED}/env-live"
+destroy_server
+extract_bundle "$bundle" "$DIR"
+mkdir -p "${DIR}/certs"
+cp "${certs}/ca.crt" "${DIR}/${ca_rel}"
+chmod 644 "${DIR}/${ca_rel}"
+log="${PP_TEST_WORK}/${P}.dead-server-ahead.log"
+rc=0
+run_logged "$log" "${DIR}/install.sh" --existing-env="${SAVED}/env-live" --env-copied --non-interactive --offline="$bundle" || rc=$?
+unset PGPASSWORD
+[ "$rc" = 1 ] || fail "install.sh --existing-env of ${TEST_VERSION} on a newer database exited ${rc}, expected 1" "$log"
+say "ok  install.sh exited 1"
+check "the message says the database is newer than ${TEST_VERSION}" grep -q "This database is newer than ${TEST_VERSION}" "$log"
+check_eq "the database is untouched" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) f"
+assert_no_app_container
+
+# A bundled-database server dies (on-prem spec 07): its dump and its .env were kept off the server. The project goes
+# first: the next install publishes the same host ports. Everything of the server goes, the dump and .env stay.
+step "dead server on a bundled database: install, a tenant, a dump; the server dies"
+cleanup_project "$P"
+new_project dead-server-bundled
+start_s3
+fresh_install live no
+check "healthy" wait_healthy "$P" 300
+check "super admin login" sa_login "$DIR" "${DIR}/initial-admin-password"
+check "create tenant pp-test-bundled" create_tenant pp-test-bundled
+KEPT="${PP_TEST_WORK}/${P}-kept"
+mkdir -p "$KEPT"
+chmod 700 "$KEPT"
+PROJECTS+=("${P}-kept")
+pp_compose "$DIR" exec -T postgres pg_dump -Fc -U "$(env_value DB_USER "${DIR}/.env")" "$(env_value DB_NAME "${DIR}/.env")" \
+  >"${KEPT}/kept.dump" 2>"${KEPT}/pg_dump.err" || fail "pg_dump failed" "${KEPT}/pg_dump.err"
+check "the dump is not empty" test -s "${KEPT}/kept.dump"
+cp -p "${DIR}/.env" "${KEPT}/env"
+cp -p "${DIR}/initial-admin-password" "${KEPT}/initial-admin-password"
+destroy_server
+check_eq "no container of the project left" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ""
+
+step "install.sh --existing-env without --restore-dump on a bundled database: refused, nothing started"
+extract_bundle "$bundle" "$DIR"
+log="${PP_TEST_WORK}/${P}.dead-server-nodump.log"
+rc=0
+run_logged "$log" "${DIR}/install.sh" --existing-env="${KEPT}/env" --env-copied --non-interactive --offline="$bundle" || rc=$?
+[ "$rc" = 1 ] || fail "install.sh --existing-env of a bundled database without a dump exited ${rc}, expected 1" "$log"
+say "ok  install.sh exited 1"
+check "the message says the old install used the bundled database" grep -q 'has no DB_HOST: that install used the bundled database' "$log"
+check "the message names --restore-dump" grep -q -- '--restore-dump' "$log"
+check_eq "no container of the compose project" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ""
+rm -rf "$DIR"
+
+step "install.sh --existing-env --restore-dump on the new server"
+extract_bundle "$bundle" "$DIR"
+log="${PP_TEST_WORK}/${P}.dead-server-bundled.log"
+t0="$SECONDS"
+run_logged "$log" "${DIR}/install.sh" --existing-env="${KEPT}/env" --restore-dump="${KEPT}/kept.dump" --env-copied --non-interactive \
+  --offline="$bundle" || fail "install.sh --existing-env --restore-dump failed" "$log"
+say "the bundled dead-server install took $((SECONDS - t0)) s"
+check "healthy" wait_healthy "$P" 300
+check "the elapsed time is printed" grep -qE '^Took [0-9]+m [0-9]+s\.$' "$log"
+check_eq "the tenant made before is there" "$(tenant_count "$DIR" pp-test-bundled)" "1"
+check "no initial-admin-password (the old super admin stays)" test ! -e "${DIR}/initial-admin-password"
+check "the old super admin logs in" sa_login "$DIR" "${KEPT}/initial-admin-password"
+check_eq ".update_log: the restore line" "$(log_field "$(last_update_log_line "$DIR")" action) $(log_field "$(last_update_log_line "$DIR")" result)" "restore ok"
 
 scenario_end
