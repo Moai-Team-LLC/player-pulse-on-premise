@@ -321,7 +321,7 @@ assert_doctor_after_install() {
   assert_no_secret_in "$out" "${dir}/.env" "$INSTALL_SECRETS"
   tools_run "$dir" doctor --list --json 2>/dev/null | jq -r '.[].code' | sort -u >"$list"
   [ -s "$list" ] || fail "doctor --list --json printed no code"
-  sed -nE 's/^### (PP-[A-Z]+-[0-9]+).*/\1/p' "${dir}/docs/checks.md" | sort -u >"$docs"
+  sed -nE 's/^### (PP-[A-Z0-9]+-[0-9]+).*/\1/p' "${dir}/docs/checks.md" | sort -u >"$docs"
   missing="$(comm -23 "$list" "$docs" | paste -sd' ' -)"
   extra="$(comm -13 "$list" "$docs" | paste -sd' ' -)"
   check_eq "codes of doctor --list without a ### heading in docs/checks.md" "$missing" ""
