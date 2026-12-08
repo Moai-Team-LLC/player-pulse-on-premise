@@ -16,8 +16,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0 # the release tags, for the MIGRATE_STOP_APP check against the previous manifest
 
       - name: shellcheck
         run: git ls-files -z '*.sh' | xargs -0 shellcheck
@@ -203,12 +201,9 @@ jobs:
             echo "update.sh: needs the exact line SCRIPT_BUNDLE_VERSION=\"$version\" (found '$update_version')"
             failed=1
           fi
-          for n in $(manifest_value MIGRATE_STOP_APP); do
-            if ! [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]]; then
-              echo "release.env: MIGRATE_STOP_APP holds '$n', only whole migration numbers without leading zeros (49, not 000049)"
-              failed=1
-            fi
-          done
+          # Which migrations stop the app comes from the backend image (migrate status: StopAppMigrations, kept for
+          # as long as an update can cross them, checked by its TestManifestComplete); release.env only overrides
+          # the roles.
           app_roles=" api connector webhooks worker import whatsapp "
           services=" $(docker compose -f docker-compose.on-premise.yml --env-file .env.example --profile '*' config --services | tr '\n' ' ') "
           for role in $(manifest_value MIGRATE_STOP_ROLES); do
@@ -219,42 +214,3 @@ jobs:
           done
           [ "$failed" -eq 0 ]
           echo "bundle version $version OK"
-
-      # A release that still accepts an old UPGRADE_FROM_MIN must keep stopping the app for every migration the
-      # releases in between stopped it for: an install on UPGRADE_FROM_MIN updates straight to this version and runs
-      # all of them in one go. The previous release's manifest comes from its tag (a tag without one is skipped).
-      - name: MIGRATE_STOP_APP covers the UPGRADE_FROM_MIN window
-        run: |
-          set -euo pipefail
-          manifest_value() { sed -n "s/^$2=//p" "$1" | tr -d '"'; }
-          version="$(manifest_value release.env BUNDLE_VERSION)"
-          min="$(manifest_value release.env UPGRADE_FROM_MIN)"
-          core="${version%%-*}"
-          prev="$({ git tag --list 'v[0-9]*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; printf '%s\n' "$core"; } \
-            | sort -uV | awk -v c="$core" '$0 == c { print p; exit } { p = $0 }')"
-          if [ -z "$prev" ]; then
-            echo "no release tag below $core, nothing to compare"
-            exit 0
-          fi
-          prev_manifest="$(mktemp)"
-          if ! git show "v${prev}:release.env" > "$prev_manifest" 2>/dev/null; then
-            rm -f "$prev_manifest"
-            echo "v${prev} has no release manifest, nothing to compare"
-            exit 0
-          fi
-          if [ "$(printf '%s\n%s\n' "$prev" "$min" | sort -V | tail -n 1)" = "$min" ]; then
-            rm -f "$prev_manifest"
-            echo "UPGRADE_FROM_MIN $min is v${prev} or newer: its migrations are already applied, nothing to compare"
-            exit 0
-          fi
-          failed=0
-          current_stop=" $(manifest_value release.env MIGRATE_STOP_APP | tr -s ' ') "
-          for n in $(manifest_value "$prev_manifest" MIGRATE_STOP_APP); do
-            if [[ "$current_stop" != *" $n "* ]]; then
-              echo "release.env: MIGRATE_STOP_APP lacks $n, which v${prev} stops the app for, and UPGRADE_FROM_MIN $min still updates straight to $core. Keep $n, or raise UPGRADE_FROM_MIN to v${prev} or newer"
-              failed=1
-            fi
-          done
-          rm -f "$prev_manifest"
-          [ "$failed" -eq 0 ]
-          echo "MIGRATE_STOP_APP covers v${prev} (UPGRADE_FROM_MIN $min) OK"
