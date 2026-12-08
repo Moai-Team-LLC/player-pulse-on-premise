@@ -90,13 +90,14 @@ RESTORE_POINT=""
 RUN_LOG=""
 TEE_PID=""
 # the migration plan from the staged image (migrate_status): DB version, dirty, newest version it knows, state,
-# first stop-the-app migration (0 = none), its note and roles (space-separated; empty = every app role)
+# first stop-the-app migration (0 = none), the notes of every pending one ("Migration N <note>." lines) and the
+# union of their roles (space-separated; empty = every app role)
 MS_DB=""
 MS_DIRTY=""
 MS_LATEST=""
 MS_STATE=""
 MS_STOP_FROM=0
-MS_STOP_NOTE=""
+MS_STOP_NOTES=""
 MS_STOP_ROLES=""
 # the result of the last migrate_up: exit code, state (empty when its output didn't parse), version after,
 # versions it marked clean and retried (space-separated), its one-line error
@@ -385,7 +386,8 @@ json_number() {
 # (JSON logs) goes to the run log, and to the screen on a failure. Returns 1 after printing why when the command
 # fails or a field is missing.
 migrate_status() {
-  local out json rc=0 errlog="${STAGE}/migrate-status.log" entry="" role
+  local out json rc=0 errlog="${STAGE}/migrate-status.log" entries="" entry first=false ok=true role roles all=false
+  local version note
   out="$("$1" run --rm --no-deps -T migrate ./player-pulse migrate status --json 2> "$errlog" < /dev/null)" || rc=$?
   json="$(printf '%s\n' "$out" | grep -E '^\{' | tail -n1 || true)"
   MS_DB="$(json_number "$json" db_version)"
@@ -394,19 +396,30 @@ migrate_status() {
   MS_STATE="$(json_string "$json" state)"
   MS_STOP_FROM="$(json_number "$json" stop_from)"
   MS_STOP_FROM="${MS_STOP_FROM:-0}"
-  MS_STOP_NOTE=""
+  MS_STOP_NOTES=""
   MS_STOP_ROLES=""
   if (( MS_STOP_FROM > 0 )); then
-    # the stop_app entry of the first stop migration: {"version":N,"roles":[...],"note":"..."}
-    entry="$(grep -oE '\{"version":[0-9]+,"roles":(\[[^]]*\]|null),"note":"([^"\\]|\\.)*"\}' <<< "$json" | grep -E "^\\{\"version\":${MS_STOP_FROM}," | head -n1 || true)"
-    MS_STOP_NOTE="$(json_string "$entry" note)"
-    MS_STOP_ROLES="$(sed -nE 's/.*"roles":\[([^]]*)\].*/\1/p' <<< "$entry" | tr -d '"' | tr ',' ' ')"
-    for role in $MS_STOP_ROLES; do
-      [[ "$role" =~ ^[a-z0-9_-]+$ ]] || entry=""
-    done
+    # every pending stop migration: {"version":N,"roles":[...],"note":"..."}. The roles to stop are the union of
+    # their roles (one with [] = every app role): migrate up runs all of them, the later ones included.
+    entries="$(grep -oE '\{"version":[0-9]+,"roles":(\[[^]]*\]|null),"note":"([^"\\]|\\.)*"\}' <<< "$json" || true)"
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      version="$(json_number "$entry" version)"
+      [ "$version" != "$MS_STOP_FROM" ] || first=true
+      note="$(json_string "$entry" note)"
+      [ -z "$note" ] || MS_STOP_NOTES+="${MS_STOP_NOTES:+$'\n'}Migration ${version} ${note}."
+      roles="$(sed -nE 's/.*"roles":\[([^]]*)\].*/\1/p' <<< "$entry" | tr -d '"' | tr ',' ' ')"
+      [ -n "${roles// /}" ] || all=true
+      for role in $roles; do
+        [[ "$role" =~ ^[a-z0-9_-]+$ ]] || ok=false
+        [[ " ${MS_STOP_ROLES} " == *" ${role} "* ]] || MS_STOP_ROLES+="${MS_STOP_ROLES:+ }${role}"
+      done
+    done <<< "$entries"
+    [ "$first" = true ] || ok=false
+    [ "$all" = false ] || MS_STOP_ROLES=""
   fi
   if [ "$rc" -ne 0 ] || [ -z "$MS_DB" ] || [ -z "$MS_DIRTY" ] || [ -z "$MS_LATEST" ] ||
-    [[ " empty behind current ahead dirty " != *" ${MS_STATE:-x} "* ]] || { (( MS_STOP_FROM > 0 )) && [ -z "$entry" ]; }; then
+    [[ " empty behind current ahead dirty " != *" ${MS_STATE:-x} "* ]] || [ "$ok" = false ]; then
     tail -n 20 "$errlog" >&2 2>/dev/null || true
     if [ "$rc" -ne 0 ]; then
       err "Reading the database state with the new image failed (player-pulse migrate status, exit ${rc}):"
@@ -424,8 +437,10 @@ migrate_status() {
 # not die with the terminal: HUP is ignored while it runs (the compose client and everything it starts inherit
 # that), its logs (stderr) go to ${STAGE}/migrate.log and are printed when it ends, and the result (stdout, one
 # JSON line) to ${STAGE}/migrate.json. Output that doesn't parse counts as a failure (MU_RC 1, MU_STATE empty).
+# So does an `after` below $2, the version the database was at before this step: migrate up reports 0 when it
+# fails before it reads the version (connect, ping), which says nothing about the database.
 migrate_up() {
-  local args=(./player-pulse migrate up) json
+  local args=(./player-pulse migrate up) json floor="${2:-0}"
   [ -z "$1" ] || args+=(--to "$1")
   args+=(--json)
   trap '' HUP
@@ -444,6 +459,11 @@ migrate_up() {
     err "Couldn't read the result of player-pulse migrate up (exit ${MU_RC}). Its output:"
     tail -n 20 "${STAGE}/migrate.json" >&2 || true
     [ "$MU_RC" -eq 0 ] || [ "$MU_RC" -eq 1 ] || err "This script called the tool wrongly: send this output to support."
+    [ "$MU_RC" -ne 0 ] || MU_RC=1
+  elif (( MU_AFTER < floor )); then
+    err "player-pulse migrate up (exit ${MU_RC}) reported version ${MU_AFTER}, below the version the database was at (${floor}): the state of the database is unknown."
+    MU_STATE=""
+    MU_AFTER=""
     [ "$MU_RC" -ne 0 ] || MU_RC=1
   fi
 }
@@ -1750,13 +1770,23 @@ update() {
   fi
   if [ "$update_mode" = "stopped" ]; then
     # the roles to stop: release.env's override (set in step 4), else the ones the earlier attempt stopped, else
-    # the image's list for its first stop migration (empty = every app role)
+    # the image's roles for its pending stop migrations (empty = every app role). A continued attempt with stop
+    # migrations still pending stops their roles too.
     if [ -z "$stop_roles_declared" ]; then
       stop_roles_src="$MS_STOP_ROLES"
       if [ "$continuing" = true ]; then
         stop_roles_src="$(plan_field stop_roles)"
         [ "$stop_roles_src" != "all" ] || stop_roles_src=""
         stop_roles_src="${stop_roles_src//,/ }"
+        if [ -n "$stop_roles_src" ] && (( MS_STOP_FROM > 0 )); then
+          if [ -z "$MS_STOP_ROLES" ]; then
+            stop_roles_src=""
+          else
+            for role in $MS_STOP_ROLES; do
+              [[ " ${stop_roles_src} " == *" ${role} "* ]] || stop_roles_src+=" ${role}"
+            done
+          fi
+        fi
       fi
       if ! set_stop_list "$stop_roles_src"; then
         [ "$continuing" = false ] || die "Nothing more was changed; contact support."
@@ -1778,11 +1808,11 @@ update() {
   elif [ "$update_mode" = "stopped" ]; then
     if [ "$stop_roles_log" = "all" ]; then
       say "This update stops the CRM while the database is updated."
-      [ -z "$MS_STOP_NOTE" ] || say "Migration ${stop_from} ${MS_STOP_NOTE}."
+      [ -z "$MS_STOP_NOTES" ] || say "$MS_STOP_NOTES"
       say "Staff can't work and integrations get errors until the new version is up."
     else
       say "This update stops ${stop_list[*]} while the database is updated."
-      [ -z "$MS_STOP_NOTE" ] || say "Migration ${stop_from} ${MS_STOP_NOTE}."
+      [ -z "$MS_STOP_NOTES" ] || say "$MS_STOP_NOTES"
       say "Everything else keeps serving."
       for role in "${stop_list[@]}"; do
         say "  - ${role}: $(role_impact "$role")"
@@ -1843,7 +1873,7 @@ update() {
     live_part=true
     say "Running the database migrations below ${stop_from} while ${from} keeps serving..."
     t0="$(date +%s)"
-    migrate_up "$(( stop_from - 1 ))"
+    migrate_up "$(( stop_from - 1 ))" "$db_before"
     t1="$(date +%s)"
     if [ "$MU_RC" -ne 0 ]; then
       err ""
@@ -1917,7 +1947,12 @@ update() {
     say "Running the database migrations of ${VERSION}..."
   fi
   t0="$(date +%s)"
-  migrate_up ""
+  # the version the database is at now: db_before, or the later db_now of an attempt this run continues
+  n="$db_now"
+  if [[ "$db_before" =~ ^[0-9]+$ ]] && (( db_before > db_now )); then
+    n="$db_before"
+  fi
+  migrate_up "" "$n"
   t1="$(date +%s)"
   migrate_s=$(( t1 - t0 ))
   if [ "$MU_RC" -ne 0 ]; then
@@ -1927,6 +1962,21 @@ update() {
     [ -z "$MU_ERROR" ] || say "$MU_ERROR"
     err "Last lines:"
     tail -n 30 "${STAGE}/migrate.log" >&2 || true
+    if [ "$MU_STATE" = "current" ]; then
+      # every migration ran; only the setup after them (super admin, default email templates) failed
+      err "The database has every migration of ${VERSION} (version ${MU_AFTER}); only the setup after the migrations failed (see the error above)."
+      if [ "$update_mode" = "live" ]; then
+        rm -f "$PLAN_FILE"
+        (( MU_AFTER <= db_before )) || warn_plain_up "$from"
+        die "The old version is still serving; nothing was switched." "Re-run: ./update.sh ${VERSION}"
+      fi
+      db_after="$MU_AFTER"
+      echo "time=$(utc_now) from=${from} to=${VERSION} mode=${update_mode} result=migrate-failed db_before=${db_before} db_after=${db_after} stop_from=${stop_from} stop_roles=${stop_roles_log} migrate_s=${migrate_s} restore=${restore}" >> "$UPDATE_LOG"
+      err "${stop_list[*]} stay stopped. Re-run ./update.sh ${VERSION}: it continues this update."
+      err "Or go back instead:"
+      print_restore_steps "$restore"
+      exit 1
+    fi
     if [ "$update_mode" = "live" ]; then
       rm -f "$PLAN_FILE"
       if [ "$MU_STATE" = "failed" ]; then
@@ -1944,8 +1994,9 @@ update() {
     # A failure below the stop migration that left nothing behind (migrate up marked a failed single-transaction
     # file clean, the stop migration itself included) leaves a database the old version runs on: start it again.
     # A database at the stop migration or past it, dirty, or unknown keeps the roles stopped: only the restore
-    # point (taken with them stopped, so it holds every write) or --rollback brings it back.
-    if [ "$MU_STATE" = "failed" ] && (( MU_AFTER < stop_from )); then
+    # point (taken with them stopped, so it holds every write) or --rollback brings it back. A continued attempt
+    # is past the stop migration already: it never starts the old roles.
+    if [ "$continuing" = false ] && [ "$MU_STATE" = "failed" ] && (( MU_AFTER >= db_before && MU_AFTER < stop_from )); then
       compose_cur up -d --no-deps "${stop_list[@]}" || true
       rm -f "$PLAN_FILE"
       warn_plain_up "$from"
