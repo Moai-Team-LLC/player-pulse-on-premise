@@ -52,6 +52,11 @@ ERR_REPORTED=false
 RERUN=""
 SOURCE=""
 DB_AFTER=""
+DB_NAME=""
+# true once the database was replaced (dump) or the CRM stopped on a recovered one (PITR): every stop after
+# that writes the restore line, so update.sh --rollback refuses
+DB_TOUCHED=false
+RECORDED=false
 
 usage() {
   echo "Player Pulse restore script for bundle ${SCRIPT_BUNDLE_VERSION}"
@@ -79,8 +84,11 @@ die() {
 }
 # A refusal before anything changed.
 refuse() { die "$@" "Nothing was changed."; }
-# A stop while the CRM is stopped.
-die_stopped() { die "$@" "The CRM is stopped. Fix the cause and run the same command again: ${RERUN}"; }
+# A stop while the CRM is stopped; recorded in .update_log once the database was touched.
+die_stopped() {
+  [ "$DB_TOUCHED" = false ] || record check-failed
+  die "$@" "The CRM is stopped. Fix the cause and run the same command again: ${RERUN}"
+}
 
 interactive() { [ "$NON_INTERACTIVE" = false ] && [ -t 0 ]; }
 
@@ -180,6 +188,7 @@ on_error() {
     return 0
   fi
   ERR_REPORTED=true
+  [ "$DB_TOUCHED" = false ] || record check-failed || true
   err ""
   err "Stopped on an unexpected error (restore.sh line $1, see above)."
   phase_message
@@ -188,6 +197,7 @@ on_error() {
 
 on_signal() {
   trap - INT TERM HUP ERR
+  [ "$DB_TOUCHED" = false ] || record check-failed || true
   err ""
   err "Interrupted."
   phase_message
@@ -235,16 +245,46 @@ acquire_run_lock() {
 
 # ── Steps ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-# Step 1: the restore point of a dump, from its "Archive created at" line.
-dump_time() {
-  local line
-  line="$(compose_cur exec -T postgres pg_restore --list < "$DUMP" 2>/dev/null | sed -n 's/^;[[:space:]]*Archive created at //p' | head -n1 || true)"
-  [ -n "$line" ] || return 0
-  date -u -d "$line" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true
+# Starts the bundled database container when it isn't running; never recreates a running one (a drifted
+# config would otherwise restart the database under a running CRM).
+start_postgres() {
+  compose_cur up -d --no-recreate --wait --wait-timeout 120 postgres
 }
 
-# Appends the restore to .update_log; $1 = ok | unhealthy | check-failed.
+# Step 1, dump: checks that the dump is a pg_dump custom-format archive of this install's database (DB_NAME),
+# before anything changes; sets RESTORE_POINT from its "Archive created at" line when --restore-point is absent.
+check_dump() {
+  local list rc=0 dump_db line
+  say "Starting the database container, if it isn't running, to read the dump..."
+  start_postgres || refuse "The database container doesn't start (above)."
+  list="$(compose_cur exec -T postgres pg_restore --list < "$DUMP" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    err "pg_restore --list failed (exit code ${rc}):"
+    printf '%s\n' "$list" | tail -n 5 >&2
+    refuse "${DUMP} is not a pg_dump custom-format archive (a .sql, gzipped, truncated or wrong file)." \
+      "Use a dump written by update.sh or the nightly backup (pg_dump -Fc)."
+  fi
+  dump_db="$(sed -n 's/^;[[:space:]]*Dbname:[[:space:]]*//p' <<< "$list" | head -n1 | sed 's/[[:space:]]*$//')"
+  if [ -z "$dump_db" ]; then
+    refuse "Can't read the database name from ${DUMP} (no Dbname line in pg_restore --list)."
+  fi
+  if [ "$dump_db" != "$DB_NAME" ]; then
+    refuse "The dump holds the database ${dump_db}, but this install uses DB_NAME=${DB_NAME} (.env)." \
+      "Use a dump of this install, or contact support."
+  fi
+  [ -z "$RESTORE_POINT" ] || return 0
+  line="$(sed -n 's/^;[[:space:]]*Archive created at //p' <<< "$list" | head -n1)"
+  [ -z "$line" ] || RESTORE_POINT="$(date -u -d "$line" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+  [ -n "$RESTORE_POINT" ] || refuse "The dump is a valid archive, but its creation time can't be read:" \
+    "pass --restore-point <UTC time of the dump>."
+}
+
+# Appends the restore to .update_log, once per run; $1 = ok | unhealthy | check-failed | not-started.
+# Any line with action=restore makes update.sh --rollback refuse, so it is written on every stop after the
+# database was touched.
 record() {
+  [ "$RECORDED" = false ] || return 0
+  RECORDED=true
   echo "time=$(utc_now) action=restore source=${SOURCE} restore_point=${RESTORE_POINT} db_after=${DB_AFTER:-unknown} result=$1" >> "$UPDATE_LOG"
 }
 
@@ -261,12 +301,13 @@ print_after() {
 # Step 4, bundled database: drop it and create it again from the dump, so tables a later migration added don't
 # survive; then the roles' grants and default privileges for the restored tables.
 restore_dump() {
-  local db_user db_name
+  local db_user
   db_user="$(env_value DB_USER)"
-  db_name="$(env_value DB_NAME)"
-  say "Replacing the database ${db_name} with ${DUMP}..."
-  if ! compose_cur exec -T postgres dropdb --force --if-exists -U "$db_user" "$db_name" \
+  say "Replacing the database ${DB_NAME} with ${DUMP}..."
+  DB_TOUCHED=true
+  if ! compose_cur exec -T postgres dropdb --force --if-exists -U "$db_user" "$DB_NAME" \
     || ! compose_cur exec -T postgres pg_restore --create -U "$db_user" -d postgres < "$DUMP"; then
+    record check-failed
     die "Restoring the dump failed (above). The CRM is stopped and the database may be empty." \
       "Fix the cause and run the same command again: ${RERUN}"
   fi
@@ -347,6 +388,8 @@ run_restore_checks() {
       say "numbers to check after the start."
       if [ "$ASSUME_YES" = false ] && interactive; then
         if ! read -r -p "Start the CRM? [Y/n] " answer || [[ "$answer" =~ ^(n|N|no|No)$ ]]; then
+          record not-started
+          print_after
           die "Stopped. The database is restored; the CRM is stopped." \
             "Start it with: $(compose_hint) up -d --wait"
         fi
@@ -383,12 +426,17 @@ start_and_verify() {
     1)
       record unhealthy
       print_after
-      die "The CRM started, but not every role reports in (above)."
+      die "The CRM started, but not every role reports in (above)." \
+        "The database is restored and the CRM runs; nothing was rolled back." \
+        "See a role's logs with: $(compose_hint) logs --tail 50 <role>" \
+        "then check again with: $(compose_hint) run --rm --no-deps -T tools ./player-pulse verify --roles ${roles_csv}"
       ;;
     *)
       record unhealthy
       print_after
-      die "This script called the tool wrongly (exit code ${rc}): send this output to support. The CRM was started."
+      die "This script called the tool wrongly (exit code ${rc}): send this output to support." \
+        "The database is restored and the CRM runs; nothing was rolled back." \
+        "Check the roles with: $(compose_hint) run --rm --no-deps -T tools ./player-pulse verify --roles ${roles_csv}"
       ;;
   esac
 }
@@ -422,6 +470,8 @@ restore() {
   trap on_signal INT TERM HUP
 
   db_host="$(env_value DB_HOST)"
+  DB_NAME="$(env_value DB_NAME)"
+  [ -n "$DB_NAME" ] || refuse "DB_NAME is not set in .env."
   if [ -n "$DUMP" ] && [ -n "$db_host" ]; then
     refuse "This install uses an external database (DB_HOST=${db_host}): --dump is for the bundled database." \
       "Recover it with your provider's point-in-time recovery, then run: ./restore.sh --pitr-time <UTC>"
@@ -441,12 +491,7 @@ restore() {
   # 1. restore point time
   if [ -n "$DUMP" ]; then
     SOURCE="$(basename "$DUMP")"
-    if [ -z "$RESTORE_POINT" ]; then
-      say "Starting the database container, if it isn't running, to read the dump..."
-      compose_cur up -d --wait --wait-timeout 120 postgres || refuse "The database container doesn't start (above)."
-      RESTORE_POINT="$(dump_time)"
-      [ -n "$RESTORE_POINT" ] || refuse "Can't read the time the dump was taken: pass --restore-point <UTC time of the dump>."
-    fi
+    check_dump
   else
     SOURCE="pitr"
     RESTORE_POINT="$PITR_TIME"
@@ -455,9 +500,9 @@ restore() {
   # 2. confirm
   say ""
   if [ -n "$DUMP" ]; then
-    say "Restoring: the dump ${DUMP}"
+    say "Restoring: replaces the database ${DB_NAME} of project ${PROJECT} with the dump ${DUMP}"
   else
-    say "Restoring: the database in .env, DB_HOST=${db_host} (recovered by your provider)"
+    say "Restoring: the database ${DB_NAME} of project ${PROJECT}, DB_HOST=${db_host} (recovered by your provider)"
   fi
   say "Restore point: ${RESTORE_POINT} (UTC)"
   say "Everything entered after that time is lost. The CRM is stopped until the restore is finished."
@@ -472,7 +517,9 @@ restore() {
   # 3. stop
   PHASE="stopped"
   if [ -n "$DUMP" ]; then
-    compose_cur up -d --wait --wait-timeout 120 postgres || die_stopped "The database container doesn't start (above)."
+    start_postgres || die_stopped "The database container doesn't start (above)."
+  else
+    DB_TOUCHED=true
   fi
   if [ ${#ROLES[@]} -gt 0 ]; then
     say "" "Stopping ${ROLES[*]}..."
