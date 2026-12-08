@@ -97,6 +97,17 @@ env_value() {
   grep "^$1=" "$file" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true
 }
 
+# Fails when env file $1 turns the nightly backup on (BACKUP_NIGHTLY true or unset) with a BACKUP_TIME_UTC that
+# isn't HH:MM: the backup service would exit on it and restart forever (backup/dump.sh makes the same check).
+backup_time_ok() {
+  local nightly time
+  nightly="$(env_value BACKUP_NIGHTLY "$1")"
+  time="$(env_value BACKUP_TIME_UTC "$1")"
+  [ "${nightly:-true}" = true ] || return 0
+  [ -n "$time" ] || return 0
+  [[ "$time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]
+}
+
 # Sets KEY $1 to the (non-secret) value $2 in .env: replaces its line, or appends one.
 set_env_key() {
   if grep -q "^$1=" "$ENV_FILE"; then
@@ -553,6 +564,11 @@ if [ "$MODE" = resume ]; then
     fi
   fi
   unset bootstrap_password bootstrap_bytes
+  if ! backup_time_ok "$ENV_FILE"; then
+    echo "BACKUP_TIME_UTC=$(env_value BACKUP_TIME_UTC) in ${ENV_FILE} is not a time HH:MM (UTC, 00:00 to 23:59). Nothing was changed." >&2
+    echo "Fix it (or set BACKUP_NIGHTLY=false), then run ./install.sh --resume" >&2
+    exit 1
+  fi
 fi
 
 if [ "$MODE" = dead-server ]; then
@@ -580,6 +596,11 @@ if [ "$MODE" = dead-server ]; then
     exit 1
   fi
   unset missing_keys key
+  if ! backup_time_ok "$EXISTING_ENV"; then
+    echo "BACKUP_TIME_UTC=$(env_value BACKUP_TIME_UTC "$EXISTING_ENV") in ${EXISTING_ENV} is not a time HH:MM (UTC, 00:00 to 23:59). Nothing was changed." >&2
+    echo "Fix it in that file (or set BACKUP_NIGHTLY=false), then run the same command again." >&2
+    exit 1
+  fi
 fi
 
 # A dead server on the bundled database: the data was on the old server's disk, so it comes from a dump, through
@@ -1096,6 +1117,17 @@ ALERT_SMTP_FROM=${ALERT_SMTP_FROM}
 WATCHDOG_URL=${WATCHDOG_URL}
 "
   fi
+  # the nightly backup runs only with the bundled database; false on your own Postgres keeps the backup alert off
+  if [ -z "$DB_HOST" ]; then
+    BACKUP_BLOCK="# Each night the backup service dumps the bundled database and uploads it to your S3 bucket (S3_BUCKET); dumps
+# older than 14 days are deleted there. On by default. Set false if you take your own backups.
+BACKUP_NIGHTLY=true
+# Time of the dump, UTC, HH:MM. Pick a quiet hour.
+BACKUP_TIME_UTC=03:00"
+  else
+    BACKUP_BLOCK="# Your own Postgres: no backup service; keeps the backup alert off. Back it up with your provider.
+BACKUP_NIGHTLY=false"
+  fi
   RELEASE_CHECK_BLOCK=""
   if [ -n "$OFFLINE_FILE" ]; then
     RELEASE_CHECK_BLOCK="# Installed from the offline bundle: no in-app check for new releases
@@ -1188,6 +1220,8 @@ S3_REGION=${S3_REGION}
 S3_BUCKET=${S3_BUCKET}
 S3_ACCESS_KEY=${S3_ACCESS_KEY}
 S3_SECRET_KEY=${S3_SECRET_KEY}
+
+${BACKUP_BLOCK}
 
 MAIL_PROVIDER=${MAIL_PROVIDER}
 MAIL_SENDER_EMAIL=${MAIL_SENDER_EMAIL}
@@ -1354,9 +1388,10 @@ echo "Images OK."
 # first (frontend is on the published-ports network), read the gateway, then start the app.
 echo "Starting the frontend and the bundled containers..."
 # Containers read these as other users (Grafana uid 472, Postgres, Fluent Bit and VictoriaMetrics as root without
-# DAC_OVERRIDE). An archive extracted under a hardened umask (027, CIS) leaves them unreadable to those users.
-chmod -R a+rX monitoring proxy postgres
-chmod 755 postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
+# DAC_OVERRIDE; backup and backup_upload as uid 10001). An archive extracted under a hardened umask (027, CIS)
+# leaves them unreadable to those users.
+chmod -R a+rX monitoring proxy postgres backup
+chmod 755 backup postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
 START_SERVICES=(frontend)
 if [ "$DATABASE_MODE" = "bundled" ]; then
   START_SERVICES+=(postgres)
@@ -1726,9 +1761,18 @@ echo
 if [ "$DATABASE_MODE" = "bundled" ]; then
   echo "The database runs in the bundled container: for pilots and evaluation. Production moves"
   echo "to an external Postgres — docs/backups.md."
+  BACKUP_NIGHTLY_VALUE="$(env_value BACKUP_NIGHTLY)"
+  if [ "${BACKUP_NIGHTLY_VALUE:-true}" = true ]; then
+    BACKUP_TIME_VALUE="$(env_value BACKUP_TIME_UTC)"
+    echo "Nightly backup: on, ${BACKUP_TIME_VALUE:-03:00} UTC, into your S3 bucket. Check it the day after:"
+    echo "  docker compose -f ${COMPOSE_FILE} logs --tail 20 backup_upload"
+  else
+    echo "Nightly backup: off (BACKUP_NIGHTLY=${BACKUP_NIGHTLY_VALUE} in ${ENV_FILE}); back the database up yourself (docs/backups.md)."
+  fi
 else
   echo "Turn on automated backups and point-in-time recovery in your database provider,"
   echo "if they aren't on by default."
+  echo "Backups of your own Postgres are yours (docs/backups.md)."
 fi
 echo
 echo "Next steps (details in docs/setup-guide.md):"

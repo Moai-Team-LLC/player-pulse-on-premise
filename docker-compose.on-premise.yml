@@ -57,6 +57,7 @@ x-env-core: &env-core
   DB_STATEMENT_TIMEOUT: ${DB_STATEMENT_TIMEOUT:-}
   DB_LOCK_TIMEOUT: ${DB_LOCK_TIMEOUT:-}
   DB_IDLE_IN_TRANSACTION_TIMEOUT: ${DB_IDLE_IN_TRANSACTION_TIMEOUT:-}
+  DB_SLOW_QUERY_THRESHOLD: ${DB_SLOW_QUERY_THRESHOLD:-}
   REDIS_ADDRESS: ${REDIS_HOST:-valkey}:${REDIS_PORT:-6379}
   REDIS_NETWORK: ${REDIS_NETWORK:-}
   REDIS_USERNAME: ${REDIS_USERNAME:-}
@@ -310,6 +311,8 @@ services:
     tmpfs: ["/tmp:size=64m"]
     environment:
       <<: [*env-core, *env-s3, *env-mail, *env-adapters, *env-river-worker]
+      # pp_backup_nightly_enabled, the gate of the last-dump alert; installs on your own Postgres have false in .env
+      BACKUP_NIGHTLY: ${BACKUP_NIGHTLY:-true}
     volumes: *certs
     depends_on: *depends-data
     healthcheck: *app-healthcheck
@@ -425,6 +428,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql
       - ./postgres:/etc/postgresql:ro
+      # the socket, shared with backup only (pg_hba: local trust)
+      - pg_socket:/var/run/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 5s
@@ -432,6 +437,60 @@ services:
       retries: 10
     networks:
       - data
+
+  # nightly dump of the bundled database (D-66) at BACKUP_TIME_UTC into the backup_spool volume; off with
+  # BACKUP_NIGHTLY=false; never with your own Postgres (profile bundled-db). pg_dump of the server's own version,
+  # through the socket: no network, no password.
+  backup:
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/third-party/postgres:18.7-alpine
+    profiles: ["bundled-db"]
+    entrypoint: ["/bin/sh", "/backup/dump.sh"]
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    mem_limit: ${BACKUP_MEM_LIMIT:-256m}
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    stop_grace_period: 30s
+    logging: *logging
+    network_mode: none
+    environment:
+      DB_USER: ${DB_USER}
+      DB_NAME: ${DB_NAME}
+      BACKUP_NIGHTLY: ${BACKUP_NIGHTLY:-true}
+      BACKUP_TIME_UTC: ${BACKUP_TIME_UTC:-03:00}
+    volumes:
+      - pg_socket:/var/run/postgresql
+      - backup_spool:/tmp
+      - ./backup:/backup:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # sends each finished dump to the install's S3 bucket (player-pulse backup upload: backups/db/, 14 days kept,
+  # a backup_runs row per run); idle with BACKUP_NIGHTLY=false
+  backup_upload:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    profiles: ["bundled-db"]
+    entrypoint: ["/bin/sh", "/backup/upload.sh"]
+    init: true
+    restart: unless-stopped
+    mem_limit: ${BACKUP_UPLOAD_MEM_LIMIT:-256m}
+    environment:
+      <<: *env-s3
+      PGX_DATABASE: postgresql://pp_app:${DB_APP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      BACKUP_NIGHTLY: ${BACKUP_NIGHTLY:-true}
+    volumes:
+      - *certs-mount
+      - backup_spool:/tmp
+      - ./backup:/backup:ro
+    depends_on: *depends-data
+    networks:
+      - data
+      - internal
 
   # Valkey, in the profile that ran Redis up to 1.7, so a rollback to 1.7 finds the profile it expects
   valkey:
@@ -621,6 +680,14 @@ services:
 
 volumes:
   postgres_data:
+  # the postgres socket directory: a tmpfs, empty at every start; uid 70 is postgres in the alpine image
+  pg_socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=70,gid=70,mode=0755"
+  # one finished nightly dump at a time (plus a .partial while pg_dump runs), from backup to backup_upload
+  backup_spool:
   valkey_data:
   # 1.7's Redis data, unused since 1.8.0: update.sh removes it after a healthy switch.
   # Dropped from this file in the first release after 2027-12-31.
