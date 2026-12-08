@@ -24,7 +24,8 @@ Docker's data directory.
 
 Fluent Bit runs as root: Docker's log files are readable only by root. It
 reads them read-only, with no Linux capabilities, and only this install's
-containers. `docker compose logs` keeps working as before.
+containers. `docker compose -f docker-compose.on-premise.yml logs` keeps
+working as before.
 
 `postgres_exporter` connects with the same `DB_SSLMODE` and `DB_CA_CERT` as the
 app. `DB_CA_CERT=system` (the provider's certificate chains to a public CA)
@@ -141,10 +142,20 @@ docker compose -f docker-compose.on-premise.yml up -d grafana
 The ping is an HTTP `POST` with the fixed body `{"watchdog": "ok"}`: nothing
 about your install is sent.
 
+While monitoring is on, `install.sh` (in its summary) and `update.sh` (at the
+end of every update) remind you of what is missing:
+
+- "Monitoring has no watchdog: nothing tells you if the monitoring stack
+  itself stops." when `WATCHDOG_URL` is empty;
+- that email alerts are off, and alerts show only in Grafana, when
+  `ALERT_SMTP_ENABLED` isn't `true` ("Alert email" above).
+
 ### What the alerts cover
 
 The thresholds are tuned for size S ([Sizing](sizing.md)). Every alert says
-what to do in its description.
+what to do in its description. The first table covers the server and the
+services; the sections after it cover the CRM's own work, from the metrics
+the app services serve.
 
 | Alert             | Severity | Fires when                                                                    |
 | ----------------- | -------- | ----------------------------------------------------------------------------- |
@@ -161,6 +172,140 @@ what to do in its description.
 | `ErrorRateHigh`   | critical | a service logged more than 20 ERROR lines in 5 minutes                         |
 | `PanicLogged`     | critical | a service recovered from a crash (panic) in the last 5 minutes                 |
 | `Watchdog`        | —        | always: the watchdog ping (above)                                              |
+
+### Requests and the Connector
+
+| Alert                  | Severity | Fires when                                                              |
+| ---------------------- | -------- | ----------------------------------------------------------------------- |
+| `ApiErrorRateHigh`     | critical | more than 5% of API requests end in a server error                      |
+| `ApiLatencyHigh`       | warning  | 95% of API requests take more than 1 second                             |
+| `ConnectorRejections`  | warning  | more than 20% of the Connector requests are rejected                     |
+| `ConnectorItemsFailed` | warning  | more than 5% of the items in Connector bulk pushes fail                  |
+| `ConnectorSilent`      | warning  | no Connector data has arrived for 6 hours                                |
+| `FailedLoginSpike`     | warning  | many failed logins in 10 minutes                                         |
+
+The dashboard **App: HTTP and Connector** shows which routes fail or are
+slow, and the error codes the Connector answers.
+
+### Background jobs
+
+The `worker` service carries out the CRM's background jobs in five queues:
+`interactive` (what users start: sends, calls), `grants` (bonus grants),
+`bulk` (campaigns and big batches), `maintenance` and `sweeps` (periodic
+jobs). `import` runs the imports.
+
+| Alert                   | Severity | Fires when                                                             |
+| ----------------------- | -------- | ---------------------------------------------------------------------- |
+| `InteractiveQueueStuck` | critical | a job has waited more than 5 minutes in the `interactive` queue         |
+| `BulkQueueSlow`         | warning  | a job has waited more than an hour in the `bulk` queue                  |
+| `MaintenanceQueueSlow`  | warning  | a job has waited more than 30 minutes in the `maintenance` queue        |
+| `JobsFailing`           | warning  | more than 5 jobs of one kind failed for good in 30 minutes              |
+| `PeriodicJobsLate`      | warning  | a periodic job has not completed for twice its interval                 |
+| `LoopNotRunning`        | warning  | a loop of a service is not running                                      |
+| `ImportWorkerStalled`   | warning  | the import service has not finished a pass in 15 minutes                |
+| `ImportJobsFailing`     | warning  | an import failed or lost its lease in the last hour                     |
+
+The dashboard **App: Jobs and queues** shows the backlog per queue and the
+results per job kind. To change how many jobs run at once, see "Background
+jobs" in section 2 of the [setup guide](setup-guide.md#background-jobs).
+
+### Providers and webhooks
+
+| Alert                    | Severity | Fires when                                                            |
+| ------------------------ | -------- | --------------------------------------------------------------------- |
+| `ProviderSendsFailing`   | warning  | more than 20% of one provider's sends fail                            |
+| `ProviderSendsUncertain` | warning  | a send got no answer: it may or may not have arrived                  |
+| `ProviderRateLimited`    | warning  | a provider rate-limited the CRM more than 10 times in 15 minutes      |
+| `WebhooksSilent`         | warning  | no webhook from a provider has arrived for 6 hours                    |
+| `WebhookAuthFailures`    | warning  | more than 20 webhooks of a provider failed authentication in 15 minutes |
+| `EmailBounceRateHigh`    | warning  | more than 5% of emails bounced in the last hour                       |
+| `EmailComplaints`        | warning  | a recipient marked an email as spam in the last day                   |
+
+A provider's send limit is set per integration in the CRM (the rate limit
+per second in the integration's settings), not in `.env`: lower it there when
+`ProviderRateLimited` fires. The dashboard **App: Providers and WhatsApp**
+shows the sends and webhooks per provider.
+
+### WhatsApp
+
+| Alert                      | Severity | Fires when                                                          |
+| -------------------------- | -------- | ------------------------------------------------------------------- |
+| `WhatsAppManyDisconnected` | critical | more than half of the WhatsApp sessions are disconnected            |
+| `WhatsAppQueueStuck`       | warning  | a job has waited more than 5 minutes in a WhatsApp queue            |
+| `WhatsAppNeedsRelink`      | warning  | a WhatsApp number is logged out or banned                           |
+
+### Licence
+
+| Alert                | Severity | Fires when                                                                |
+| -------------------- | -------- | ------------------------------------------------------------------------- |
+| `LicenceRestricted`  | critical | the grace period is over: sending, calls, bonus grants and campaigns are paused |
+| `LicenceGrace`       | critical | the licence has expired and runs in its 14-day grace period               |
+| `LicenceExpiresSoon` | warning  | the licence expires within 30 days                                        |
+
+Paste a renewed key in the super admin panel, page **Licence**: see
+"Licence" in section 9 of the [setup guide](setup-guide.md#licence).
+
+### Keys
+
+| Alert             | Severity | Fires when                                                                   |
+| ----------------- | -------- | ---------------------------------------------------------------------------- |
+| `KeyCanaryFailed` | critical | an encryption key in `.env` does not match the data in the database          |
+
+Stop the app services at once, so nothing is written with the wrong key,
+then follow [PP-KEY-001](checks.md#pp-key-001):
+
+```bash
+docker compose -f docker-compose.on-premise.yml stop api connector webhooks worker import whatsapp
+```
+
+### Partitions
+
+| Alert                  | Severity | Fires when                                                             |
+| ---------------------- | -------- | ---------------------------------------------------------------------- |
+| `PartitionMissing`     | critical | a table has no partition for next month                                |
+| `PartitionsRunningLow` | warning  | a table has partitions for less than 2 months ahead                    |
+
+The partitions are created by a periodic job of `worker`: its log says why it
+didn't.
+
+### Platform services
+
+| Alert               | Severity | Fires when                                                                 |
+| ------------------- | -------- | -------------------------------------------------------------------------- |
+| `ValkeyDown`        | critical | Valkey does not answer                                                     |
+| `DBPoolBusy`        | warning  | a service uses more than 90% of its database connections                   |
+| `SlowQueries`       | warning  | a service ran more than 20 slow queries in 15 minutes                      |
+| `StorageErrors`     | warning  | a service got more than 5 storage (S3) errors on one operation in 15 minutes |
+| `ValkeyMemoryHigh`  | warning  | Valkey uses more than 90% of its memory limit                              |
+| `ValkeyEvicting`    | warning  | Valkey is out of memory and evicts keys                                    |
+| `RateLimiterErrors` | warning  | a rate limiter cannot reach Valkey (requests pass unlimited meanwhile)     |
+| `PanicsRecovered`   | warning  | a service recovered from a panic                                           |
+
+A query is slow above `DB_SLOW_QUERY_THRESHOLD` (500 ms by default): the log
+line names the query, never its data. The dashboard **App: Platform** shows
+the database pool, slow queries, storage calls and Valkey.
+
+### Certificates
+
+`worker` checks the certificates of the CRM's hostnames every 6 hours.
+
+| Alert                    | Severity | Fires when                                                          |
+| ------------------------ | -------- | ------------------------------------------------------------------- |
+| `TLSCertExpiresVerySoon` | critical | a certificate expires in less than 3 days                           |
+| `TLSCertExpiresSoon`     | warning  | a certificate expires in less than 14 days                          |
+| `TLSCheckFailing`        | warning  | a hostname fails the TLS check                                      |
+
+### Backups
+
+Bundled database only.
+
+| Alert              | Severity | Fires when                                                              |
+| ------------------ | -------- | ----------------------------------------------------------------------- |
+| `BackupDumpTooOld` | critical | no good nightly dump in the last 26 hours, or no run has succeeded yet  |
+
+It stays quiet with `BACKUP_NIGHTLY=false` and on a fresh install until 26
+hours pass. What to do: "Nightly backup" in
+[Backups and restore](backups.md#nightly-backup).
 
 ### Silencing alerts for a stopped update
 
@@ -189,6 +334,10 @@ In Grafana, folder **Player Pulse**:
 | Host        | CPU, memory, swap, disks, network, clock offset                                                |
 | Postgres    | connections by state, database size, transactions per second, cache hit ratio, deadlocks       |
 | Logs        | ERROR lines per service, the top ERROR and WARN messages, the latest lines, one request's lines |
+| App: HTTP and Connector | requests by status, server errors per route, latency, rate limits, websockets, Connector pushes and rejections, logins |
+| App: Jobs and queues | jobs per queue and state, the oldest waiting job, failures per kind, periodic jobs, loops, partitions ahead, imports |
+| App: Providers and WhatsApp | provider calls and sends per provider, rate-limit waits, webhooks, email events, WhatsApp sessions and accounts |
+| App: Platform | database pool and slow queries, storage calls, Valkey, certificates, licence stage and days left, key check, nightly backup |
 
 ### Finding a user's error reference
 
@@ -213,19 +362,24 @@ platform), use the same files instead of, or next to, the profile:
   directory's name). The port is never published and must never go through
   your reverse proxy. Scrape it from a container on that network;
   `monitoring/victoriametrics/scrape.yml` shows the targets.
-  `monitoring/METRICS.md` lists every metric and its labels. When you query
-  `pg_stat_activity_count`, aggregate it: its labels are many.
+  `monitoring/METRICS.md` lists every metric and its labels; its section
+  "App metrics" covers the CRM's own (`pp_*`) metrics and how to aggregate
+  them. Give every app target a `role` label with the service name (`api`,
+  `worker`, ...), as the shipped scrape config does: the rules and
+  dashboards group by it. When you query `pg_stat_activity_count`, aggregate
+  it: its labels are many.
 - **Logs:** every service writes JSON lines to its standard output. Collect
   the containers' logs (Docker's `json-file` driver, 50 MB × 5 files per
   container).
 - **Alerts:** load `monitoring/alerts/rules.yml` (Prometheus rule format)
-  into your Prometheus or vmalert. `ErrorRateHigh` and `PanicLogged` are
+  into your Prometheus or vmalert: the server rules and the CRM's own rules
+  (group `player-pulse-app`). `ErrorRateHigh` and `PanicLogged` are
   log-based and live in Grafana's format
   (`monitoring/grafana/provisioning/alerting/log-rules.yaml`): rebuild them in
   your log platform.
 - **Dashboards:** import `monitoring/grafana/dashboards/*.json` into your
   Grafana, with a Prometheus-compatible data source (and the VictoriaLogs
-  plugin for the Logs dashboard).
+  plugin for the Logs dashboard), the four `app-*.json` ones included.
 
 For `postgres_exporter` of your own, use the `pp_monitor` role and
 `DB_MONITOR_PASSWORD` from `.env`: it can read server statistics, and no data.

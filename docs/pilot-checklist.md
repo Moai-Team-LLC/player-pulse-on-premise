@@ -84,6 +84,7 @@ afford to lose.
 A pilot on the bundled Postgres moves to an external Postgres before it
 becomes production: see
 [Moving from the bundled database to an external Postgres](backups.md#moving-from-the-bundled-database-to-an-external-postgres).
-Then replace the time-limited licence key with your production key in `.env`
-(`LICENSE_KEY`) and run
-`docker compose -f docker-compose.on-premise.yml up -d`.
+Then replace the time-limited licence key with your production key: paste it
+in the super admin panel, page **Licence**, and click **Apply licence**. No
+restart is needed. Editing `LICENSE_KEY` in `.env` changes nothing
+([Licence](setup-guide.md#licence)).

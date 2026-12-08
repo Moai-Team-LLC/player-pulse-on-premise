@@ -165,11 +165,14 @@ own vulnerability or licence scanning.
 ## For maintainers: the update window
 
 `release.env` says which installs update straight to a version
-(`UPGRADE_FROM_MIN`) and for which migrations the app stops first
-(`MIGRATE_STOP_APP`). An install on `UPGRADE_FROM_MIN` runs every migration of
-the releases in between in one update, so `MIGRATE_STOP_APP` must stay
-cumulative: it keeps every number that the previous release listed, until
-`UPGRADE_FROM_MIN` is raised to that release or newer. The `lint.yml` step
-"MIGRATE_STOP_APP covers the UPGRADE_FROM_MIN window" compares it with the
-previous release's manifest, read from its `v<version>` tag, and fails the
-build when a number is missing.
+(`UPGRADE_FROM_MIN`), and may name the services to stop for a stop migration
+(`MIGRATE_STOP_ROLES`, an override; empty means the image's own list). Which
+migrations need the app stopped, and which may run in one transaction, is no
+longer in `release.env`: the backend image declares them in its migration
+manifest, and `update.sh` reads them with `player-pulse migrate status`.
+
+An install on `UPGRADE_FROM_MIN` runs every migration of the releases in
+between in one update, so the backend's manifest keeps every stop migration
+for as long as an update can cross it, until `UPGRADE_FROM_MIN` is raised
+past it. That rule lives with the backend's manifest; the bundle's `lint.yml`
+no longer compares manifests between releases.
