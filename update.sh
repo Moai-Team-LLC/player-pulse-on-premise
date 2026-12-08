@@ -1385,14 +1385,23 @@ rollback_db_down() {
     # the restore point was restored (or an earlier --rollback already ran the down step)
     say "The database is at version ${n}, below ${stop_from}: no database change to roll back."
   else
+    # One file at a time, reading the version after each: the numbers have gaps (a number another track
+    # reserved), so "n - target" steps would roll back past the target. k bounds the loop: never more steps
+    # than versions between the two.
+    say "Rolling back the database migrations from ${n} to $(( stop_from - 1 ))..."
     k=$(( n - (stop_from - 1) ))
-    say "Rolling back ${k} database migration(s), from ${n} to $(( stop_from - 1 ))..."
-    if ! "$migrate_compose" run --rm --no-deps -T migrate ./player-pulse migrate down --steps "$k"; then
-      err "Rolling back the database migrations failed (see above)."
-      print_restore_steps "$restore"
-      backup_note
-      die "${roles[*]} stay stopped."
-    fi
+    while (( n > stop_from - 1 && k > 0 )); do
+      k=$(( k - 1 ))
+      if ! "$migrate_compose" run --rm --no-deps -T migrate ./player-pulse migrate down --steps 1; then
+        err "Rolling back the database migrations failed (see above)."
+        print_restore_steps "$restore"
+        backup_note
+        die "${roles[*]} stay stopped."
+      fi
+      version_line="$(db_version "$migrate_compose")" || break
+      read -r n dirty <<< "$version_line"
+      [ "$dirty" = "false" ] || break
+    done
     if ! version_line="$(db_version "$migrate_compose")"; then
       print_restore_steps "$restore"
       backup_note

@@ -203,8 +203,9 @@ a dump from before the rollback is accepted there.
 
 The restore needs free disk for a second copy of the database: the database
 from before the restore is kept, unchanged, until the restore finished, and
-dropped then. If a step fails, it is still there; run the same command again
-once fixed, or put it back (below).
+dropped then. `restore.sh` checks the free space before it changes anything
+and refuses when it is short. If a step fails, the old database is still
+there; run the same command again once fixed, or put it back (below).
 
 #### Putting the database from before a restore back
 

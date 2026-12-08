@@ -64,6 +64,8 @@ RECORDED=false
 DUMP_VERSION=""
 # the database as it was before the restore, renamed aside in step 4 and dropped only once a restore finished
 KEPT_DB=""
+# true when step 1 found the database an earlier, unfinished attempt set aside (check_kept_and_disk)
+KEPT_RETRY=false
 
 usage() {
   echo "Player Pulse restore script for bundle ${SCRIPT_BUNDLE_VERSION}"
@@ -285,6 +287,7 @@ check_dump() {
       "Use a dump of this install, or contact support."
   fi
   check_dump_schema
+  check_kept_and_disk
   [ -z "$RESTORE_POINT" ] || return 0
   line="$(sed -n 's/^;[[:space:]]*Archive created at //p' <<< "$list" | head -n1)"
   [ -z "$line" ] || RESTORE_POINT="$(date -u -d "$line" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
@@ -328,6 +331,53 @@ check_dump_schema() {
       refuse "The dump is from a newer version (schema ${DUMP_VERSION}, this version expects ${latest})." \
         "Install the version it came from, then restore."
     fi
+  fi
+}
+
+# Step 1, dump: decides what step 4 does with a database left aside by an earlier run, and checks the disk has
+# room for the restored database next to the one set aside. Both refuse before anything changes.
+# A leftover <DB_NAME>_pre_restore is an earlier attempt's only when the last .update_log line is a restore that
+# didn't end ok: then DB_NAME holds that attempt's half restore and is replaced (KEPT_RETRY). Otherwise it is a
+# stale copy whose drop failed after a finished restore, and DB_NAME holds the live data: refuse.
+check_kept_and_disk() {
+  local kept="${DB_NAME:0:50}_pre_restore" last db_user free_kb live_kb kept_kb dump_kb need_kb have_kb
+  db_user="$(env_value DB_USER)"
+  if db_exists "$kept"; then
+    last="$(tail -n1 "$UPDATE_LOG" 2>/dev/null || true)"
+    if [[ "$last" == *" action=restore "* && "$last" != *" result=ok" ]]; then
+      KEPT_RETRY=true
+      say "An earlier restore attempt didn't finish; the database from before it is kept as ${kept} and stays."
+    else
+      refuse "A database ${kept} from an earlier restore is still there, and that restore finished: it is an old" \
+        "copy. Remove it first, then run the same command again:" \
+        "  $(compose_hint) exec -T postgres dropdb --force -U ${db_user} ${kept}"
+    fi
+  fi
+
+  # sizes in KB; the restored database is estimated as the bigger of the database it replaces and 3 times the
+  # compressed dump (pg_dump -Fc compresses about 3 to 10 times)
+  live_kb="$(pg_sql "SELECT coalesce(max(pg_database_size(datname)), 0) / 1024 FROM pg_database WHERE datname = '${DB_NAME}'")"
+  kept_kb=0
+  [ "$KEPT_RETRY" = false ] || kept_kb="$(pg_sql "SELECT pg_database_size('${kept}') / 1024")"
+  dump_kb="$(( $(wc -c < "$DUMP") / 1024 ))"
+  free_kb="$(compose_cur exec -T postgres df -Pk /var/lib/postgresql | awk 'NR == 2 { print $4 }')"
+  if ! [[ "$live_kb" =~ ^[0-9]+$ && "$kept_kb" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]]; then
+    refuse "Can't read the database size or the free disk space of the database container (above)."
+  fi
+  need_kb=$(( dump_kb * 3 ))
+  if [ "$KEPT_RETRY" = true ]; then
+    # DB_NAME (the earlier attempt's half restore) is dropped first: its space comes back
+    if (( kept_kb > need_kb )); then need_kb=$kept_kb; fi
+    have_kb=$(( free_kb + live_kb ))
+  else
+    if (( live_kb > need_kb )); then need_kb=$live_kb; fi
+    have_kb=$free_kb
+  fi
+  need_kb=$(( need_kb + 1024 * 1024 ))
+  if (( have_kb < need_kb )); then
+    refuse "Not enough free disk for the restore: it needs about $(( need_kb / 1024 )) MB (the restored database next to" \
+      "the one kept until the restore finished, plus 1 GB), the database's disk has $(( have_kb / 1024 )) MB." \
+      "Free some space (old dumps in backups/, docker image prune), then run the same command again."
   fi
 }
 
@@ -394,8 +444,9 @@ restore_dump() {
   db_user="$(env_value DB_USER)"
   say "Replacing the database ${DB_NAME} with ${DUMP}..."
   DB_TOUCHED=true
-  if db_exists "$kept"; then
+  if [ "$KEPT_RETRY" = true ]; then
     # an earlier attempt already set the database aside: what DB_NAME holds now is that attempt's restore
+    # (check_kept_and_disk decided it from .update_log; a stale copy was refused there)
     KEPT_DB="$kept"
     say "The database from before the first restore attempt is kept as ${kept}; replacing ${DB_NAME} again."
     compose_cur exec -T postgres dropdb --force --if-exists -U "$db_user" "$DB_NAME" \

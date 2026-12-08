@@ -112,7 +112,7 @@ check_eq ".update_log: mode" "$(log_field "$(last_update_log_line "$DIR")" mode)
 check_eq "migrate version = extra1, not dirty" "$(db_version "$DIR")" "${extra1} f"
 log="${PP_TEST_WORK}/${P}.managed.rollback.log"
 run_update "$DIR" "$log" --rollback --yes || fail "update.sh --rollback after 1.8.1-managed failed" "$log"
-check "the rollback ran the down step" grep -q "^Rolling back 1 database migration(s), from ${extra1} to ${MIGRATION_TOP}" "$log"
+check "the rollback ran the down step" grep -q "^Rolling back the database migrations from ${extra1} to ${MIGRATION_TOP}" "$log"
 assert_before "$log" '^Rolling back from ' "^Checking that every role runs ${TEST_VERSION} (player-pulse verify)"
 assert_before "$log" "^Checking that every role runs ${TEST_VERSION} (player-pulse verify)" '^player-pulse verify, version '
 check "verify of ${TEST_VERSION}: no problem" bash -c "sed -n '/^player-pulse verify, version /,/^Result: /p' '$log' | grep -qE '^Result: [0-9]+ warnings, 0 problems'"
