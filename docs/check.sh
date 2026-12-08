@@ -7,7 +7,8 @@
 #      fenced code blocks that are byte-identical, block by block
 #   3. every relative link in docs/*.md, README.md and CHANGELOG.md points to a file that exists and, for a .md
 #      target, to a heading that exists (GitHub's anchor rules)
-#   4. every --flag a doc shows next to install.sh, update.sh, preflight.sh or render-nginx.sh is in that script
+#   4. every --flag a doc shows next to install.sh, update.sh, restore.sh, preflight.sh or render-nginx.sh is in
+#      that script
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -120,7 +121,7 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
   }
 
   # 4. flags next to a script name; a command may continue on the next line after a trailing backslash
-  my @scripts = ("install.sh", "update.sh", "preflight.sh", "proxy/render-nginx.sh");
+  my @scripts = ("install.sh", "update.sh", "restore.sh", "preflight.sh", "proxy/render-nginx.sh");
   my %script_text;
   for my $s (@scripts) { $script_text{$s} = join("\n", read_lines($s)); }
   my $flags = 0;
@@ -135,6 +136,10 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
     for my $line (@logical) {
       my @named = grep { (my $base = $_) =~ s{.*/}{}; $line =~ /(?<![\w.-])\Q$base\E(?![\w-])/ } @scripts;
       next if !@named;
+      # a line copied word for word from a script (its --help text) is that script speaking: install.sh says
+      # "./restore.sh --dump <file>, not --resume"
+      (my $trimmed = $line) =~ s/^\s+|\s+$//g;
+      next if length($trimmed) >= 20 && grep { index($script_text{$_}, $trimmed) >= 0 } @scripts;
       while ($line =~ /(?<![\w-])(--[a-z][a-z0-9-]*)/g) {
         my $flag = $1;
         $flags++;
