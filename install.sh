@@ -299,7 +299,8 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
   --restore-dump=<file>          Dead server on the bundled database, with --existing-env (or
                                  --resume of such an install): the latest dump you kept (a
                                  backups/pre-update-*.dump or a nightly dump), restored by
-                                 ./restore.sh
+                                 ./restore.sh. A failed restore is retried with
+                                 ./restore.sh --dump <file>, not --resume
   --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
                                  instead of their flags, which every user on the server can see
                                  in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
@@ -594,6 +595,14 @@ if [ "$DEAD_SERVER" = true ]; then
   fi
   saved_db_host="$(env_value DB_HOST "$saved_env")"
   if [ -z "$saved_db_host" ]; then
+    # .bundle_version is written just before restore.sh runs (step 11), and nothing after a finished restore stops
+    # the install. So here restore.sh failed: it may have dropped the database, and a resume would fail at the roles
+    # (step 8) or the doctor (8b) before reaching it again. restore.sh alone finishes the install.
+    if [ "$MODE" = resume ] && [ -f .bundle_version ]; then
+      echo "This install already reached the restore (./restore.sh); --resume can't repeat it. Nothing was changed." >&2
+      echo "Fix the cause of the restore failure, then run: ./restore.sh --dump ${RESTORE_DUMP:-<dump>}" >&2
+      exit 1
+    fi
     if [ -z "$RESTORE_DUMP" ]; then
       echo "${saved_env} has no DB_HOST: that install used the bundled database. Pass the latest dump you kept:" >&2
       echo "  ${rerun_cmd} (docs/backups.md, Dead server). Nothing was changed." >&2
