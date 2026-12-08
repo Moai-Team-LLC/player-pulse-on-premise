@@ -69,7 +69,126 @@ collector with the runtime metrics that include it). `MemoryNearLimit` and the "
 | `pg_stat_database_deadlocks` | `datid`, `datname` | Deadlocks detected (counter). |
 | `pg_stat_database_blks_hit`, `pg_stat_database_blks_read` | `datid`, `datname` | Buffer cache hits and disk block reads (counters). |
 
-## Coming in 1.8.0, wave 2
+## App metrics (`pp-*` jobs)
 
-Application metrics (HTTP per route, queues, providers, WhatsApp, licence, dumps, partitions) arrive with the wave 2
-metrics track, with their dashboards and rules. They are listed here when they exist.
+Every app series carries `role`; no series carries a tenant, project, user or player id.
+
+How to use them:
+- Labels come only from the small fixed sets written below. A value outside its set is recorded as `other`.
+  Pre-initialised = every child exists at 0 from process start, so `absent()` is never needed for it.
+- Counters reset on restart: use `rate()` / `increase()`. For a counter whose children appear on first use (not
+  pre-initialised), alert on `sum(x) - sum(x offset 10m) > 0`.
+- Several copies of a role each expose their own series: `sum` the counters; use `max` / `min` for gauges that describe
+  shared state (queues, partitions, licence, last dump, Valkey, WhatsApp accounts).
+- "Last completed" gauges hold the time of the last run in this process and stay 0 until the first one, so a restart
+  needs no `process_start_time_seconds` guard: filter with `> 0`, then compare with `time()`.
+- "Absent by design" = no series while there is no value. Rules on such a gauge use `time() - x > threshold`, never
+  `absent()` on its own; where a missing value must alert, the rule is gated by a 0/1 series and bounded by a process
+  uptime (`BackupDumpTooOld`).
+
+### Every role
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `pp_panics_total` | counter | `goroutine` (static guard names, loop names, `http`; `http` pre-initialised) | Panics recovered and logged as `"panic recovered"`. |
+| `pp_loop_running` | gauge | `loop` (the role's loop names; pre-initialised) | 1 while the loop runs; 0 while it waits to restart after a panic or after it ended. |
+| `pp_loop_last_pass_timestamp_seconds` | gauge | `loop` | Unix time of the loop's last finished pass; 0 until the first one. Only pass-based loops set it (import). |
+| `pp_db_pool_max_conns` | gauge | | Pool size (`DB_MAX_CONNS`). |
+| `pp_db_pool_conns` | gauge | `state` = `acquired`, `idle`, `constructing` | Connections by state. |
+| `pp_db_pool_acquires_total` | counter | | Connections acquired. |
+| `pp_db_pool_empty_acquires_total` | counter | | Acquires that had to wait for a free connection. |
+| `pp_db_pool_acquire_seconds_total` | counter | | Total time spent acquiring. |
+| `pp_db_pool_canceled_acquires_total` | counter | | Acquires canceled by their context. |
+| `pp_db_slow_queries_total` | counter | | Queries over the slow-query threshold (each also logged at WARN `"slow query"` with the repository method name, never SQL text or parameters). |
+| `pp_licence_expiry_timestamp_seconds` | gauge | | Licence expiry as unix time; days left = `(x - time()) / 86400`. Absent by design when the licence has no expiry. |
+| `pp_licence_stage` | gauge | `stage` = `valid`, `warning`, `grace`, `restricted` (pre-initialised) | 1 for the current stage, 0 for the others; `restricted` blocks outbound actions only (sends, calls, bonus grants, campaigns). |
+| `pp_s3_requests_total` | counter | `operation` = `PutObject`, `GetObject`, `CopyObject`, `DeleteObject`, `DeleteObjects`, `ListObjectsV2`, `CreateBucket`, `HeadObject`, `other` (`other` not pre-initialised); `result` = `ok`, `not_found`, `error` (pre-initialised) | S3 calls by outcome. `backup upload` runs as a one-off command with no scrape, so its calls don't appear. |
+
+Roles without S3 (`connector`) have no `pp_s3_*` series.
+
+### `api`, `connector`, `webhooks` (HTTP)
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `pp_http_requests_total` | counter | `route` (route template, or `unmatched`), `method`, `status_class` = `2xx`, `3xx`, `4xx`, `5xx` (2xx/4xx/5xx pre-initialised per route) | Requests answered. |
+| `pp_http_request_duration_seconds` | histogram | `route`, `method` | Time to the final status; buckets 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 s. Series: `pp_http_request_duration_seconds_bucket` (+ `le`), `pp_http_request_duration_seconds_sum`, `pp_http_request_duration_seconds_count`. |
+| `pp_http_error_responses_total` | counter | `code` (the error envelope's `code`) | Error responses by code; Connector rejections = `role="connector"`, codes other than `internal_error` / `database_timeout`. |
+| `pp_rate_limited_total` | counter | `limiter` = `ip`, `webhook_ip`, `public_ip`, `user`, `project`, `login_ip`, `refresh_session`, `refresh_ip`, `password_user` (pre-initialised per role's limiters) | 429s the CRM's own limiters answered; Connector 429s = `limiter="project"`. |
+| `pp_rate_limiter_errors_total` | counter | `limiter` | Valkey errors in a limiter (the request was let through). |
+| `pp_realtime_connections` | gauge | | Open websockets (`api` only). |
+| `pp_connector_items_total` | counter | `operation` = `players`, `wallets`, `metrics_financial`, `metrics_betting`, `transactions`, `bonus_catalog`; `result` = `accepted`, `skipped`, `failed` (pre-initialised) | Items in bulk Connector pushes (`connector` only); single pushes are in `pp_http_requests_total`. |
+| `pp_webhooks_received_total` | counter | `adapter` (adapter types with webhooks), `result` = `ok`, `bad_token`, `bad_signature`, `bad_body`, `rate_limited`, `error` (pre-initialised) | Provider webhooks by outcome (`webhooks` only). |
+| `pp_email_events_total` | counter | `adapter` = `mailgun`; `event` = `delivered`, `failed` (permanent bounce), `complained` (pre-initialised) | Email delivery events; bounce rate = `failed / (delivered + failed)`. |
+| `pp_logins_total` | counter | `subject` = `user`, `super_admin`; `result` = `ok`, `bad_credentials`, `paused`, `busy`, `error` (pre-initialised) | Password logins by outcome (`api` only). |
+| `pp_login_codes_total` | counter | `result` = `ok`, `wrong`, `expired`, `too_many`, `error` (pre-initialised) | Login step-up code checks. |
+
+"Silence" rules: no Connector pushes = `sum(increase(pp_http_requests_total{role="connector",
+method=~"POST|PUT|PATCH",status_class="2xx"}[N])) == 0`; no provider webhooks = `sum by (adapter)
+(increase(pp_webhooks_received_total{result="ok"}[N])) == 0`. The bundled rules alert only when the series grew in the
+day before.
+
+### `worker`
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `pp_river_jobs` | gauge | `queue` = `interactive`, `bulk`, `maintenance`, `whatsapp_control`, `whatsapp_messages`; `state` = `available`, `scheduled`, `retryable`, `running` (pre-initialised) | Jobs per queue and state, all queues; `worker` only. |
+| `pp_river_oldest_available_job_age_seconds` | gauge | `queue` (as above, pre-initialised) | Age of the oldest `available` job; 0 when none; `worker` only. |
+| `pp_river_job_results_total` | counter | `kind` (the job kinds this role works), `result` = `completed`, `failed`, `retried`, `snoozed`, `cancelled` (pre-initialised) | Finished job attempts by kind; `failed` = discarded after the last attempt. Also in `whatsapp`. |
+| `pp_river_job_last_completed_timestamp_seconds` | gauge | `kind` (pre-initialised at 0) | Last completion of the kind in this process. Also in `whatsapp`. |
+| `pp_river_sweep_last_completed_timestamp_seconds` | gauge | `sweep` (the periodic sweep names, e.g. `partition`; pre-initialised at 0) | Last completed run of each periodic sweep in this process. |
+| `pp_partitions_months_ahead` | gauge | `table` = `transactions`, `audit_logs` | Months of partitions after the current month; -1 when the current month has none. |
+| `pp_key_canary_ok` | gauge | `key` = `pii`, `adapter_credentials` | 1 when every stored canary of that key still verifies, 0 when one doesn't; re-checked every 5 min. No series for a key with no canary yet, or while the check can't read the database. |
+| `pp_backup_nightly_enabled` | gauge | | 1 when `BACKUP_NIGHTLY` is `true` in `worker`'s environment, else 0. Always present; gates `BackupDumpTooOld`. |
+| `pp_backup_last_dump_timestamp_seconds` | gauge | | Time of the last successful nightly dump. Absent by design until the first good run (always with an external Postgres). |
+| `pp_backup_last_run_timestamp_seconds` | gauge | | Time of the last nightly run of any result. Absent by design before the first run. Newer than the last dump = the last run failed. |
+| `pp_provider_http_requests_total` | counter | `adapter` (adapter types), `status` = `2xx`, `3xx`, `4xx`, `429`, `5xx`, `error` (pre-initialised) | Outbound provider HTTP calls; `429` = the provider rate-limited the CRM; `error` = no response. Also in `api` (synchronous calls). |
+| `pp_provider_sends_total` | counter | `adapter` (adapter types except the simulators, plus `system_mail`), `result` = `ok`, `failed`, `uncertain` (pre-initialised) | Provider send attempts by outcome; `uncertain` = the request left, no answer came. |
+| `pp_provider_limiter_waits_total` | counter | `adapter` | Jobs the provider rate limiter snoozed. |
+| `pp_provider_limiter_wait_seconds_total` | counter | `adapter` | Total snooze the limiter gave. |
+| `pp_valkey_up` | gauge | | 1 when the last Valkey INFO answered. |
+| `pp_valkey_used_memory_bytes` | gauge | | Valkey `used_memory`. |
+| `pp_valkey_maxmemory_bytes` | gauge | | Valkey `maxmemory` (0 = no limit). |
+| `pp_valkey_evicted_keys_total` | counter | | Valkey `evicted_keys` (resets when Valkey restarts). |
+| `pp_tls_cert_expiry_timestamp_seconds` | gauge | `host_kind` = `base`, `super_admin`, `integrations`, `tenant_custom` | Leaf certificate expiry; for `tenant_custom` the earliest among tenants' custom domains. Refreshed every 6 h. |
+| `pp_tls_check_ok` | gauge | `host_kind` | 0 when a host of that kind failed to dial or verify at the last check. |
+
+The periodic sweeps run in `worker`, whichever process leads, so the sweep series live in `worker`.
+
+### `import`
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `pp_import_jobs_running` | gauge | | Import jobs this process runs now. |
+| `pp_import_jobs_finished_total` | counter | `result` = `done`, `failed`, `canceled`, `released`, `lease_lost` (pre-initialised) | Job runs by outcome (`released` = paused, shutdown or retry). |
+| `pp_import_rows_total` | counter | `result` = `created`, `updated`, `unchanged`, `skipped`, `failed` (pre-initialised) | Rows after each committed chunk. |
+
+Loops: `pp_loop_running{loop="import_worker|import_subscriber|import_purge_sweeper"}`; last pass for `import_worker` and
+`import_purge_sweeper`.
+
+### `whatsapp`
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `pp_whatsapp_sessions` | gauge | `state` = `connected`, `disconnected` (pre-initialised) | Sessions this process holds. |
+| `pp_whatsapp_accounts` | gauge | `status` = `linking`, `connected`, `link_failed`, `logged_out`, `banned`, `replaced`, `unlinked`, `connection_problem` (pre-initialised) | Accounts in the database by status, all tenants summed. |
+| `pp_whatsapp_disconnects_total` | counter | | Disconnected events. |
+| `pp_whatsapp_reconnects_total` | counter | | Connected events that ended a disconnect. |
+| `pp_whatsapp_status_changes_total` | counter | `status` (as above) | Status changes stored, e.g. `logged_out` = needs re-link. |
+| `pp_whatsapp_sends_total` | counter | `result` = `ok`, `failed` (pre-initialised) | Message send attempts (edits and deletes not counted). |
+| `pp_river_job_results_total`, `pp_river_job_last_completed_timestamp_seconds` | as in `worker` | `kind` = the `whatsapp.*` kinds | Job results of this role's job client (only the copy that holds the WhatsApp lock works jobs; standby copies stay at 0). |
+
+The WhatsApp session store's database pool (`db_name="whatsmeow"`), the standard Go `database/sql` collector:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `go_sql_max_open_connections` | gauge | Maximum open connections. |
+| `go_sql_open_connections` | gauge | Open connections, in use and idle. |
+| `go_sql_in_use_connections` | gauge | Connections in use. |
+| `go_sql_idle_connections` | gauge | Idle connections. |
+| `go_sql_wait_count_total` | counter | Connections waited for. |
+| `go_sql_wait_duration_seconds_total` | counter | Total time blocked waiting for a connection. |
+| `go_sql_max_idle_closed_total` | counter | Connections closed because of the idle limit. |
+| `go_sql_max_idle_time_closed_total` | counter | Connections closed because of the idle time limit. |
+| `go_sql_max_lifetime_closed_total` | counter | Connections closed because of the lifetime limit. |
+
+Queue backlog of `whatsapp_control` / `whatsapp_messages`: `pp_river_jobs{role="worker",queue="whatsapp_…"}`.
