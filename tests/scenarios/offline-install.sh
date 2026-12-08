@@ -53,6 +53,10 @@ check "all containers healthy" wait_healthy "$P" 300
 assert_no_restarts "$P"
 check "no extracted bundle left in the install directory" bash -c "! ls -d '${DIR}'/.offline.* >/dev/null 2>&1"
 
+step "player-pulse doctor before the migrations, verify after the start; doctor safe to paste; docs codes"
+assert_install_doctor_verify "$INSTALL_LOG"
+assert_doctor_after_install "$DIR"
+
 step "offline install with a REGISTRY mirror: the loaded images get the mirror's names (W15)"
 pp_compose "$DIR" down -v >/dev/null 2>&1 || fail "docker compose down of the first install failed"
 rm -rf "$DIR"

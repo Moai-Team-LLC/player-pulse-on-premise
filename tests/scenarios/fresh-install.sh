@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # fresh-install: install.sh --non-interactive --env-copied with every flag, bundled DB, bundled Valkey and
-# monitoring on, from the 1.8.0-test offline bundle (spec 07 §3.4).
+# monitoring on, from the 1.8.0-test offline bundle (spec 07 §3.4). W2 (on-prem spec 10): the install runs doctor
+# before the migrations and verify after the start; doctor --json on the running install finds no problem and holds no
+# secret; the codes of doctor --list are the headings of docs/checks.md; a missing S3 bucket stops the install at
+# doctor with no schema and no app container.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -59,6 +62,10 @@ say "ok  the licence and passwords reached .env through --secrets-file only"
 
 step "every service healthy"
 check "all containers healthy" wait_healthy "$P" 300
+
+step "player-pulse doctor before the migrations, verify after the start; doctor safe to paste; docs codes"
+assert_install_doctor_verify "$INSTALL_LOG"
+assert_doctor_after_install "$DIR"
 
 step "super admin login through api with Host: ${ADMIN_HOST}"
 check "login (step-up code read from Valkey) answers 200 with a session" sa_login "$DIR" "${DIR}/initial-admin-password"
@@ -174,5 +181,29 @@ rm -f "$env_backup" "$resume_log"
 
 step "no container restarted or OOM-killed, the monitoring ones included (W21)"
 assert_no_restarts "$P"
+
+# The first project goes first: the frontend of the next install publishes the same host port.
+step "S3_BUCKET names a bucket that doesn't exist: doctor stops the install before the migrations"
+cleanup_project "$P"
+new_project fresh-nobucket
+start_s3
+extract_bundle "$(bundle_path live)" "$DIR"
+install_flags no
+nobucket_log="${PP_TEST_WORK}/${P}.install.log"
+# the last --s3-bucket wins
+if run_logged "$nobucket_log" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --s3-bucket=pp-test-no-such-bucket \
+  --database=bundled --offline="$(bundle_path live)"; then
+  fail "install.sh went on with a bucket that doesn't exist" "$nobucket_log"
+fi
+say "ok  install.sh exited non-zero"
+check "doctor fails PP-S3-001" grep -qE '^FAIL +PP-S3-001 ' "$nobucket_log"
+check "the message says nothing was started" grep -q 'Nothing was started' "$nobucket_log"
+check "no migration ran" bash -c "! grep -q 'Updating the database schema' '$nobucket_log'"
+check_eq "no schema_migrations table" "$(db_sql "$DIR" "SELECT to_regclass('public.schema_migrations') IS NULL")" "t"
+for role in "${APP_ROLES[@]}"; do
+  [ -z "$(docker ps -aq --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=${role}" --filter "label=com.docker.compose.oneoff=False")" ] \
+    || fail "an ${role} container exists after the refused install"
+done
+say "ok  no app container"
 
 scenario_end

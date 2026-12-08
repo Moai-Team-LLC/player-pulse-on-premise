@@ -11,7 +11,7 @@
 #   BACKEND_DIR, BACKEND_REF, BACKEND_LEGACY_REF   see tests/build-images.sh
 set -euo pipefail
 
-SCENARIOS=(fresh-install monitoring offline-install upgrade-from-1.7 rollback auto-rollback migrate-failure dead-server)
+SCENARIOS=(fresh-install monitoring offline-install upgrade-from-1.7 rollback auto-rollback migrate-failure restore backup dead-server)
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

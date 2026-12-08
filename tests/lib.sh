@@ -252,6 +252,83 @@ migrate_status_field() {
     | grep -E '^\{' | tail -n1 | jq -r --arg f "$2" '.[$f] | tostring'
 }
 
+# The roles the tools service checks: every app role but whatsapp (tools carries no WhatsApp keys; the scripts
+# check whatsapp's settings in the whatsapp service itself, index Settled 12).
+TOOLS_ROLES="api,connector,webhooks,worker,import"
+
+# internal_get <url> [curl args...]: a GET against a service on project $P's internal network, through the pinned
+# curl image (the ops ports and VictoriaMetrics are never published).
+internal_get() {
+  docker run --rm --label "pp-test.project=${P}" --network "${P}_internal" "$CURL_IMAGE" -sS -G "$1" "${@:2}"
+}
+
+# vm_query <PromQL>: the JSON answer of VictoriaMetrics' instant query in project $P (POST: a long query fits).
+vm_query() {
+  docker run --rm --label "pp-test.project=${P}" --network "${P}_internal" "$CURL_IMAGE" -sS \
+    --data-urlencode "query=$1" 'http://victoriametrics:8428/api/v1/query'
+}
+
+# worker_metrics: what worker's /metrics answers now in project $P (the scrape VictoriaMetrics reads).
+worker_metrics() {
+  internal_get 'http://worker:8090/metrics'
+}
+
+# assert_no_secret_in <file> <env file>...: <file> holds no value of a secret key (a password, secret, key, token or
+# connection string, 8 characters or more) of any of the env files. Fails naming the keys, never the values; the
+# values reach grep through a pattern file, not argv.
+assert_no_secret_in() {
+  local file="$1" envf key value leaked=()
+  shift
+  for envf in "$@"; do
+    while IFS= read -r key; do
+      value="$(env_value "$key" "$envf")"
+      [ "${#value}" -ge 8 ] || continue
+      if grep -qFf <(printf '%s\n' "$value") "$file"; then
+        leaked+=("$key")
+      fi
+    done < <(grep -oE '^[A-Z0-9_]+=' "$envf" | tr -d = | grep -E 'PASSWORD|SECRET|_KEY$|TOKEN|_DATABASE$' | grep -vx S3_ACCESS_KEY | sort -u || true)
+  done
+  [ "${#leaked[@]}" -eq 0 ] || fail "$(basename "$file") holds the value of: ${leaked[*]}"
+  say "ok  $(basename "$file") holds no secret value of the install"
+}
+
+# assert_install_doctor_verify <install log>: a new install ran doctor before the migrations (PP-MIG-002 a warning
+# on the empty schema, PP-KEY-001 not a problem: before the first start no check value is stored, or the table
+# isn't there yet), and player-pulse verify after the start (no problem).
+assert_install_doctor_verify() {
+  local log="$1" pre
+  check "the doctor report is in the install log" grep -q '^player-pulse doctor, version ' "$log"
+  assert_before "$log" '^player-pulse doctor, version ' 'Updating the database schema'
+  pre="$(sed -n '1,/Updating the database schema/p' "$log")"
+  check "before the migrations: PP-MIG-002 is a warning (fresh database)" grep -qE '^WARN +PP-MIG-002 ' <<<"$pre"
+  check "before the migrations: PP-KEY-001 is reported" grep -qE '^(WARN|SKIP|OK) +PP-KEY-001 ' <<<"$pre"
+  if grep -E '^FAIL +PP-' <<<"$pre"; then
+    fail "the doctor before the migrations has a FAIL line, yet the install went on" "$log"
+  fi
+  say "ok  the doctor before the migrations has no FAIL line"
+  assert_before "$log" 'Starting services' '^player-pulse verify, version '
+  check "verify after the start: no problem" bash -c "sed -n '/^player-pulse verify, version /,/^Result: /p' '$log' | grep -qE '^Result: [0-9]+ warnings, 0 problems'"
+}
+
+# assert_doctor_after_install <dir>: on the running install, `doctor --json` finds no problem, the KEY and MIG checks
+# are ok, and the report is safe to paste (no secret value of .env or the install's secrets file, D-67); the codes of
+# `doctor --list --json` are exactly the `### PP-…` headings of docs/checks.md.
+assert_doctor_after_install() {
+  local dir="$1" out="${PP_TEST_WORK}/${P}.doctor.json" list="${PP_TEST_WORK}/${P}.doctor-list" docs="${PP_TEST_WORK}/${P}.docs-codes" missing extra
+  tools_run "$dir" doctor --json --roles "$TOOLS_ROLES" >"$out" 2>"${out}.stderr" || true
+  check "doctor --json: result is not problem" jq -e '.result != "problem"' "$out"
+  check "doctor --json: every PP-KEY and PP-MIG check is ok" jq -e '[.checks[] | select(.code | test("^PP-(KEY|MIG)-")) | .status] | length > 0 and all(. == "ok")' "$out"
+  assert_no_secret_in "$out" "${dir}/.env" "$INSTALL_SECRETS"
+  tools_run "$dir" doctor --list --json 2>/dev/null | jq -r '.[].code' | sort -u >"$list"
+  [ -s "$list" ] || fail "doctor --list --json printed no code"
+  sed -nE 's/^### (PP-[A-Z]+-[0-9]+).*/\1/p' "${dir}/docs/checks.md" | sort -u >"$docs"
+  missing="$(comm -23 "$list" "$docs" | paste -sd' ' -)"
+  extra="$(comm -13 "$list" "$docs" | paste -sd' ' -)"
+  check_eq "codes of doctor --list without a ### heading in docs/checks.md" "$missing" ""
+  check_eq "### PP-… headings in docs/checks.md that doctor --list doesn't know" "$extra" ""
+  say "ok  docs/checks.md has the $(wc -l <"$list" | tr -d ' ') codes of doctor --list"
+}
+
 # The container id of service $2 in project $1 (running or not), or nothing.
 container_of() {
   docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2" | head -n1

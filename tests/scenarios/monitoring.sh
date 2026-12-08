@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # monitoring: a fresh install with monitoring on, then the assertions of spec 05 §5: Grafana health, every
 # alert rule provisioned, `up == 1` per role plus node and postgres, the api's access lines in
-# VictoriaLogs, ProcessDown firing after `worker` stops, and no grafana.com traffic settings.
+# VictoriaLogs, ProcessDown firing after `worker` stops, and no grafana.com traffic settings. W2 (on-prem spec 10):
+# every metric a rule or a dashboard uses is in a real scrape (FIRST_USE_ONLY aside), and Grafana lists the four
+# app dashboards.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -18,11 +20,6 @@ GRAFANA_PW="$(env_value GRAFANA_ADMIN_PASSWORD "${DIR}/.env")"
 # Grafana API as admin; the password goes through curl's config on stdin, not argv.
 grafana_api() {
   printf 'user = "admin:%s"\n' "$GRAFANA_PW" | curl -sS -K - "${GRAFANA}$1"
-}
-
-# A query against a service on the project's internal network, through the pinned curl image.
-internal_get() {
-  docker run --rm --label "pp-test.project=${P}" --network "${P}_internal" "$CURL_IMAGE" -sS -G "$1" "${@:2}"
 }
 
 step "Grafana health (its healthcheck, and the sender form: the install passed \"Name <addr>\")"
@@ -66,6 +63,79 @@ for j in $want; do
   [[ " $got " == *" $j "* ]] || fail "job ${j} has no series with up == 1 (jobs up: ${got})"
 done
 say "ok  up == 1 for: ${want}"
+
+# D-71, on-prem half: check.sh proves METRICS.md lists every metric a rule or a dashboard uses; this proves a real
+# scrape of the running bundle has it. Names allowed to be absent: each appears only on first use and nothing in
+# this scenario makes it (metrics_reference.md has no "pre-initialised" note for it). A listed name that does
+# appear is fine; keep the list short.
+FIRST_USE_ONLY=(
+  pp_provider_limiter_waits_total        # no provider send waits for the limiter here
+  pp_provider_limiter_wait_seconds_total # the same
+  pp_rate_limiter_errors_total           # Valkey never fails here
+  pp_whatsapp_status_changes_total       # no WhatsApp account changes status here
+  pp_tls_cert_expiry_timestamp_seconds   # the test hostnames serve no certificate, so no expiry is read
+  pp_backup_last_dump_timestamp_seconds  # no nightly dump runs here; the backup scenario proves both
+  pp_backup_last_run_timestamp_seconds
+)
+
+# The expr of every rule in a rules.yml: inline, or the indented lines of a `|` / `>` block (no YAML parser here).
+rule_exprs() {
+  awk '
+    /^[[:space:]]*expr:/ {
+      ind = match($0, /[^[:space:]]/)
+      rest = $0
+      sub(/^[[:space:]]*expr:[[:space:]]*/, "", rest)
+      if (rest ~ /^[|>][-+]?[[:space:]]*$/) { inblock = 1 } else { print rest; inblock = 0 }
+      next
+    }
+    inblock {
+      if ($0 ~ /^[[:space:]]*$/) next
+      if (match($0, /[^[:space:]]/) > ind) { print; next }
+      inblock = 0
+    }
+  ' "$1"
+}
+
+step "every metric a rule or a dashboard uses is in a real scrape (up to 150 s)"
+# the same extraction as monitoring/tools/check.sh step 4: quoted strings out, then the metric-like identifiers
+used="$( {
+  jq -r '.. | objects | (.expr?, .definition?) | strings' "${DIR}"/monitoring/grafana/dashboards/*.json
+  rule_exprs "${DIR}/monitoring/alerts/rules.yml"
+} | sed -E 's/"[^"]*"//g' | grep -oE '[a-zA-Z_:][a-zA-Z0-9_:]*' \
+  | grep -E '^(up|pp_.*|go_.*|process_.*|node_.*|pg_.*)$' | sort -u || true)"
+[ -n "$used" ] || fail "no metric name found in rules.yml or the dashboards"
+say "$(wc -l <<<"$used" | tr -d ' ') metric names used by rules.yml and the dashboards"
+# the series that appear on first use and that the harness can make: an error envelope, a failed login
+curl -s -o /dev/null -H "Host: ${CRM_HOST}" "http://127.0.0.1:${API_PORT}/api/v1/no-such-route" || true
+jq -nc --arg e "$SUPER_ADMIN_EMAIL" '{email: $e, password: "pp-test-wrong-password", remember_me: false}' \
+  | curl -s -o /dev/null -H "Host: ${ADMIN_HOST}" -H 'Content-Type: application/json' --data-binary @- \
+    "http://127.0.0.1:${API_PORT}/api/v1/auth/login" || true
+first_use="$(printf '%s\n' "${FIRST_USE_ONLY[@]}" | sort -u)"
+names_re="$(paste -sd'|' <<<"$used")"
+absent=""
+missing=""
+t0="$SECONDS"
+while true; do
+  present="$(vm_query "count by (__name__) ({__name__=~\"${names_re}\"})" 2>/dev/null \
+    | jq -r '.data.result[].metric.__name__' 2>/dev/null | sort -u || true)"
+  absent="$(comm -23 <(printf '%s\n' "$used") <(printf '%s\n' "$present"))"
+  missing="$(comm -23 <(printf '%s\n' "$absent") <(printf '%s\n' "$first_use") | paste -sd' ' -)"
+  if [ -z "$missing" ] || (( SECONDS - t0 >= 150 )); then
+    break
+  fi
+  sleep 10
+done
+while read -r n; do
+  [ -z "$n" ] || say "    ${n}: not in this scrape (first use)"
+done < <(comm -12 <(printf '%s\n' "$absent") <(printf '%s\n' "$first_use"))
+[ -z "$missing" ] || fail "used by a rule or dashboard but in no scrape: ${missing}. Fix the name in rules.yml / the dashboard (see metrics_reference.md) or add it to FIRST_USE_ONLY with the reason."
+say "ok  every used metric outside FIRST_USE_ONLY is in the scrape"
+
+step "Grafana lists the four app dashboards (spec 08)"
+want_titles="$(jq -r '.title' "${DIR}"/monitoring/grafana/dashboards/app-*.json | sort -u)"
+check_eq "app dashboards in the bundle" "$(wc -l <<<"$want_titles" | tr -d ' ')" "4"
+listed_titles="$(grafana_api '/api/search?type=dash-db&limit=5000' | jq -r '.[].title' | sort -u)"
+check_eq "app dashboards Grafana doesn't list" "$(comm -23 <(printf '%s\n' "$want_titles") <(printf '%s\n' "$listed_titles") | paste -sd',' -)" ""
 
 step "VictoriaLogs: the api's access lines"
 for _ in 1 2 3; do
