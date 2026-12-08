@@ -1,0 +1,650 @@
+{
+  "uid": "pp-app-platform",
+  "title": "App: Platform",
+  "description": "Database pools and slow queries, storage (S3), Valkey, TLS certificates, the licence, the key canaries and the nightly backup. Explains the alert rules DBPoolBusy, SlowQueries, StorageErrors, ValkeyDown, ValkeyMemoryHigh, ValkeyEvicting, TLSCertExpiresSoon, TLSCertExpiresVerySoon, TLSCheckFailing, LicenceExpiresSoon, LicenceGrace, LicenceRestricted, KeyCanaryFailed and BackupDumpTooOld.",
+  "tags": [
+    "player-pulse"
+  ],
+  "timezone": "browser",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "30s",
+  "schemaVersion": 41,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "role",
+        "label": "Role",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+        "query": {
+          "query": "label_values(pp_build_info, role)",
+          "refId": "role"
+        },
+        "definition": "label_values(pp_build_info, role)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Database pool per role",
+      "description": "Connections acquired and idle against the pool size (DB_MAX_CONNS), for the busiest copy of each role. DBPoolBusy fires above 90% acquired.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (role, state) (pp_db_pool_conns{role=~\"$role\",state=~\"acquired|idle\"})",
+          "editorMode": "code",
+          "legendFormat": "{{role}} {{state}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max by (role) (pp_db_pool_max_conns{role=~\"$role\"})",
+          "editorMode": "code",
+          "legendFormat": "{{role}} max",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 1
+    },
+    {
+      "type": "timeseries",
+      "title": "Mean wait for a database connection",
+      "description": "Time spent acquiring a connection, divided by the connections acquired, per role.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (role) (rate(pp_db_pool_acquire_seconds_total{role=~\"$role\"}[$__rate_interval])) / (sum by (role) (rate(pp_db_pool_acquires_total{role=~\"$role\"}[$__rate_interval])) > 0)",
+          "editorMode": "code",
+          "legendFormat": "{{role}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 2
+    },
+    {
+      "type": "timeseries",
+      "title": "Empty and canceled acquires",
+      "description": "empty = an acquire had to wait for a free connection; canceled = the request gave up waiting.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (role) (rate(pp_db_pool_empty_acquires_total{role=~\"$role\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{role}} empty",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (role) (rate(pp_db_pool_canceled_acquires_total{role=~\"$role\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{role}} canceled",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "cps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 3
+    },
+    {
+      "type": "timeseries",
+      "title": "Slow queries (last hour)",
+      "description": "Queries over the slow-query threshold, per role. SlowQueries fires on more than 20 in 15 minutes.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 8, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (role) (increase(pp_db_slow_queries_total{role=~\"$role\"}[1h]))",
+          "editorMode": "code",
+          "legendFormat": "{{role}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 4
+    },
+    {
+      "type": "text",
+      "title": "Which queries?",
+      "gridPos": {"x": 20, "y": 8, "w": 4, "h": 8},
+      "options": {
+        "mode": "markdown",
+        "content": "The names are in the logs: open the **Logs** dashboard and search for `slow query`. Each line names the method, never the SQL text or its values."
+      },
+      "id": 5
+    },
+    {
+      "type": "timeseries",
+      "title": "Storage (S3) calls by operation and result",
+      "description": "Calls to the S3 storage, per operation and result. StorageErrors fires on more than 5 errors of one operation in 15 minutes. The nightly backup's upload is a one-off command and does not show here.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "sum by (operation, result) (rate(pp_s3_requests_total{role=~\"$role\"}[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "{{operation}} {{result}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 6
+    },
+    {
+      "type": "stat",
+      "title": "Valkey",
+      "description": "Whether Valkey answered worker's last check (ValkeyDown).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 12, "y": 16, "w": 4, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max(pp_valkey_up)",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "green", "value": 1}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "Down", "color": "red"},
+                "1": {"text": "Up", "color": "green"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Valkey memory and evictions",
+      "description": "Used memory against maxmemory (no line = no limit). ValkeyMemoryHigh fires above 90%, ValkeyEvicting on any evicted key (evicted keys can log users out).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 16, "y": 16, "w": 8, "h": 8},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max(pp_valkey_used_memory_bytes)",
+          "editorMode": "code",
+          "legendFormat": "used",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max(pp_valkey_maxmemory_bytes > 0)",
+          "editorMode": "code",
+          "legendFormat": "max",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max(rate(pp_valkey_evicted_keys_total[$__rate_interval]))",
+          "editorMode": "code",
+          "legendFormat": "evicted keys per second",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": false},
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "evicted keys per second"},
+            "properties": [
+              {"id": "unit", "value": "cps"},
+              {"id": "custom.axisPlacement", "value": "right"}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "id": 8
+    },
+    {
+      "type": "stat",
+      "title": "TLS certificate days left",
+      "description": "Days until the earliest certificate of each host kind expires (tenant_custom = the earliest of the tenants' own domains), checked by worker every 6 hours. Orange below 14 days (TLSCertExpiresSoon), red below 3 (TLSCertExpiresVerySoon).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 24, "w": 16, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "(min by (host_kind) (pp_tls_cert_expiry_timestamp_seconds > 0) - time()) / 86400",
+          "editorMode": "code",
+          "legendFormat": "{{host_kind}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "orange", "value": 3},
+              {"color": "green", "value": 14}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "unit": "suffix: days",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "id": 9
+    },
+    {
+      "type": "stat",
+      "title": "TLS check",
+      "description": "Failing = a host of that kind did not dial or verify at the last check (TLSCheckFailing).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 16, "y": 24, "w": 8, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "min by (host_kind) (pp_tls_check_ok)",
+          "editorMode": "code",
+          "legendFormat": "{{host_kind}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "green", "value": 1}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "Failing", "color": "red"},
+                "1": {"text": "OK", "color": "green"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "id": 10
+    },
+    {
+      "type": "state-timeline",
+      "title": "Licence stage",
+      "description": "valid, warning (expires soon: LicenceExpiresSoon), grace (expired, grace period: LicenceGrace), restricted (LicenceRestricted): sends, calls, bonus grants and campaigns paused; viewing, notes, statuses and imports keep working. Paste a renewed key in the super admin panel.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 29, "w": 16, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max((pp_licence_stage{stage=\"valid\"} == 1) * 1 or (pp_licence_stage{stage=\"warning\"} == 1) * 2 or (pp_licence_stage{stage=\"grace\"} == 1) * 3 or (pp_licence_stage{stage=\"restricted\"} == 1) * 4)",
+          "editorMode": "code",
+          "legendFormat": "Licence",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"lineWidth": 0, "fillOpacity": 80},
+          "color": {"mode": "fixed", "fixedColor": "text"},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {"text": "valid", "color": "green"},
+                "2": {"text": "warning", "color": "yellow"},
+                "3": {"text": "grace", "color": "orange"},
+                "4": {"text": "restricted: sends, calls, bonus grants and campaigns paused", "color": "red"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "alignValue": "left",
+        "rowHeight": 0.9,
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": false},
+        "tooltip": {"mode": "single", "sort": "none"}
+      },
+      "id": 11
+    },
+    {
+      "type": "stat",
+      "title": "Licence days left",
+      "description": "Days until the licence expires. No data = the licence has no expiry.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 16, "y": 29, "w": 4, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "(max(pp_licence_expiry_timestamp_seconds) - time()) / 86400",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: days",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "id": 12
+    },
+    {
+      "type": "stat",
+      "title": "Key canary",
+      "description": "Mismatch = the encryption key of that kind no longer matches the data in the database (KeyCanaryFailed: stop the app roles and check the key). No data for a key = no canary stored yet.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 20, "y": 29, "w": 4, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "min by (key) (pp_key_canary_ok)",
+          "editorMode": "code",
+          "legendFormat": "{{key}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "green", "value": 1}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "Mismatch", "color": "red"},
+                "1": {"text": "OK", "color": "green"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      },
+      "id": 13
+    },
+    {
+      "type": "stat",
+      "title": "Nightly backup",
+      "description": "On = the nightly dump of the bundled database runs (BACKUP_NIGHTLY). Off = an external database (your provider backs it up) or BACKUP_NIGHTLY=false; the backup alert stays quiet then.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 0, "y": 34, "w": 8, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "max(pp_backup_nightly_enabled)",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "blue", "value": null},
+              {"color": "green", "value": 1}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "Off", "color": "blue"},
+                "1": {"text": "On", "color": "green"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "id": 14
+    },
+    {
+      "type": "stat",
+      "title": "Hours since the last good dump",
+      "description": "Red above 26 hours (BackupDumpTooOld, when the nightly backup is on). No data with the backup on = no good dump yet: a fresh install before its first night, or every run so far failed (then the last run on the right has a value). The alert waits until worker has been up 26 hours.",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 8, "y": 34, "w": 8, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "(time() - max(pp_backup_last_dump_timestamp_seconds)) / 3600",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 26}
+            ]
+          },
+          "color": {"mode": "thresholds"},
+          "unit": "suffix: h",
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "id": 15
+    },
+    {
+      "type": "stat",
+      "title": "Hours since the last run (any result)",
+      "description": "The last nightly run, good or failed. Fewer hours than the last good dump = the latest run failed: see the backup_upload logs. No data here and in the last dump with the backup on = no run yet (a fresh install).",
+      "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+      "gridPos": {"x": 16, "y": 34, "w": 8, "h": 5},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "victoriametrics"},
+          "expr": "(time() - max(pp_backup_last_run_timestamp_seconds)) / 3600",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: h",
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "id": 16
+    }
+  ]
+}
