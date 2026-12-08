@@ -259,6 +259,11 @@ assert_no_app_container() {
 
 step "a database ahead of the bundle: updated by 1.8.1-live, then install.sh --existing-env with ${TEST_VERSION}"
 export PGPASSWORD="$EXT_PG_PASSWORD"
+# 1.8.1-live sorts before 1.8.1-next (pre-release order), so update.sh refuses it from 1.8.1-next: back one step
+# to ${TEST_VERSION} first (the last .update_log line is the update to 1.8.1-next)
+log="${PP_TEST_WORK}/${P}.next.rollback.log"
+run_update "$DIR" "$log" --rollback --yes || fail "update.sh --rollback from 1.8.1-next failed" "$log"
+check_eq ".bundle_version after the rollback" "$(cat "${DIR}/.bundle_version")" "$TEST_VERSION"
 log="${PP_TEST_WORK}/${P}.update-live.log"
 run_update "$DIR" "$log" 1.8.1-live --offline "$(bundle_path nextlive)" --yes || fail "the update to 1.8.1-live failed" "$log"
 check_eq "migrate version = extra1" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) f"
@@ -269,12 +274,12 @@ mkdir -p "${DIR}/certs"
 cp "${certs}/ca.crt" "${DIR}/${ca_rel}"
 chmod 644 "${DIR}/${ca_rel}"
 log="${PP_TEST_WORK}/${P}.dead-server-ahead.log"
-if run_logged "$log" "${DIR}/install.sh" --existing-env="${SAVED}/env-live" --env-copied --non-interactive --offline="$bundle"; then
-  fail "install.sh --existing-env installed ${TEST_VERSION} on a database that is newer" "$log"
-fi
+rc=0
+run_logged "$log" "${DIR}/install.sh" --existing-env="${SAVED}/env-live" --env-copied --non-interactive --offline="$bundle" || rc=$?
 unset PGPASSWORD
-say "ok  install.sh exited non-zero"
-check "the message says the database is newer than ${TEST_VERSION}" grep -q "newer than ${TEST_VERSION}" "$log"
+[ "$rc" = 1 ] || fail "install.sh --existing-env of ${TEST_VERSION} on a newer database exited ${rc}, expected 1" "$log"
+say "ok  install.sh exited 1"
+check "the message says the database is newer than ${TEST_VERSION}" grep -q "This database is newer than ${TEST_VERSION}" "$log"
 check_eq "the database is untouched" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) f"
 assert_no_app_container
 
@@ -303,10 +308,11 @@ check_eq "no container of the project left" "$(docker ps -aq --filter "label=com
 step "install.sh --existing-env without --restore-dump on a bundled database: refused, nothing started"
 extract_bundle "$bundle" "$DIR"
 log="${PP_TEST_WORK}/${P}.dead-server-nodump.log"
-if run_logged "$log" "${DIR}/install.sh" --existing-env="${KEPT}/env" --env-copied --non-interactive --offline="$bundle"; then
-  fail "install.sh --existing-env set up a bundled database without a dump" "$log"
-fi
-say "ok  install.sh exited non-zero"
+rc=0
+run_logged "$log" "${DIR}/install.sh" --existing-env="${KEPT}/env" --env-copied --non-interactive --offline="$bundle" || rc=$?
+[ "$rc" = 1 ] || fail "install.sh --existing-env of a bundled database without a dump exited ${rc}, expected 1" "$log"
+say "ok  install.sh exited 1"
+check "the message says the old install used the bundled database" grep -q 'has no DB_HOST: that install used the bundled database' "$log"
 check "the message names --restore-dump" grep -q -- '--restore-dump' "$log"
 check_eq "no container of the compose project" "$(docker ps -aq --filter "label=com.docker.compose.project=${P}")" ""
 rm -rf "$DIR"

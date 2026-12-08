@@ -191,11 +191,11 @@ extract_bundle "$(bundle_path live)" "$DIR"
 install_flags no
 nobucket_log="${PP_TEST_WORK}/${P}.install.log"
 # the last --s3-bucket wins
-if run_logged "$nobucket_log" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --s3-bucket=pp-test-no-such-bucket \
-  --database=bundled --offline="$(bundle_path live)"; then
-  fail "install.sh went on with a bucket that doesn't exist" "$nobucket_log"
-fi
-say "ok  install.sh exited non-zero"
+rc=0
+run_logged "$nobucket_log" "${DIR}/install.sh" "${INSTALL_FLAGS[@]}" --s3-bucket=pp-test-no-such-bucket \
+  --database=bundled --offline="$(bundle_path live)" || rc=$?
+[ "$rc" = 1 ] || fail "install.sh with a bucket that doesn't exist exited ${rc}, expected 1" "$nobucket_log"
+say "ok  install.sh exited 1"
 check "doctor fails PP-S3-001" grep -qE '^FAIL +PP-S3-001 ' "$nobucket_log"
 check "the message says nothing was started" grep -q 'Nothing was started' "$nobucket_log"
 check "no migration ran" bash -c "! grep -q 'Updating the database schema' '$nobucket_log'"

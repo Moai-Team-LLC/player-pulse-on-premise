@@ -73,11 +73,21 @@ wait_for() {
   say "ok  ${desc} (after $((SECONDS - t0)) s)"
 }
 
-service_log_has() { pp_compose "$DIR" logs --no-color "$1" 2>/dev/null | grep -q -- "$2"; }
+# grep reads a here-string, not a pipe: with pipefail, grep -q leaving early would SIGPIPE the producer (exit 141)
+# and turn a match into a miss.
+service_log_has() { grep -q -- "$2" <<<"$(pp_compose "$DIR" logs --no-color "$1" 2>/dev/null)"; }
 # worker_says <line>: worker's /metrics has this exact line; worker_has <name>: it has a sample of <name>
-worker_says() { worker_metrics 2>/dev/null | grep -qx -- "$1"; }
-worker_has() { worker_metrics 2>/dev/null | grep -q -- "^$1 "; }
+worker_says() { grep -qx -- "$1" <<<"$(worker_metrics 2>/dev/null)"; }
+worker_has() { grep -q -- "^$1 " <<<"$(worker_metrics 2>/dev/null)"; }
 vm_has() { vm_query "$1" 2>/dev/null | jq -e '.data.result | length > 0' >/dev/null 2>&1; }
+# vm_empty <PromQL>: VictoriaMetrics answers the query with success and no series (an error answer fails, printed).
+vm_empty() {
+  local answer
+  answer="$(vm_query "$1")" || return 1
+  jq -e '.status == "success" and (.data.result | length) == 0' <<<"$answer" >/dev/null && return 0
+  jq -r '"status: \(.status // "-"), error: \(.error // "-"), series: \(.data.result // [] | length)"' <<<"$answer" 2>/dev/null || printf '%s\n' "$answer"
+  return 1
+}
 runs_count() { db_sql "$DIR" "SELECT count(*) FROM backup_runs"; }
 
 EXPR="$(backup_alert_expr)"
@@ -91,7 +101,7 @@ if grep -E '^pp_backup_last_(dump|run)_timestamp_seconds' <<<"$metrics"; then
 fi
 say "ok  worker exposes neither backup timestamp"
 wait_for 120 "VictoriaMetrics has pp_backup_nightly_enabled" vm_has 'pp_backup_nightly_enabled'
-check_eq "BackupDumpTooOld expression: series" "$(vm_query "$EXPR" | jq '.data.result | length')" "0"
+check "BackupDumpTooOld expression: a successful query with no series" vm_empty "$EXPR"
 
 step "1. the dump at BACKUP_TIME_UTC, then the upload"
 at="$(date -u -d '+2 minutes' +%H:%M)"
@@ -110,7 +120,7 @@ say "ok  backup_runs: object_key ${run_key}"
 listing="${PP_TEST_WORK}/${P}.s3-list.xml"
 s3_get '?list-type=2&prefix=backups/db/' >"$listing" || fail "listing backups/db/ in the harness S3 failed"
 check "the object is listed in the harness S3 under backups/db/" grep -qF "<Key>${run_key}</Key>" "$listing"
-spool="$(pp_compose "$DIR" exec -T backup_upload sh -c 'ls -A /tmp' 2>/dev/null || true)"
+spool="$(pp_compose "$DIR" exec -T backup_upload ls -A /tmp)" || fail "can't list the backup spool (exec in backup_upload failed)"
 if grep -E 'pp-.*\.dump|\.partial$' <<<"$spool"; then
   fail "the spool still holds a dump after the upload"
 fi
@@ -129,7 +139,7 @@ for name in pp_backup_last_dump_timestamp_seconds pp_backup_last_run_timestamp_s
   say "ok  ${name} is $((now - v)) s ago"
 done
 wait_for 120 "VictoriaMetrics has pp_backup_last_dump_timestamp_seconds" vm_has 'pp_backup_last_dump_timestamp_seconds'
-check_eq "BackupDumpTooOld expression: series" "$(vm_query "$EXPR" | jq '.data.result | length')" "0"
+check "BackupDumpTooOld expression: a successful query with no series" vm_empty "$EXPR"
 
 step "3. the uploaded object restores with ./restore.sh --dump"
 mkdir -p "${DIR}/backups"
