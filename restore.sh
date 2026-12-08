@@ -267,9 +267,10 @@ check_dump() {
     refuse "${DUMP} is not a pg_dump custom-format archive (a .sql, gzipped, truncated or wrong file)." \
       "Use a dump written by update.sh or the nightly backup (pg_dump -Fc)."
   fi
-  dump_db="$(sed -n 's/^;[[:space:]]*Dbname:[[:space:]]*//p' <<< "$list" | head -n1 | sed 's/[[:space:]]*$//')"
+  # the header line reads ";     dbname: <name>" (PostgreSQL 18)
+  dump_db="$(sed -n 's/^;[[:space:]]*[Dd]bname:[[:space:]]*//p' <<< "$list" | head -n1 | sed 's/[[:space:]]*$//')"
   if [ -z "$dump_db" ]; then
-    refuse "Can't read the database name from ${DUMP} (no Dbname line in pg_restore --list)."
+    refuse "Can't read the database name from ${DUMP} (no dbname line in pg_restore --list)."
   fi
   if [ "$dump_db" != "$DB_NAME" ]; then
     refuse "The dump holds the database ${dump_db}, but this install uses DB_NAME=${DB_NAME} (.env)." \
