@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# migrate-failure (spec 07 §3.5): updates from a fresh 1.8.0-test install to test releases whose `migrate up`
-# exits 1 (an extra migration with invalid SQL, added only in the harness's copy of the backend):
-#   live           1.8.1-badmig: the old version still serves, the message has the re-run line, and that
-#                  re-run, run as written, gets to the migrations again (no "stopped halfway")
-#   stopped single 1.8.1-badmigsingle, the stop migration itself fails and the release declares it
-#                  single-transaction: marked clean, the old roles start again, no restore advice (W01)
-#   stopped        1.8.1-badmigstop, the bad file declared in MIGRATE_STOP_APP only: the CRM stays stopped, the
+# migrate-failure (spec 07 §3.5, W2 spec 09): updates from a fresh 1.8.0-test install to test releases whose
+# `migrate up` exits 1 (an extra migration with invalid SQL, added only in the harness's copy of the backend, and
+# declared in that copy's migration manifest):
+#   live           1.8.1-badmig, single-transaction: the binary marks it clean, the old version still serves,
+#                  `migrate status` isn't dirty, the message has the re-run line, and that re-run, run as written,
+#                  gets to the migrations again (no "stopped halfway")
+#   stopped single 1.8.1-badmigsingle, the stop migration itself fails and is single-transaction: marked clean by
+#                  the binary, the old roles start again, no restore advice (W01)
+#   stopped        1.8.1-badmigstop, the bad file multi-step and stop-the-app: the CRM stays stopped, the
 #                  restore point is written after the stop; the printed restore commands, run as written, then
 #                  update.sh --rollback --yes, bring it back
-#   undeclared     1.8.1-badmigundecl, a live failure in a file not declared single-transaction: stays dirty (W06)
-#   stopped below  1.8.1-badmigbelow, the bad file numbered below the declared one: the old version is
-#                  serving again, and the message says so
-# No case touches schema_migrations by hand: update.sh itself leaves the database clean after each failure.
+#   stopped below  1.8.1-badmigbelow, the bad file below the stop migration: it fails in the live part, so nothing
+#                  was stopped, no restore point was taken, and the old version still serves
+#   undeclared     1.8.1-badmigundecl, a live failure in a multi-step file: stays dirty, "send this output to support"
+#   live part      1.8.1-livepart: the file below the stop migration runs while the API answers, then the stop,
+#                  the restore point, the rest; healthy
+# Only the multi-step case puts schema_migrations back by hand (test plumbing): every other failure is left clean
+# by the binary itself.
 set -euo pipefail
 # shellcheck source=tests/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
@@ -44,6 +49,9 @@ run_log="$(sed -n 's/^The full output of this run is in //; s/\.$//p' "$log" | t
 check "the run log holds the migrate step" grep -q 'Running the database migrations' "${DIR}/${run_log}"
 assert_serving
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+check_eq "migrate status: not dirty" "$(migrate_status_field "$DIR" dirty)" "false"
+check_eq "migrate status: state current (1.8.0-test's schema)" "$(migrate_status_field "$DIR" state)" "current"
+check "no Stopping line (a live update)" bash -c "! grep -q '^Stopping ' '$log'"
 
 step "live: the re-run the message asks for"
 log="${PP_TEST_WORK}/${P}.badmig.rerun.log"
@@ -63,6 +71,7 @@ log="${PP_TEST_WORK}/${P}.badmigsingle.log"
 if run_update "$DIR" "$log" 1.8.1-badmigsingle --offline "$(bundle_path badmigsingle)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
+check "the roles were stopped for the stop migration" grep -q '^Stopping ' "$log"
 check "the old version is serving again" grep -q 'old version is serving again' "$log"
 if grep -q 'To get back to the state before the update' "$log"; then
   fail "the message sends the admin to the restore point although nothing was left behind" "$log"
@@ -142,23 +151,29 @@ check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")"
 # W42: the stage was kept for the down files; the finished --rollback removes it
 check "the finished --rollback removed the stage" test ! -e "$stage"
 
-step "stopped, the bad file below the declared one: 1.8.1-badmigbelow"
+step "stopped, the bad file below the stop migration: 1.8.1-badmigbelow (fails in the live part)"
 log="${PP_TEST_WORK}/${P}.badmigbelow.log"
 running_before="$(running_services "$P" | sort | tr '\n' ' ')"
+dumps_before="$(find "${DIR}/backups" -name 'pre-update-*.dump' 2>/dev/null | wc -l | tr -d ' ')"
 if run_update "$DIR" "$log" 1.8.1-badmigbelow --offline "$(bundle_path badmigbelow)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
-grep -q "old version is serving again" "$log" || fail "the message doesn't say the old version is serving again" "$log"
+check "the failure is in the live part" grep -q "^Running the database migrations below $((MIGRATION_TOP + 2)) while ${TEST_VERSION} keeps serving" "$log"
+check "the message says the old version still serves and nothing was stopped" grep -q 'old version is still serving; nothing was stopped' "$log"
+check "nothing was stopped" bash -c "! grep -q '^Stopping ' '$log'"
+check "no restore point was written" bash -c "! grep -q '^Writing the restore point' '$log'"
+check_eq "no new dump in backups/" "$(find "${DIR}/backups" -name 'pre-update-*.dump' 2>/dev/null | wc -l | tr -d ' ')" "$dumps_before"
 assert_serving
 check_eq "the services running = before the update" "$(running_services "$P" | sort | tr '\n' ' ')" "$running_before"
 check_eq "migrate version = before the update, not dirty" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
 
-step "live, the bad file not declared single-transaction: 1.8.1-badmigundecl (W06)"
+step "live, the bad file multi-step: 1.8.1-badmigundecl (W06)"
 log="${PP_TEST_WORK}/${P}.badmigundecl.log"
 if run_update "$DIR" "$log" 1.8.1-badmigundecl --offline "$(bundle_path badmigundecl)" --yes; then
   fail "an update whose migrations fail exited 0" "$log"
 fi
-check "the message says the file isn't declared single-transaction" grep -q "isn't declared single-transaction" "$log"
+check "the message says the database stays half-migrated" grep -q "The database stays marked half-migrated (version $((MIGRATION_TOP + 1)), dirty)" "$log"
+check "the message says to send the output to support" grep -qi 'send this output to support' "$log"
 check "the message says the old version still serves" grep -q 'old version is still serving' "$log"
 assert_serving
 check_eq "the database stays dirty at the bad migration" "$(db_version "$DIR")" "$((MIGRATION_TOP + 1)) t"
@@ -194,5 +209,43 @@ docker rm -f "${P}-fake-migrate" >/dev/null
 check "the message says a migration is still running" grep -q 'migration of this install is still running' "$log"
 check "the refused run left no stage" test ! -e "${DIR}/.update/1.8.1-badmig"
 check_eq "migrate version unchanged" "$(db_version "$DIR")" "${MIGRATION_TOP} f"
+
+step "stopped with a live part: 1.8.1-livepart (extra1 while the API answers, then the stop for extra2)"
+extra1=$((MIGRATION_TOP + 1))
+extra2=$((MIGRATION_TOP + 2))
+check "super admin login (to call the API during the live part)" sa_login "$DIR" "${DIR}/initial-admin-password"
+log="${PP_TEST_WORK}/${P}.livepart.log"
+run_update_watched "$DIR" "$log" 1.8.1-livepart --offline "$(bundle_path livepart)" --yes
+[ "$UPD_RC" = 0 ] || fail "the update to 1.8.1-livepart exited ${UPD_RC}" "$log"
+say "ok  update.sh 1.8.1-livepart exited 0"
+check "the output has the live part below ${extra2}" grep -q "^Running the database migrations below ${extra2} while ${TEST_VERSION} keeps serving" "$log"
+check "the live part ran up to ${extra1}" grep -q "^The migrations up to ${extra1} ran in " "$log"
+assert_before "$log" '^The migrations up to ' '^Stopping '
+assert_before "$log" '^Stopping ' '^Writing the restore point'
+assert_before "$log" '^Writing the restore point' "^Running the database migrations of 1.8.1-livepart"
+[ "$LIVE_SEEN" = true ] || fail "the live part was never seen running" "$log"
+for role in $APP_ROLE_LIST; do
+  [[ " $LIVE_RUNNING " == *" $role "* ]] || fail "app role ${role} wasn't running during the live part (running: ${LIVE_RUNNING})"
+done
+say "ok  every app role kept running during the live part"
+check_eq "the API answered during the live part" "$LIVE_API" "200"
+if [ "$MIGRATE_SEEN" = true ]; then
+  for role in $APP_ROLE_LIST; do
+    [[ " $RUNNING_DURING " != *" $role "* ]] || fail "app role ${role} was running during the stopped migrate step (running: ${RUNNING_DURING})"
+  done
+  say "ok  every app role was stopped during the migrate step"
+else
+  say "note: the stopped migrate step finished between two polls; nothing to watch"
+fi
+line="$(last_update_log_line "$DIR")"
+check_eq ".update_log: mode" "$(log_field "$line" mode)" "stopped"
+check_eq ".update_log: result" "$(log_field "$line" result)" "ok"
+check_eq ".update_log: stop_from" "$(log_field "$line" stop_from)" "$extra2"
+check_eq ".update_log: db_before (after the live part)" "$(log_field "$line" db_before)" "$extra1"
+check_eq ".update_log: db_after" "$(log_field "$line" db_after)" "$extra2"
+check "the restore point exists" test -s "${DIR}/$(log_field "$line" restore)"
+check "1.8.1-livepart healthy" wait_healthy "$P" 300
+check_eq "migrate version = extra2, not dirty" "$(db_version "$DIR")" "${extra2} f"
+check_eq "api runs 1.8.1-livepart" "$(service_image "$P" api)" "${BACKEND_REPO}:1.8.1-livepart"
 
 scenario_end

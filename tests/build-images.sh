@@ -9,10 +9,20 @@
 #      …/player-pulse-backend-on-premise:1.8.0-test, with the test public key
 #   3. the 1.7-era backend from ${BACKEND_LEGACY_REF:-origin/release/1.6.0}, tagged …:1.6.0 (the tag the
 #      1.7.0 compose runs) and …:1.6.0-test
-#   4. the failure-injection backends: 1.8.1-broken / -brokenstop (healthcheck always fails, one extra valid
-#      migration), 1.8.1-badmig / -badmigstop (an extra migration with invalid SQL), 1.8.1-badmigbelow (an
-#      invalid migration below a valid one), and the healthy 1.8.1-managed (the extra valid migration of
-#      -brokenstop, working healthcheck) for the managed-database update
+#   4. the later test releases. The image declares which migrations stop the app and which are single-transaction
+#      (database/migrations/manifest.go, read by `player-pulse migrate status`), so each declaration is its own
+#      build of a copy of the source with extra migrations (extra1 = the highest migration + 1, extra2 = + 2):
+#        1.8.1-live        extra1 valid, SingleTx                          (a live update that migrates)
+#        1.8.1-livepart    extra1 valid SingleTx; extra2 valid SingleTx + stop (the live part, then the stop)
+#        1.8.1-brokenstop  extra1 valid, SingleTx + stop; healthcheck always fails
+#        1.8.1-managed     the same base, healthy (the managed-database update)
+#        1.8.1-badmig      extra1 invalid SQL, SingleTx                    (the binary marks it clean)
+#        1.8.1-badmigundecl extra1 invalid SQL, MultiStep                  (stays dirty)
+#        1.8.1-badmigstop  extra1 invalid SQL, MultiStep + stop
+#        1.8.1-badmigsingle extra1 invalid SQL, SingleTx + stop
+#        1.8.1-badmigbelow extra1 invalid SQL SingleTx; extra2 valid SingleTx + stop
+#      and, with the migrations of 1.8.0-test: 1.8.1-next (a retag), 1.8.1-broken (healthcheck always fails),
+#      1.8.1-silent (worker only sleeps and its healthcheck passes: player-pulse verify fails it)
 #   5. the public frontend 1.6.0 and super-admin 1.3.0 images retagged for every test version; the
 #      third-party images from third-party.lock (by digest) under the names the compose file uses
 #   6. the test bundles: release/package.sh 1.8.0-test --offline on a copy of the working tree (the full
@@ -48,6 +58,9 @@ mkdir -p "$BUILD_DIR" "$BUNDLE_DIR"
 LOG="${BUILD_DIR}/build.log"
 : >"$LOG"
 STARTED="$SECONDS"
+# every product version the harness builds (the backend, frontend and super-admin images of each)
+VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-silent 1.8.1-next 1.8.1-live 1.8.1-livepart 1.8.1-brokenstop 1.8.1-managed
+  1.8.1-badmig 1.8.1-badmigundecl 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigbelow)
 
 # Runs a build command with its output in the build log; stops with the log's tail on failure.
 b() {
@@ -89,7 +102,7 @@ images_current() {
     fi
   fi
   if [ -z "$STALE" ]; then
-    for v in "$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow 1.8.1-managed "$LEGACY_BACKEND_TAG"; do
+    for v in "${VARIANT_VERSIONS[@]}" "$LEGACY_BACKEND_TAG"; do
       docker image inspect "${BACKEND_REPO}:${v}" >/dev/null 2>&1 || { STALE="${BACKEND_REPO}:${v} is no longer on this Docker"; break; }
     done
   fi
@@ -113,19 +126,41 @@ add_migration() { # <src dir> <number> <up sql> <down sql>
   printf '%s\n' "$3" >"$1/database/migrations/$2_pp_test_marker_$2.up.sql"
   printf '%s\n' "$4" >"$1/database/migrations/$2_pp_test_marker_$2.down.sql"
 }
+add_valid_migration() { # <src dir> <number>: creates a marker table; its down step drops it
+  add_migration "$1" "$2" "CREATE TABLE pp_test_marker_$2 (id int);" "DROP TABLE IF EXISTS pp_test_marker_$2;"
+}
+add_bad_migration() { # <src dir> <number>: invalid SQL, so `migrate up` fails on it
+  add_migration "$1" "$2" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
+}
+
+# manifest_add <src dir> <SingleTx|MultiStep|StopAppMigrations> <version>: declares migration <version> in the
+# copy's manifest (database/migrations/manifest.go) through an extra file of the same package whose init() appends
+# it to that list, so the edit doesn't depend on how manifest.go is formatted. A stop migration's roles stay empty
+# (every app role). Only a copy under $BUILD_DIR is ever changed, never the checkout in $BACKEND_DIR.
+manifest_add() {
+  local dir="$1/database/migrations" stmt
+  [[ "$1" == "${BUILD_DIR}/"* ]] || fail "manifest_add: $1 is not a copy under ${BUILD_DIR}"
+  [ -f "${dir}/manifest.go" ] || fail "manifest_add: ${dir}/manifest.go is missing: the backend has no migration manifest"
+  case "$2" in
+    SingleTx | MultiStep) stmt="$2 = append($2, $3)" ;;
+    StopAppMigrations) stmt="StopAppMigrations = append(StopAppMigrations, StopApp{Version: $3, Note: \"is a stop migration of the test harness\"})" ;;
+    *) fail "manifest_add: unknown list $2" ;;
+  esac
+  printf 'package migrations\n\nfunc init() {\n\t%s\n}\n' "$stmt" >"${dir}/pp_test_manifest_$2_$3.go"
+}
 
 # ── 6. test bundles (every run) ──────────────────────────────────────────────
-# tree_for <label> <version> <MIGRATE_STOP_APP> <MIGRATE_STOP_ROLES> [<MIGRATE_SINGLE_TX>]: a copy of $TREE that is bundle
-# <version> (without the 5th argument, MIGRATE_SINGLE_TX stays as the repo declares it)
+# tree_for <label> <version> <MIGRATE_STOP_ROLES>: a copy of $TREE that is bundle <version>. Which migrations stop
+# the app, and which are single-transaction, comes from the image; release.env keeps only the operator override
+# MIGRATE_STOP_ROLES.
 tree_for() {
   local t="${BUILD_DIR}/tree-$1" v="$2"
   rm -rf "$t"
   cp -a "$TREE" "$t"
   sed -i -E "s/^BUNDLE_VERSION=\"[^\"]*\"$/BUNDLE_VERSION=\"${v}\"/" "$t/install.sh"
   sed -i -E "s/^SCRIPT_BUNDLE_VERSION=\"[^\"]*\"$/SCRIPT_BUNDLE_VERSION=\"${v}\"/" "$t/update.sh"
-  sed -i -E -e "s/^BUNDLE_VERSION=.*/BUNDLE_VERSION=${v}/" -e "s/^MIGRATE_STOP_APP=.*/MIGRATE_STOP_APP=\"$3\"/" \
-    -e "s/^MIGRATE_STOP_ROLES=.*/MIGRATE_STOP_ROLES=\"$4\"/" "$t/release.env"
-  [ $# -lt 5 ] || sed -i -E "s/^MIGRATE_SINGLE_TX=.*/MIGRATE_SINGLE_TX=\"$5\"/" "$t/release.env"
+  sed -i -E -e "s/^BUNDLE_VERSION=.*/BUNDLE_VERSION=${v}/" -e "s/^MIGRATE_STOP_ROLES=.*/MIGRATE_STOP_ROLES=\"$3\"/" "$t/release.env"
+  grep -qx "MIGRATE_STOP_ROLES=\"$3\"" "$t/release.env" || fail "release.env has no MIGRATE_STOP_ROLES line to set"
   sed -i -E "s#(/player-pulse-[a-z-]+-on-premise):[0-9][^[:space:]\"]*#\1:${v}#" "$t/docker-compose.on-premise.yml"
   grep -qx "BUNDLE_VERSION=\"${v}\"" "$t/install.sh" || fail "install.sh has no BUNDLE_VERSION line to set"
   grep -qx "SCRIPT_BUNDLE_VERSION=\"${v}\"" "$t/update.sh" || fail "update.sh has no SCRIPT_BUNDLE_VERSION line to set"
@@ -134,22 +169,22 @@ tree_for() {
   printf '%s' "$t"
 }
 
-# full_bundle <label> <version> <stop app> <stop roles>: release/package.sh --offline (every image)
+# full_bundle <label> <version> <stop roles>: release/package.sh --offline (every image)
 full_bundle() {
   local t
-  t="$(tree_for "$1" "$2" "$3" "$4")"
+  t="$(tree_for "$1" "$2" "$3")"
   rm -rf "${BUNDLE_DIR:?}/$1"
   b bash "$t/release/package.sh" "$2" --offline --out "${BUNDLE_DIR}/$1"
   say "bundle $1: ${BUNDLE_DIR}/$1/player-pulse-$2-offline.tar"
 }
 
-# thin_bundle <label> <version> <stop app> <stop roles> [<single tx> [roles]]: the archive from release/package.sh,
-# and an images.tar with only this version's product images (the others are already on this Docker). A sixth
-# argument "roles" appends a comment to postgres/roles.sql, so an update to this bundle sees changed roles.
+# thin_bundle <label> <version> <stop roles> [roles]: the archive from release/package.sh, and an images.tar with
+# only this version's product images (the others are already on this Docker). A fourth argument "roles" appends a
+# comment to postgres/roles.sql, so an update to this bundle sees changed roles.
 thin_bundle() {
   local t out stage v="$2"
-  t="$(tree_for "${@:1:5}")"
-  if [ "${6:-}" = roles ]; then
+  t="$(tree_for "$1" "$2" "$3")"
+  if [ "${4:-}" = roles ]; then
     printf '\n-- pp-test: roles.sql differs from the installed version\n' >>"$t/postgres/roles.sql"
   fi
   out="${BUNDLE_DIR}/$1"
@@ -166,9 +201,10 @@ thin_bundle() {
 }
 
 # The bundles from the working tree as it is now (uncommitted edits included, tracked files only), so a
-# re-run always tests the current install.sh, update.sh and compose file. Needs MIGRATION_TOP and STOP_FROM.
+# re-run always tests the current install.sh, update.sh and compose file. The labels are what the scenarios pass
+# to bundle_path; nextlive is the bundle of 1.8.1-live (live is the full 1.8.0-test bundle).
 build_bundles() {
-  local extra1=$((MIGRATION_TOP + 1)) extra2=$((MIGRATION_TOP + 2))
+  local t0="$SECONDS"
   step "build: test bundles"
   # A checkout's file modes (0644 / 0755), as on the release runner: the archive carries them, and update.sh
   # copies files from it with their modes (postgres must read postgres/pg_hba.conf).
@@ -179,23 +215,25 @@ build_bundles() {
   (cd "$REPO_DIR" && git ls-files -z | tar --null -T - -cf -) | tar -xp -C "$TREE"
   (cd "$TREE" && git init -q && git add -A)
 
-  full_bundle live "$TEST_VERSION" "" ""
-  thin_bundle stopped-all "$TEST_VERSION" "$STOP_FROM" ""
-  thin_bundle stopped-connector "$TEST_VERSION" "$STOP_FROM" "connector"
-  thin_bundle badroles "$TEST_VERSION" "$STOP_FROM" "no_such_role"
-  thin_bundle broken 1.8.1-broken "" ""
-  thin_bundle next 1.8.1-next "" ""
-  thin_bundle brokenstop 1.8.1-brokenstop "$extra1" ""
-  # the bad file is numbered extra1; MIGRATE_SINGLE_TX (5th argument) says whether the release declares it
-  # single-transaction, which is what lets update.sh mark the database clean after it fails
-  thin_bundle badmig 1.8.1-badmig "" "" "$extra1"
-  thin_bundle badmigstop 1.8.1-badmigstop "$extra1" "" ""
-  thin_bundle badmigsingle 1.8.1-badmigsingle "$extra1" "" "$extra1"
-  thin_bundle badmigundecl 1.8.1-badmigundecl "" "" ""
-  thin_bundle badmigbelow 1.8.1-badmigbelow "$extra2" "" "$extra1"
-  thin_bundle managed 1.8.1-managed "$extra1" "" "" roles
+  # 1.8.0-test: the image's own manifest (stop at 49 and 52), so an update from 1.7.0 always stops the app
+  full_bundle live "$TEST_VERSION" ""
+  thin_bundle stopped-all "$TEST_VERSION" ""
+  thin_bundle stopped-connector "$TEST_VERSION" "connector"
+  thin_bundle badroles "$TEST_VERSION" "no_such_role"
+  thin_bundle broken 1.8.1-broken ""
+  thin_bundle silent 1.8.1-silent ""
+  thin_bundle next 1.8.1-next ""
+  thin_bundle nextlive 1.8.1-live ""
+  thin_bundle livepart 1.8.1-livepart ""
+  thin_bundle brokenstop 1.8.1-brokenstop ""
+  thin_bundle badmig 1.8.1-badmig ""
+  thin_bundle badmigundecl 1.8.1-badmigundecl ""
+  thin_bundle badmigstop 1.8.1-badmigstop ""
+  thin_bundle badmigsingle 1.8.1-badmigsingle ""
+  thin_bundle badmigbelow 1.8.1-badmigbelow ""
+  thin_bundle managed 1.8.1-managed "" roles
   rm -rf "$TREE" "${BUILD_DIR}"/tree-*
-  say "build took $((SECONDS - STARTED)) s"
+  say "bundles took $((SECONDS - t0)) s; build took $((SECONDS - STARTED)) s"
 }
 
 # ── reuse the images, or build them (steps 1-5) ──────────────────────────────
@@ -219,31 +257,37 @@ backend_source "$BACKEND_REF" "$SRC"
 MIGRATION_TOP="$(find "$SRC/database/migrations" -name '*.up.sql' -exec basename {} \; | sed -nE 's/^([0-9]+)_.*/\1/p' | sort -n | tail -n1)"
 [ -n "$MIGRATION_TOP" ] || fail "no migrations found in ${BACKEND_REF}:database/migrations"
 MIGRATION_TOP=$((10#$MIGRATION_TOP))
-# Once w1-data's 49 is on the backend ref, the shipped stop migration is used, so its real down step runs.
-if find "$SRC/database/migrations" -name '49_*.up.sql' | grep -q .; then
-  STOP_FROM=49
-else
-  STOP_FROM="$MIGRATION_TOP"
-fi
+# The first stop migration the backend's manifest declares (49 since w1-data): an update from 1.7.0 stops the app
+# for it, and a stopped --rollback migrates down to the version below it.
+[ -f "$SRC/database/migrations/manifest.go" ] || fail "${BACKEND_REF} has no database/migrations/manifest.go: the harness needs a backend with the migration manifest (w2-subcommands)"
+STOP_FROM="$(sed -n '/^var StopAppMigrations/,/^}/p' "$SRC/database/migrations/manifest.go" | grep -oE 'Version: *[0-9]+' \
+  | grep -oE '[0-9]+$' | sort -n | head -n1 || true)"
+[ -n "$STOP_FROM" ] || fail "no StopAppMigrations entry found in ${BACKEND_REF}:database/migrations/manifest.go"
 EXTRA1=$((MIGRATION_TOP + 1))
 EXTRA2=$((MIGRATION_TOP + 2))
-say "highest migration ${MIGRATION_TOP}; stopped variants stop for ${STOP_FROM}"
+say "highest migration ${MIGRATION_TOP}; the first stop migration of ${TEST_VERSION} is ${STOP_FROM}"
 
 step "build: throwaway licence keypair and licence"
 b docker build --target deps --label "pp-test.harness=1" -t pp-test-backend-deps:latest -f "$SRC/docker/Dockerfile" "$SRC"
 go_run() {
   docker run --rm --label "pp-test.harness=1" -v "$SRC:/go/src/app" -w /go/src/app "$@"
 }
-keys="$(go_run pp-test-backend-deps:latest go run ./cmd/license keygen 2>>"$LOG")" || fail "license keygen failed" "$LOG"
-LICENSE_PRIVATE_KEY="$(awk '/PRIVATE KEY/ { getline; print; exit }' <<<"$keys")"
+# keygen prints the private key (bare base64) and the public key as "<kid>:<base64>", the form the backend's
+# publicKeys ldflag takes. The 1.6.0 backend takes the bare base64 (its publicKeyB64); the same keypair signs one
+# licence both read.
+LICENSE_KID="pp-test"
+keys="$(go_run pp-test-backend-deps:latest go run ./cmd/license keygen --kid "$LICENSE_KID" 2>>"$LOG")" || fail "license keygen failed" "$LOG"
+LICENSE_PRIVATE_KEY="$(awk '/=== PRIVATE KEY/ { getline; print; exit }' <<<"$keys")"
 LICENSE_PUBLIC_KEY="$(awk '/=== PUBLIC KEY/ { getline; print; exit }' <<<"$keys")"
 unset keys
-[ -n "$LICENSE_PRIVATE_KEY" ] && [ -n "$LICENSE_PUBLIC_KEY" ] || fail "couldn't read the keypair from license keygen"
+[ -n "$LICENSE_PRIVATE_KEY" ] && [[ "$LICENSE_PUBLIC_KEY" == "${LICENSE_KID}:"?* ]] || fail "couldn't read the keypair from license keygen"
+LEGACY_LICENSE_PUBLIC_KEY="${LICENSE_PUBLIC_KEY#"${LICENSE_KID}:"}"
 export LICENSE_PRIVATE_KEY
 expires_epoch=$(($(date +%s) + 30 * 86400))
 expires="$(date -u -d "@${expires_epoch}" +%F)"
-licence_out="$(go_run -e LICENSE_PRIVATE_KEY pp-test-backend-deps:latest go run ./cmd/license issue --slug pp-test --expires "$expires" 2>>"$LOG")" \
-  || fail "license issue failed" "$LOG"
+# --usage production: doctor's licence check (PP-LIC-001) answers OK, not a non-production warning
+licence_out="$(go_run -e LICENSE_PRIVATE_KEY pp-test-backend-deps:latest go run ./cmd/license issue --kid "$LICENSE_KID" \
+  --usage production --slug pp-test --expires "$expires" 2>>"$LOG")" || fail "license issue failed" "$LOG"
 unset LICENSE_PRIVATE_KEY
 LICENSE_KEY="$(tail -n1 <<<"$licence_out")"
 unset licence_out
@@ -273,62 +317,106 @@ step "build: 1.7-era backend from ${BACKEND_LEGACY_REF}"
 LEGACY_SRC="${BUILD_DIR}/src-legacy"
 backend_source "$BACKEND_LEGACY_REF" "$LEGACY_SRC"
 guard_tag "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}"
-backend_build "$LEGACY_SRC" "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}-test" "$LEGACY_BACKEND_TAG" "$LICENSE_PUBLIC_KEY"
+backend_build "$LEGACY_SRC" "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}-test" "$LEGACY_BACKEND_TAG" "$LEGACY_LICENSE_PUBLIC_KEY"
 b docker tag "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}-test" "${BACKEND_REPO}:${LEGACY_BACKEND_TAG}"
 
-step "build: failure-injection backends"
+step "build: later test releases (each migration declaration is its own build)"
+variants_started="$SECONDS"
 variant_source() { # <name>: a copy of the dev source
   rm -rf "${BUILD_DIR}/src-$1"
   cp -a "$SRC" "${BUILD_DIR}/src-$1"
   printf '%s' "${BUILD_DIR}/src-$1"
 }
-# broken_wrap <base image> <tag>: `player-pulse healthcheck` always fails; every other subcommand (migrate,
-# scram-verifier) is the real binary
-broken_wrap() {
-  guard_tag "$2"
-  mkdir -p "${BUILD_DIR}/broken-wrap"
-  cat >"${BUILD_DIR}/broken-wrap/Dockerfile" <<EOF
-FROM $1
-USER 0
-RUN mv /app/player-pulse /app/player-pulse.real \\
- && printf '#!/bin/sh\\n[ "\$1" = healthcheck ] && { echo "pp-test: healthcheck always fails" >&2; exit 1; }\\nexec /app/player-pulse.real "\$@"\\n' > /app/player-pulse \\
- && chmod 755 /app/player-pulse
-USER 10001:10001
-EOF
-  b docker build --label "pp-test.harness=1" -t "$2" "${BUILD_DIR}/broken-wrap"
+# wrap_image <base image> <tag> <wrapper line>...: <base> with /app/player-pulse replaced by a sh script of the given
+# lines, which calls the real binary (/app/player-pulse.real) for everything it doesn't fake
+wrap_image() {
+  local base="$1" tag="$2" dir="${BUILD_DIR}/wrap-${2##*:}"
+  shift 2
+  guard_tag "$tag"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  printf '%s\n' "$@" >"${dir}/player-pulse"
+  printf '%s\n' "FROM ${base}" "USER 0" "RUN mv /app/player-pulse /app/player-pulse.real" \
+    "COPY player-pulse /app/player-pulse" "RUN chmod 755 /app/player-pulse" "USER 10001:10001" >"${dir}/Dockerfile"
+  b docker build --label "$HARNESS_LABEL" -t "$tag" "$dir"
 }
-# live: the same migrations as 1.8.0-test (the automatic rollback never migrates down, so an extra one would
-# stay applied and turn the next, stopped, case live)
+# broken_wrap <base image> <tag>: `player-pulse healthcheck` always fails; every other subcommand (migrate,
+# doctor, verify, scram-verifier) is the real binary
+broken_wrap() {
+  # shellcheck disable=SC2016  # the lines are the wrapper's own sh code
+  wrap_image "$1" "$2" '#!/bin/sh' \
+    'if [ "$1" = healthcheck ]; then echo "pp-test: healthcheck always fails" >&2; exit 1; fi' \
+    'exec /app/player-pulse.real "$@"'
+}
+# 1.8.1-broken: the same migrations as 1.8.0-test (the automatic rollback never migrates down, so an extra one
+# would stay applied and turn the next, stopped, case live)
 broken_wrap "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-broken"
-# a healthy next release with the same migrations: a live update that succeeds (managed-database update)
+# 1.8.1-silent: every container turns healthy, but worker only sleeps (no heartbeat), and its healthcheck passes:
+# only player-pulse verify (PP-VER-001) sees it. The marker in worker's /tmp tells the healthcheck which role it is.
+# shellcheck disable=SC2016  # the lines are the wrapper's own sh code
+wrap_image "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-silent" '#!/bin/sh' \
+  'case "$1" in' \
+  '  worker) : > /tmp/pp-test-silent-worker; exec sleep 2147483647 ;;' \
+  '  healthcheck) [ ! -e /tmp/pp-test-silent-worker ] || exit 0 ;;' \
+  'esac' \
+  'exec /app/player-pulse.real "$@"'
+# a healthy next release with the same migrations: a live update that succeeds
 guard_tag "${BACKEND_REPO}:1.8.1-next"
 b docker tag "${BACKEND_REPO}:${TEST_VERSION}" "${BACKEND_REPO}:1.8.1-next"
-# stopped: one extra valid migration, the one its release declares
+
+# 1.8.1-live: one extra valid migration, single-transaction, no stop: a live update that migrates
+s="$(variant_source live)"
+add_valid_migration "$s" "$EXTRA1"
+manifest_add "$s" SingleTx "$EXTRA1"
+backend_build "$s" "${BACKEND_REPO}:1.8.1-live" "1.8.1-live" "$LICENSE_PUBLIC_KEY"
+
+# 1.8.1-livepart: extra1 runs in the live part (below the stop migration), extra2 with the app stopped
+s="$(variant_source livepart)"
+add_valid_migration "$s" "$EXTRA1"
+manifest_add "$s" SingleTx "$EXTRA1"
+add_valid_migration "$s" "$EXTRA2"
+manifest_add "$s" SingleTx "$EXTRA2"
+manifest_add "$s" StopAppMigrations "$EXTRA2"
+backend_build "$s" "${BACKEND_REPO}:1.8.1-livepart" "1.8.1-livepart" "$LICENSE_PUBLIC_KEY"
+
+# stopped: one extra valid migration, declared single-transaction and stop-the-app
 s="$(variant_source brokenstop)"
-add_migration "$s" "$EXTRA1" "CREATE TABLE pp_test_marker_${EXTRA1} (id int);" "DROP TABLE IF EXISTS pp_test_marker_${EXTRA1};"
+add_valid_migration "$s" "$EXTRA1"
+manifest_add "$s" SingleTx "$EXTRA1"
+manifest_add "$s" StopAppMigrations "$EXTRA1"
 backend_build "$s" "pp-test-backend-brokenstop-base:latest" "1.8.1-brokenstop" "$LICENSE_PUBLIC_KEY"
 broken_wrap "pp-test-backend-brokenstop-base:latest" "${BACKEND_REPO}:1.8.1-brokenstop"
-# the same base, healthy: the managed-database update (dead-server) declares its one extra migration as the stop one
+# the same base, healthy: the managed-database update (dead-server) and the stopped --rollback (rollback)
 guard_tag "${BACKEND_REPO}:1.8.1-managed"
 b docker tag "pp-test-backend-brokenstop-base:latest" "${BACKEND_REPO}:1.8.1-managed"
 
-s="$(variant_source badmig)"
-add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
-backend_build "$s" "${BACKEND_REPO}:1.8.1-badmig" "1.8.1-badmig" "$LICENSE_PUBLIC_KEY"
-guard_tag "${BACKEND_REPO}:1.8.1-badmigstop"
-b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigstop"
-guard_tag "${BACKEND_REPO}:1.8.1-badmigsingle"
-b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigsingle"
-guard_tag "${BACKEND_REPO}:1.8.1-badmigundecl"
-b docker tag "${BACKEND_REPO}:1.8.1-badmig" "${BACKEND_REPO}:1.8.1-badmigundecl"
+# bad_variant <tag suffix> <declaration>...: extra1 with invalid SQL, declared in each list named
+bad_variant() {
+  local name="$1" s decl
+  shift
+  s="$(variant_source "$name")"
+  add_bad_migration "$s" "$EXTRA1"
+  for decl in "$@"; do
+    manifest_add "$s" "$decl" "$EXTRA1"
+  done
+  backend_build "$s" "${BACKEND_REPO}:1.8.1-${name}" "1.8.1-${name}" "$LICENSE_PUBLIC_KEY"
+}
+bad_variant badmig SingleTx                              # live; migrate up marks it clean
+bad_variant badmigundecl MultiStep                       # live; stays dirty
+bad_variant badmigstop MultiStep StopAppMigrations       # stopped; stays dirty, the app stays stopped
+bad_variant badmigsingle SingleTx StopAppMigrations      # stopped; marked clean, the old roles start again
 
+# 1.8.1-badmigbelow: the bad file below the stop migration, so it fails in the live part
 s="$(variant_source badmigbelow)"
-add_migration "$s" "$EXTRA1" "SELECT no_such_column FROM pp_test_no_such_table;" "SELECT 1;"
-add_migration "$s" "$EXTRA2" "CREATE TABLE pp_test_marker_${EXTRA2} (id int);" "DROP TABLE IF EXISTS pp_test_marker_${EXTRA2};"
+add_bad_migration "$s" "$EXTRA1"
+manifest_add "$s" SingleTx "$EXTRA1"
+add_valid_migration "$s" "$EXTRA2"
+manifest_add "$s" SingleTx "$EXTRA2"
+manifest_add "$s" StopAppMigrations "$EXTRA2"
 backend_build "$s" "${BACKEND_REPO}:1.8.1-badmigbelow" "1.8.1-badmigbelow" "$LICENSE_PUBLIC_KEY"
+say "the later test releases took $((SECONDS - variants_started)) s"
 
 # ── 5. frontends, third-party and test images ────────────────────────────────
-VARIANT_VERSIONS=("$TEST_VERSION" 1.8.1-broken 1.8.1-next 1.8.1-brokenstop 1.8.1-badmig 1.8.1-badmigstop 1.8.1-badmigsingle 1.8.1-badmigundecl 1.8.1-badmigbelow 1.8.1-managed)
 step "build: frontends (public ${FRONTEND_SOURCE_IMAGE##*:} / ${SUPERADMIN_SOURCE_IMAGE##*:}, linux/amd64)"
 b docker pull --platform linux/amd64 "$FRONTEND_SOURCE_IMAGE"
 b docker pull --platform linux/amd64 "$SUPERADMIN_SOURCE_IMAGE"
