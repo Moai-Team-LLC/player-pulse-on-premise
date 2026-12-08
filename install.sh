@@ -129,6 +129,69 @@ report_stuck_services() {
   fi
 }
 
+# The app roles the compose runs (with the profiles in .env), comma-separated, for --roles.
+# Without an argument every app role; with "no-whatsapp" all but whatsapp.
+app_roles_csv() {
+  local service roles=()
+  while IFS= read -r service; do
+    case "$service" in
+      api | connector | webhooks | worker | import) roles+=("$service") ;;
+      whatsapp) [ "${1:-}" = no-whatsapp ] || roles+=("$service") ;;
+    esac
+  done < <(docker compose -f "$COMPOSE_FILE" config --services 2>/dev/null || true)
+  local IFS=,
+  echo "${roles[*]}"
+}
+
+# Runs ./player-pulse <args> in the tools service. stdout is the human report: on the screen and in install.log;
+# stderr (JSON log lines) goes to install.log only. Returns the tool's exit code.
+run_tool() {
+  docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T tools ./player-pulse "$@" < /dev/null 2>> "${INSTALL_LOG:-/dev/null}"
+}
+
+# run_doctor <areas>: doctor in tools for every app role but whatsapp, and, when whatsapp runs, doctor --only CFG in
+# the whatsapp service itself (its own env holds its database password; tools never does). Returns the worse exit
+# code: any code other than 0/1/3, else 1, else 3, else 0.
+run_doctor() {
+  local rc=0 wa_rc=0
+  run_tool doctor --roles "$(app_roles_csv no-whatsapp)" --only "$1" || rc=$?
+  if [[ ",$(app_roles_csv)," == *",whatsapp,"* ]]; then
+    docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T whatsapp ./player-pulse doctor --only CFG --roles whatsapp \
+      < /dev/null 2>> "${INSTALL_LOG:-/dev/null}" || wa_rc=$?
+  fi
+  local code
+  for code in "$rc" "$wa_rc"; do
+    case "$code" in
+      0 | 1 | 3) ;;
+      *) return "$code" ;;
+    esac
+  done
+  if [ "$rc" -eq 1 ] || [ "$wa_rc" -eq 1 ]; then
+    return 1
+  fi
+  if [ "$rc" -eq 3 ] || [ "$wa_rc" -eq 3 ]; then
+    return 3
+  fi
+  return 0
+}
+
+# tool_rc_or_stop <rc> <what> <next>: the exit-code rules of the subcommands. 0 and 3 return (3: the report above
+# already shows the warnings; the caller decides whether to ask); 1 stops with what found and the next command; any
+# other code is a bug in this script.
+tool_rc_or_stop() {
+  case "$1" in
+    0 | 3) return 0 ;;
+    1)
+      echo "$2 found a problem (above). $3" >&2
+      exit 1
+      ;;
+    *)
+      echo "install.sh called the tool wrongly (exit $1): send this output to support." >&2
+      exit 1
+      ;;
+  esac
+}
+
 print_usage() {
   cat <<'USAGE'
 Usage: ./install.sh [flags]
@@ -1252,40 +1315,64 @@ fi
 
 # ── 7b. Dead server: the database must not be ahead of, or behind a stop migration of, this bundle ──────────
 # The external database is the old server's production data, and this installer takes no restore point and
-# records no PITR time. So it only installs the version the old server ran. A bundle with a migration that
-# needs the app stopped (MIGRATE_STOP_APP in release.env) on a database below it is a newer version: that
-# one is installed through ./update.sh, which asks for the restore point and stops the app.
+# records no PITR time. So it only installs the version the old server ran. A pending migration that needs the
+# app stopped (stop_from in migrate status) means a newer version: that one is installed through ./update.sh,
+# which asks for the restore point and stops the app.
 if [ "$DEAD_SERVER" = true ]; then
   echo "Reading the database version..."
-  DB_VERSION_OUT="$(docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate ./player-pulse migrate version < /dev/null 2>&1)" || {
-    echo "Reading the database version failed:" >&2
-    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
+  # migrate status --json: one compact JSON line on stdout, read by sed; stderr (JSON logs) kept for the failure
+  # text and install.log, never parsed.
+  MIGRATE_LOG="$(mktemp)"
+  MS_RC=0
+  MS_OUT="$(docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate ./player-pulse migrate status --json < /dev/null 2> "$MIGRATE_LOG")" || MS_RC=$?
+  MS_LINE="$(printf '%s\n' "$MS_OUT" | grep '^{' | tail -n1 || true)"
+  MS_DB="$(sed -nE 's/.*"db_version":([0-9]+).*/\1/p' <<< "$MS_LINE")"
+  MS_DIRTY="$(sed -nE 's/.*"dirty":(true|false).*/\1/p' <<< "$MS_LINE")"
+  MS_STATE="$(sed -nE 's/.*"state":"([a-z]+)".*/\1/p' <<< "$MS_LINE")"
+  MS_STOP_FROM="$(sed -nE 's/.*"stop_from":([0-9]+).*/\1/p' <<< "$MS_LINE")"
+  MS_STOP_FROM="${MS_STOP_FROM:-0}"
+  if [ "$MS_RC" -ne 0 ] || [ -z "$MS_DB" ] || [ -z "$MS_DIRTY" ] || [ -z "$MS_STATE" ]; then
+    echo "Reading the database version failed (exit ${MS_RC}):" >&2
+    printf '%s\n' "$MS_OUT" | tail -n 20 >&2
+    tail -n 20 "$MIGRATE_LOG" >&2
+    echo "Nothing was changed on the database." >&2
     echo "Check DB_HOST, DB_PORT and the firewall of the database, then retry: ./install.sh --resume" >&2
     exit 1
-  }
-  DB_VERSION_LINE="$(printf '%s\n' "$DB_VERSION_OUT" | grep '"msg":"current version"' | tail -n1 || true)"
-  DB_VERSION_N="$(sed -nE 's/.*"version":([0-9]+).*/\1/p' <<< "$DB_VERSION_LINE")"
-  DB_VERSION_DIRTY="$(sed -nE 's/.*"dirty":(true|false).*/\1/p' <<< "$DB_VERSION_LINE")"
-  if [ -z "$DB_VERSION_N" ] || [ -z "$DB_VERSION_DIRTY" ]; then
-    echo "Couldn't read the database version from:" >&2
-    printf '%s\n' "$DB_VERSION_OUT" | tail -n 20 >&2
-    exit 1
   fi
-  if [ "$DB_VERSION_DIRTY" = true ]; then
-    echo "A database migration stopped halfway on this database (version ${DB_VERSION_N}, dirty). Nothing was changed on it." >&2
-    echo "Don't continue on this server: get the database back to a restore point (docs/backups.md), or contact support." >&2
-    exit 1
-  fi
-  for n in $(sed -n 's/^MIGRATE_STOP_APP=//p' release.env 2> /dev/null | tail -n1 | tr -d '"'); do
-    if [[ "$n" =~ ^[0-9]+$ ]] && (( n > DB_VERSION_N )); then
-      echo "This database is at migration ${DB_VERSION_N}, and ${BUNDLE_VERSION} has a migration (${n}) that needs the app stopped." >&2
-      echo "${BUNDLE_VERSION} is newer than the version the old server ran. Nothing was changed on the database." >&2
-      echo "Install the version the old server ran with --existing-env, then run ./update.sh ${BUNDLE_VERSION}:" >&2
-      echo "it asks for a restore point, saves the recovery time and stops the app for that migration." >&2
+  cat "$MIGRATE_LOG" >> "${INSTALL_LOG:-/dev/null}"
+  rm -f "$MIGRATE_LOG"
+  MIGRATE_LOG=""
+  case "$MS_STATE" in
+    dirty)
+      echo "A database migration stopped halfway on this database (version ${MS_DB}, dirty). Nothing was changed on it." >&2
+      echo "Don't continue on this server: get the database back to a restore point (docs/backups.md), or contact support." >&2
       exit 1
-    fi
-  done
-  echo "The database is at migration ${DB_VERSION_N}."
+      ;;
+    ahead)
+      echo "This database is newer than ${BUNDLE_VERSION}. Nothing was changed on it. Install the version the old server ran with --existing-env." >&2
+      exit 1
+      ;;
+    empty)
+      echo "This database has no schema: it isn't the old server's database. Nothing was changed on it." >&2
+      echo "Check DB_HOST, DB_PORT and DB_NAME in ${ENV_FILE} (the saved copy), then retry: ./install.sh --resume" >&2
+      exit 1
+      ;;
+    current | behind) ;;
+    *)
+      echo "migrate status reported an unknown state '${MS_STATE}'. Nothing was changed on the database." >&2
+      echo "install.sh called the tool wrongly: send this output to support." >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$MS_STOP_FROM" =~ ^[0-9]+$ ]] && (( MS_STOP_FROM > 0 )); then
+    echo "This database is at migration ${MS_DB}, and ${BUNDLE_VERSION} has a migration (${MS_STOP_FROM}) that needs the app stopped." >&2
+    echo "${BUNDLE_VERSION} is newer than the version the old server ran. Nothing was changed on the database." >&2
+    echo "Install the version the old server ran with --existing-env, then run ./update.sh ${BUNDLE_VERSION}:" >&2
+    echo "it asks for a restore point, saves the recovery time and stops the app for that migration." >&2
+    exit 1
+  fi
+  echo "The database is at migration ${MS_DB}."
+  unset MS_RC MS_OUT MS_LINE MS_DB MS_DIRTY MS_STATE MS_STOP_FROM
 fi
 
 # ── 8. Database roles ─────────────────────────────────────────────────────────
@@ -1300,6 +1387,27 @@ if ! ./postgres/apply-roles.sh "$COMPOSE_FILE"; then
   echo "A missing *_PASSWORD in ${ENV_FILE} can be added as KEY=<value from: openssl rand -hex 32>." >&2
   echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
   exit 1
+fi
+
+# ── 8b. Settings and services, before the schema is touched ───────────────────
+# NET is left out: no app answers yet. On a new database doctor warns (exit 3) about the empty schema and the key
+# check values; on a dead server a warning is about real data, so it asks.
+echo "Checking the settings and services (player-pulse doctor)..."
+DOCTOR_RC=0
+run_doctor CFG,DB,MIG,KV,S3,TIME,LIC,KEY || DOCTOR_RC=$?
+tool_rc_or_stop "$DOCTOR_RC" "player-pulse doctor" \
+  "Nothing was started. ${ENV_FILE} and the database roles are kept. Fix the problem, then: ./install.sh --resume"
+if [ "$DOCTOR_RC" -eq 3 ]; then
+  if [ "$DEAD_SERVER" != true ]; then
+    echo "Warnings on a new database are expected: the schema is empty and the key check value is written on the first start."
+  elif [ "$NON_INTERACTIVE" != true ]; then
+    read -r -p "Continue? [Y/n]: " answer || answer=n
+    if [[ "$answer" =~ ^[Nn] ]]; then
+      echo "Stopped at your answer. Nothing was started. ${ENV_FILE} and the database roles are kept; nothing was changed on the database." >&2
+      echo "Once the warnings above are handled, run: ./install.sh --resume" >&2
+      exit 1
+    fi
+  fi
 fi
 
 # ── 9. Migrations, as their own step ──────────────────────────────────────────
@@ -1346,6 +1454,34 @@ if ! docker compose -f "$COMPOSE_FILE" up -d --wait --wait-timeout 300; then
 fi
 
 echo "All services are healthy."
+
+# ── 11b. Every role runs this version, then every check ───────────────────────
+echo "Checking that every role runs ${BUNDLE_VERSION} (player-pulse verify)..."
+VERIFY_RC=0
+run_tool verify --roles "$(app_roles_csv)" || VERIFY_RC=$?
+tool_rc_or_stop "$VERIFY_RC" "player-pulse verify" \
+  "The services started but not every role reports this version. The database and ${ENV_FILE} are kept; nothing was deleted. Once fixed, retry without regenerating secrets: ./install.sh --resume"
+
+# A problem here doesn't stop the install: the CRM runs, and the admin must still see the summary and the admin
+# password note. The script exits 1 at the very end.
+echo "Checking the settings and services again (player-pulse doctor)..."
+DOCTOR_RC=0
+run_doctor CFG,DB,MIG,KV,S3,TIME,LIC,KEY,NET || DOCTOR_RC=$?
+case "$DOCTOR_RC" in
+  0)
+    DOCTOR_RESULT="all passed"
+    echo "All checks passed."
+    ;;
+  3) DOCTOR_RESULT="warnings (above)" ;;
+  1)
+    DOCTOR_RESULT="a problem (above)"
+    echo "The CRM is running, but a check found a problem (above)." >&2
+    ;;
+  *)
+    DOCTOR_RESULT="a problem (above)"
+    echo "install.sh called the tool wrongly (exit ${DOCTOR_RC}): send this output to support." >&2
+    ;;
+esac
 
 # ── 12. Initial admin password ────────────────────────────────────────────────
 # The super admin now exists, so the bootstrap password moves from .env to its own file. The
@@ -1462,8 +1598,25 @@ if [ "$MONITORING" = yes ]; then
     echo "WARNING: email alerts are off; alerts show only in Grafana. Set ALERT_SMTP_ENABLED=true (and ALERT_SMTP_* for Mailgun) in .env, then run:"
     echo "  docker compose -f ${COMPOSE_FILE} up -d grafana"
   fi
+  if [ -z "$(env_value WATCHDOG_URL)" ]; then
+    echo "Monitoring has no watchdog: nothing tells you if the monitoring stack itself stops. Set WATCHDOG_URL in .env (docs/monitoring.md)."
+  fi
   echo
 fi
+echo "Checks (player-pulse doctor): ${DOCTOR_RESULT}"
+if [ "$DOCTOR_RC" -ne 0 ]; then
+  echo "  The PP-NET checks warn until the reverse proxy is set up: expected."
+fi
+echo "  To run the checks again, for example after you set up the reverse proxy (PP-NET checks):"
+echo "    docker compose -f ${COMPOSE_FILE} run --rm tools ./player-pulse doctor --roles $(app_roles_csv no-whatsapp)"
+if [[ ",$(app_roles_csv)," == *",whatsapp,"* ]]; then
+  echo "  For the WhatsApp settings:"
+  echo "    docker compose -f ${COMPOSE_FILE} run --rm --no-deps whatsapp ./player-pulse doctor --only CFG --roles whatsapp"
+fi
+echo
+echo "The licence key is stored in the database on the first start. Renew it later in the super admin"
+echo "panel (Licence), not in .env."
+echo
 if [ "$DATABASE_MODE" = "bundled" ]; then
   echo "The database runs in the bundled container: for pilots and evaluation. Production moves"
   echo "to an external Postgres — docs/backups.md."
@@ -1481,3 +1634,13 @@ if [ "$DEAD_SERVER" != true ]; then
   echo "    For a single-tenant install, set its domain to ${BASE_DOMAIN}: no tenant DNS or proxy block"
   echo "    is needed for it; more tenants need their own subdomain."
 fi
+# The doctor after the start found a problem (step 11b): the CRM runs, but the install isn't clean.
+case "$DOCTOR_RC" in
+  0 | 3) ;;
+  *)
+    echo >&2
+    echo "The install finished, but player-pulse doctor found a problem (Checks, above). The CRM is running; nothing was deleted." >&2
+    echo "Fix it, then check again with the doctor command above." >&2
+    exit 1
+    ;;
+esac
