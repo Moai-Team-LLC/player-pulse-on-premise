@@ -186,7 +186,7 @@
       "gridPos": {"x": 20, "y": 8, "w": 4, "h": 8},
       "options": {
         "mode": "markdown",
-        "content": "The names are in the logs: open the **Logs** dashboard and search for `slow query`. Each line names the method, never the SQL text or its values."
+        "content": "The names are in the logs. Run `docker compose -f docker-compose.on-premise.yml logs --tail 500 <role>` and look for `slow query` lines. Each line names the method, never the SQL text or its values."
       },
       "id": 5
     },
