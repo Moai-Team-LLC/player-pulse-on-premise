@@ -122,8 +122,11 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
 
   # 4. flags next to a script name; a command may continue on the next line after a trailing backslash
   my @scripts = ("install.sh", "update.sh", "restore.sh", "preflight.sh", "proxy/render-nginx.sh");
-  my %script_text;
-  for my $s (@scripts) { $script_text{$s} = join("\n", read_lines($s)); }
+  my (%script_text, %script_lines);
+  for my $s (@scripts) {
+    $script_text{$s} = join("\n", read_lines($s));
+    for my $l (read_lines($s)) { (my $t = $l) =~ s/^\s+|\s+$//g; $script_lines{$s}{$t} = 1; }
+  }
   my $flags = 0;
   for my $f (glob("docs/*.md"), "README.md") {
     my @logical;
@@ -136,10 +139,11 @@ perl -Mstrict -Mwarnings -Mutf8 -e '
     for my $line (@logical) {
       my @named = grep { (my $base = $_) =~ s{.*/}{}; $line =~ /(?<![\w.-])\Q$base\E(?![\w-])/ } @scripts;
       next if !@named;
-      # a line copied word for word from a script (its --help text) is that script speaking: install.sh says
-      # "./restore.sh --dump <file>, not --resume"
+      # a doc line equal to a whole line of another script (its --help text) is that script speaking, not a
+      # command: install.sh prints "./restore.sh --dump <file>, not --resume"
       (my $trimmed = $line) =~ s/^\s+|\s+$//g;
-      next if length($trimmed) >= 20 && grep { index($script_text{$_}, $trimmed) >= 0 } @scripts;
+      my %is_named = map { $_ => 1 } @named;
+      next if length($trimmed) >= 20 && grep { !$is_named{$_} && $script_lines{$_}{$trimmed} } @scripts;
       while ($line =~ /(?<![\w-])(--[a-z][a-z0-9-]*)/g) {
         my $flag = $1;
         $flags++;
