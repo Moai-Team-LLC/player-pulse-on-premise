@@ -57,9 +57,10 @@ backup_alert_expr() {
   ' "${DIR}/monitoring/alerts/rules.yml"
 }
 
-# metric_value <metrics text> <name>: the value of an unlabelled sample, as an integer, or nothing.
+# metric_value <metrics text> <name>: the value of the first sample of <name>, labels or not (the app adds
+# role="..."), as an integer, or nothing.
 metric_value() {
-  awk -v n="$2" '$1 == n { printf "%d\n", $2; exit }' <<<"$1"
+  LC_ALL=C awk -v n="$2" '{ m = $1; sub(/\{.*/, "", m) } m == n { printf "%d\n", $2 + 0; exit }' <<<"$1"
 }
 
 # wait_for <seconds> <description> <command...>: retries the command every 5 s until it succeeds.
@@ -76,9 +77,10 @@ wait_for() {
 # grep reads a here-string, not a pipe: with pipefail, grep -q leaving early would SIGPIPE the producer (exit 141)
 # and turn a match into a miss.
 service_log_has() { grep -q -- "$2" <<<"$(pp_compose "$DIR" logs --no-color "$1" 2>/dev/null)"; }
-# worker_says <line>: worker's /metrics has this exact line; worker_has <name>: it has a sample of <name>
-worker_says() { grep -qx -- "$1" <<<"$(worker_metrics 2>/dev/null)"; }
-worker_has() { grep -q -- "^$1 " <<<"$(worker_metrics 2>/dev/null)"; }
+# worker_says <name> <value>: worker's /metrics has a sample of <name> with this value; worker_has <name>: it has a
+# sample of <name>
+worker_says() { [ "$(metric_value "$(worker_metrics 2>/dev/null)" "$1")" = "$2" ]; }
+worker_has() { grep -qE -- "^$1( |\{)" <<<"$(worker_metrics 2>/dev/null)"; }
 vm_has() { vm_query "$1" 2>/dev/null | jq -e '.data.result | length > 0' >/dev/null 2>&1; }
 # vm_empty <PromQL>: VictoriaMetrics answers the query with success and no series (an error answer fails, printed).
 vm_empty() {
@@ -94,7 +96,12 @@ EXPR="$(backup_alert_expr)"
 [ -n "$EXPR" ] || fail "no BackupDumpTooOld expression in ${DIR}/monitoring/alerts/rules.yml"
 
 step "0. before the first run: the gate is 1, no backup timestamp, the alert expression is empty"
-wait_for 120 "worker exposes pp_backup_nightly_enabled 1" worker_says 'pp_backup_nightly_enabled 1'
+if ! (wait_for 120 "worker exposes pp_backup_nightly_enabled 1" worker_says pp_backup_nightly_enabled 1); then
+  say "worker /metrics now: the pp_backup lines and the first lines"
+  worker_metrics 2>&1 | grep -E 'pp_backup' || true
+  worker_metrics 2>&1 | head -5 || true
+  fail "worker exposes pp_backup_nightly_enabled 1: not within 120 s"
+fi
 metrics="$(worker_metrics)"
 if grep -E '^pp_backup_last_(dump|run)_timestamp_seconds' <<<"$metrics"; then
   fail "worker exposes a backup timestamp before any run"
@@ -154,7 +161,7 @@ check "all containers healthy" wait_healthy "$P" 300
 check_eq "tenant pp-test-a is there" "$(tenant_count "$DIR" pp-test-a)" "1"
 
 step "4. BACKUP_NIGHTLY=false: both services idle, no dump at the set time, the gate is 0"
-check "worker exposed pp_backup_nightly_enabled 1 before the change" worker_says 'pp_backup_nightly_enabled 1'
+check "worker exposed pp_backup_nightly_enabled 1 before the change" worker_says pp_backup_nightly_enabled 1
 rows_before="$(runs_count)"
 off_set="$(date -u +%s)"
 at="$(date -u -d '+1 minute' +%H:%M)"
@@ -164,7 +171,7 @@ run_logged "$up_log" pp_compose "$DIR" up -d || fail "up -d failed" "$up_log"
 check "all containers healthy" wait_healthy "$P" 300
 wait_for 60 "backup logs that the nightly backup is off" service_log_has backup 'nightly backup is off'
 wait_for 60 "backup_upload logs that the nightly backup is off" service_log_has backup_upload 'nightly backup is off'
-wait_for 120 "worker exposes pp_backup_nightly_enabled 0" worker_says 'pp_backup_nightly_enabled 0'
+wait_for 120 "worker exposes pp_backup_nightly_enabled 0" worker_says pp_backup_nightly_enabled 0
 # past the set minute, plus one upload check of backup_upload
 wait_s=$(( off_set + 60 + 75 - $(date -u +%s) ))
 if [ "$wait_s" -gt 0 ]; then

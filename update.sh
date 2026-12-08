@@ -2309,6 +2309,9 @@ finish_update() {
   for item in docs proxy monitoring postgres backup; do
     if [ -d "${STAGE}/bundle/${item}" ]; then
       mkdir -p "$item"
+      # a running Grafana executes its plugin binaries (monitoring/grafana/plugins): writing over one fails with
+      # "Text file busy", so each file the new bundle brings is unlinked first; the process keeps the old inode
+      (cd "${STAGE}/bundle/${item}" && find . -type f) | while IFS= read -r f; do rm -f "${item}/${f}"; done
       cp -Rp "${STAGE}/bundle/${item}"/. "$item"/
     fi
   done

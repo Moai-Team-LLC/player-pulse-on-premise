@@ -74,6 +74,7 @@ FIRST_USE_ONLY=(
   pp_rate_limiter_errors_total           # Valkey never fails here
   pp_whatsapp_status_changes_total       # no WhatsApp account changes status here
   pp_tls_cert_expiry_timestamp_seconds   # the test hostnames serve no certificate, so no expiry is read
+  pp_tls_check_ok                        # the same: no host here is dialled, so no check result exists
   pp_backup_last_dump_timestamp_seconds  # no nightly dump runs here; the backup scenario proves both
   pp_backup_last_run_timestamp_seconds
 )
