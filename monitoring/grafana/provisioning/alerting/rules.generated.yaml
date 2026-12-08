@@ -625,6 +625,2366 @@
           "isPaused": false
         }
       ]
+    },
+    {
+      "orgId": 1,
+      "name": "player-pulse-app",
+      "folder": "Player Pulse",
+      "interval": "30s",
+      "rules": [
+        {
+          "uid": "pp-apierrorratehigh",
+          "title": "ApiErrorRateHigh",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(rate(pp_http_requests_total{role=\"api\",status_class=\"5xx\"}[5m])) / sum(rate(pp_http_requests_total{role=\"api\"}[5m])) > 0.05 and sum(rate(pp_http_requests_total{role=\"api\"}[5m])) > 0.2",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "More than 5% of API requests end in a server error",
+            "what_to_do": "Open the dashboard App: HTTP and Connector to see which routes fail, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 api` and look for the errors (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-interactivequeuestuck",
+          "title": "InteractiveQueueStuck",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_river_oldest_available_job_age_seconds{queue=\"interactive\"}) > 300",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "A job has waited more than 5 minutes in the interactive queue",
+            "what_to_do": "Users' actions are not being carried out. Check that worker runs: `docker compose -f docker-compose.on-premise.yml ps worker`, then `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker`; the dashboard App: Jobs and queues shows the backlog (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-licencerestricted",
+          "title": "LicenceRestricted",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_licence_stage{stage=\"restricted\"}) == 1",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The licence has expired past its grace period: outbound actions are paused",
+            "what_to_do": "Paste a renewed key in the super admin panel (Licence); sends, calls, bonus grants and campaigns are paused until then (docs/monitoring.md#licence)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-licencegrace",
+          "title": "LicenceGrace",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_licence_stage{stage=\"grace\"}) == 1",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The licence has expired and runs in its grace period",
+            "what_to_do": "Paste a renewed key in the super admin panel (Licence) before the grace period ends; after it, sends, calls, bonus grants and campaigns are paused (docs/monitoring.md#licence)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-backupdumptooold",
+          "title": "BackupDumpTooOld",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_backup_nightly_enabled) == 1 and on() ( (time() - max(pp_backup_last_dump_timestamp_seconds) > 26*3600) or on() (max(pp_backup_last_run_timestamp_seconds) and on() absent(pp_backup_last_dump_timestamp_seconds)) or on() (absent(pp_backup_last_run_timestamp_seconds) and on() (time() - min(process_start_time_seconds{role=\"worker\"}) > 26*3600)) )",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "30m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "No good nightly database dump in the last 26 hours",
+            "what_to_do": "No good nightly dump reached S3 in 26 hours, or no run has succeeded yet. Check `docker compose -f docker-compose.on-premise.yml logs --tail 50 backup backup_upload` (docs/backups.md, Nightly backup). If you take your own backups, set BACKUP_NIGHTLY=false in .env, then `docker compose -f docker-compose.on-premise.yml up -d`."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-keycanaryfailed",
+          "title": "KeyCanaryFailed",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "min by (key) (pp_key_canary_ok) == 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The {{ $labels.key }} key does not match the data in the database",
+            "what_to_do": "Stop the CRM now: the running processes see a database or key that doesn't match. Run the doctor (PP-KEY-001): `docker compose -f docker-compose.on-premise.yml run --rm --no-deps -T tools ./player-pulse doctor --only KEY` (docs/monitoring.md#keys)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-partitionmissing",
+          "title": "PartitionMissing",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "min by (table) (pp_partitions_months_ahead) < 1",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "30m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "The {{ $labels.table }} table has no partition for next month",
+            "what_to_do": "The partition sweep has not created it: run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` and look for the partition sweep; writes fail once the month starts without a partition (docs/monitoring.md#partitions)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-whatsappmanydisconnected",
+          "title": "WhatsAppManyDisconnected",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(pp_whatsapp_sessions{state=\"disconnected\"}) / clamp_min(sum(pp_whatsapp_sessions), 1) > 0.5 and sum(pp_whatsapp_sessions) >= 2",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "More than half of the WhatsApp sessions are disconnected",
+            "what_to_do": "Check the host's internet access and run `docker compose -f docker-compose.on-premise.yml logs --tail 200 whatsapp`; the dashboard App: Providers and WhatsApp shows when it started (docs/monitoring.md#whatsapp)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-valkeydown",
+          "title": "ValkeyDown",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_valkey_up) == 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "2m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Valkey does not answer",
+            "what_to_do": "Bundled Valkey: run `docker compose -f docker-compose.on-premise.yml ps valkey` and `docker compose -f docker-compose.on-premise.yml logs --tail 100 valkey`; a managed Redis: your provider's console. Logins, rate limits and realtime updates depend on it (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-tlscertexpiresverysoon",
+          "title": "TLSCertExpiresVerySoon",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "(min by (host_kind) (pp_tls_cert_expiry_timestamp_seconds > 0) - time()) / 86400 < 3",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1h",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "A {{ $labels.host_kind }} certificate expires in less than 3 days",
+            "what_to_do": "Renew the certificate now on your reverse proxy (nginx, Caddy or Traefik in front of the CRM); for tenant_custom, the tenant's custom domain (docs/monitoring.md#certificates)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-apilatencyhigh",
+          "title": "ApiLatencyHigh",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "histogram_quantile(0.95, sum by (le) (rate(pp_http_request_duration_seconds_bucket{role=\"api\"}[5m]))) > 1",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "95% of API requests take more than 1 second",
+            "what_to_do": "Open the dashboard App: HTTP and Connector to see the slow routes and App: Platform for the database pool and slow queries (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-bulkqueueslow",
+          "title": "BulkQueueSlow",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_river_oldest_available_job_age_seconds{queue=\"bulk\"}) > 3600",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A job has waited more than an hour in the bulk queue",
+            "what_to_do": "Open the dashboard App: Jobs and queues to see the backlog, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-maintenancequeueslow",
+          "title": "MaintenanceQueueSlow",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_river_oldest_available_job_age_seconds{queue=\"maintenance\"}) > 1800",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A job has waited more than 30 minutes in the maintenance queue",
+            "what_to_do": "Open the dashboard App: Jobs and queues to see the backlog, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-whatsappqueuestuck",
+          "title": "WhatsAppQueueStuck",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max by (queue) (pp_river_oldest_available_job_age_seconds{queue=~\"whatsapp_control|whatsapp_messages\"}) > 300",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A job has waited more than 5 minutes in the {{ $labels.queue }} queue",
+            "what_to_do": "WhatsApp messages expire after an hour in the queue. Check that whatsapp runs: `docker compose -f docker-compose.on-premise.yml ps whatsapp`, then `docker compose -f docker-compose.on-premise.yml logs --tail 200 whatsapp` (docs/monitoring.md#whatsapp)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-jobsfailing",
+          "title": "JobsFailing",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (kind) (increase(pp_river_job_results_total{result=\"failed\"}[30m])) > 5",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 5 {{ $labels.kind }} jobs failed for good in 30 minutes",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` (or whatsapp for whatsapp.* jobs) and look for the job's error; the dashboard App: Jobs and queues shows results per kind (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-periodicjobslate",
+          "title": "PeriodicJobsLate",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "(time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=\"dialer_campaign\"} > 0) > 120) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=\"sms_inbound\"} > 0) > 240) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=\"voiso_webhook_failure\"} > 0) > 600) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=~\"lead_conversion|demo\"} > 0) > 1200) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=~\"telephony_balance|sms_reconciliation\"} > 0) > 1800) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=~\"lead_recycle|intercom_reconciliation|job_orphans|job_args_scrub\"} > 0) > 7200) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=\"partition\"} > 0) > 86400) or (time() - max by (sweep) (pp_river_sweep_last_completed_timestamp_seconds{sweep=\"telephony_numbers_cache\"} > 0) > 172800)",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The periodic job {{ $labels.sweep }} has not completed for twice its interval",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` and look for the {{ $labels.sweep }} sweep's error (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-loopnotrunning",
+          "title": "LoopNotRunning",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "min by (role, loop) (pp_loop_running) == 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The {{ $labels.loop }} loop of {{ $labels.role }} is not running",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 200 {{ $labels.role }}` and look for a panic or an error in the loop; restarting the role starts it again (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-importworkerstalled",
+          "title": "ImportWorkerStalled",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "time() - max(pp_loop_last_pass_timestamp_seconds{loop=\"import_worker\"} > 0) > 900",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "5m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The import worker has not finished a pass in 15 minutes",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 200 import` and look for the last import's error (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-importjobsfailing",
+          "title": "ImportJobsFailing",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_import_jobs_finished_total{result=~\"failed|lease_lost\"}[1h])) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "An import failed or lost its lease in the last hour",
+            "what_to_do": "Open the import in the CRM for its error, and run `docker compose -f docker-compose.on-premise.yml logs --tail 200 import` (docs/monitoring.md#background-jobs)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-panicsrecovered",
+          "title": "PanicsRecovered",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (role, goroutine) (pp_panics_total) - (sum by (role, goroutine) (pp_panics_total offset 10m) or sum by (role, goroutine) (pp_panics_total) * 0) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.role }} recovered from a panic in {{ $labels.goroutine }}",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 500 {{ $labels.role }}` and look for \"panic recovered\"; send the lines to support."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-partitionsrunninglow",
+          "title": "PartitionsRunningLow",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "min by (table) (pp_partitions_months_ahead) < 2",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1h",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The {{ $labels.table }} table has partitions for less than 2 months ahead",
+            "what_to_do": "The partition sweep should keep months ahead: run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` and look for the partition sweep (docs/monitoring.md#partitions)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-licenceexpiressoon",
+          "title": "LicenceExpiresSoon",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_licence_stage{stage=\"warning\"}) == 1",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1h",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The licence expires soon",
+            "what_to_do": "Paste a renewed key in the super admin panel (Licence) (docs/monitoring.md#licence)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-providersendsfailing",
+          "title": "ProviderSendsFailing",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (adapter) (rate(pp_provider_sends_total{result=\"failed\"}[15m])) / sum by (adapter) (rate(pp_provider_sends_total[15m])) > 0.2 and sum by (adapter) (increase(pp_provider_sends_total[15m])) >= 10",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 20% of {{ $labels.adapter }} sends fail",
+            "what_to_do": "Open the dashboard App: Providers and WhatsApp, check the provider's status page and the integration's credentials in the CRM, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-providersendsuncertain",
+          "title": "ProviderSendsUncertain",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (adapter) (increase(pp_provider_sends_total{result=\"uncertain\"}[15m])) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A {{ $labels.adapter }} send got no answer: it may or may not have arrived",
+            "what_to_do": "Check the provider's own logs or console for the send, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-providerratelimited",
+          "title": "ProviderRateLimited",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (adapter) (increase(pp_provider_http_requests_total{status=\"429\"}[15m])) > 10",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.adapter }} rate-limited us more than 10 times in 15 minutes",
+            "what_to_do": "Lower the integration's rate limit in the CRM (the credential's settings) to what the provider allows (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-connectorrejections",
+          "title": "ConnectorRejections",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(rate(pp_http_requests_total{role=\"connector\",status_class=\"4xx\"}[15m])) / sum(rate(pp_http_requests_total{role=\"connector\"}[15m])) > 0.2 and sum(increase(pp_http_requests_total{role=\"connector\"}[15m])) >= 20",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 20% of Connector requests are rejected",
+            "what_to_do": "The sending platform pushes requests the CRM refuses: open the dashboard App: HTTP and Connector for the error codes and tell the platform's team (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-connectoritemsfailed",
+          "title": "ConnectorItemsFailed",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_connector_items_total{result=\"failed\"}[15m])) / clamp_min(sum(increase(pp_connector_items_total[15m])), 1) > 0.05",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 5% of the items in Connector bulk pushes fail",
+            "what_to_do": "Open the dashboard App: HTTP and Connector, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 connector` (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-connectorsilent",
+          "title": "ConnectorSilent",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_http_requests_total{role=\"connector\",method=~\"POST|PUT|PATCH\",status_class=\"2xx\"}[6h])) == 0 and sum(increase(pp_http_requests_total{role=\"connector\",method=~\"POST|PUT|PATCH\",status_class=\"2xx\"}[1d] offset 6h)) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "No Connector data has arrived for 6 hours",
+            "what_to_do": "The sending platform stopped pushing: check with its team, and run `docker compose -f docker-compose.on-premise.yml logs --tail 200 connector` (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-webhookssilent",
+          "title": "WebhooksSilent",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (adapter) (increase(pp_webhooks_received_total{result=\"ok\"}[6h])) == 0 and sum by (adapter) (increase(pp_webhooks_received_total{result=\"ok\"}[1d] offset 6h)) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "No {{ $labels.adapter }} webhook has arrived for 6 hours",
+            "what_to_do": "Check the webhook URL in the provider's console and run `docker compose -f docker-compose.on-premise.yml logs --tail 200 webhooks` (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-webhookauthfailures",
+          "title": "WebhookAuthFailures",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (adapter) (increase(pp_webhooks_received_total{result=~\"bad_token|bad_signature\"}[15m])) > 20",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 20 {{ $labels.adapter }} webhooks failed authentication in 15 minutes",
+            "what_to_do": "The webhook secret in the provider's console and in the CRM differ, or someone else calls the URL: compare the secrets (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-emailbounceratehigh",
+          "title": "EmailBounceRateHigh",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_email_events_total{event=\"failed\"}[1h])) / clamp_min(sum(increase(pp_email_events_total{event=~\"delivered|failed\"}[1h])), 1) > 0.05 and sum(increase(pp_email_events_total{event=~\"delivered|failed\"}[1h])) >= 20",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "More than 5% of emails bounced in the last hour",
+            "what_to_do": "Check the recipient lists and the sending domain in the mail provider's console (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-emailcomplaints",
+          "title": "EmailComplaints",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_email_events_total{event=\"complained\"}[1d])) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A recipient marked an email as spam in the last day",
+            "what_to_do": "Check the campaign that sent it in the mail provider's console (docs/monitoring.md#providers-and-webhooks)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-failedloginspike",
+          "title": "FailedLoginSpike",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_logins_total{result=\"bad_credentials\"}[10m])) > 30 and sum(increase(pp_logins_total{result=\"bad_credentials\"}[10m])) > 3 * sum(increase(pp_logins_total{result=\"ok\"}[10m]))",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Many failed logins in 10 minutes",
+            "what_to_do": "Someone may be guessing passwords: run `docker compose -f docker-compose.on-premise.yml logs --tail 500 api` and look at the failed logins' addresses (docs/monitoring.md#requests-and-the-connector)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-whatsappneedsrelink",
+          "title": "WhatsAppNeedsRelink",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_whatsapp_accounts{status=~\"logged_out|banned\"}) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A WhatsApp number is logged out or banned",
+            "what_to_do": "Link the number again in the CRM (WhatsApp accounts); a banned number needs WhatsApp's support (docs/monitoring.md#whatsapp)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-dbpoolbusy",
+          "title": "DBPoolBusy",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max by (role) (pp_db_pool_conns{state=\"acquired\"} / ignoring(state) pp_db_pool_max_conns) > 0.9",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "10m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.role }} uses more than 90% of its database connections",
+            "what_to_do": "Open the dashboard App: Platform for slow queries; raise the role's DB_MAX_CONNS in .env only if the database has room (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-slowqueries",
+          "title": "SlowQueries",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (role) (increase(pp_db_slow_queries_total[15m])) > 20",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.role }} ran more than 20 slow queries in 15 minutes",
+            "what_to_do": "Run `docker compose -f docker-compose.on-premise.yml logs --tail 500 {{ $labels.role }}` and look for \"slow query\" lines: they name the method; send them to support (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-storageerrors",
+          "title": "StorageErrors",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (role, operation) (increase(pp_s3_requests_total{result=\"error\"}[15m])) > 5",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.role }} got more than 5 storage errors on {{ $labels.operation }} in 15 minutes",
+            "what_to_do": "Check the S3 settings in .env and the storage provider's status, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 {{ $labels.role }}` (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-valkeymemoryhigh",
+          "title": "ValkeyMemoryHigh",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "max(pp_valkey_used_memory_bytes) / max(pp_valkey_maxmemory_bytes > 0) > 0.9",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Valkey uses more than 90% of its memory limit",
+            "what_to_do": "Bundled Valkey: raise REDIS_MAX_MEMORY (and VALKEY_MEM_LIMIT above it) in .env and run `docker compose -f docker-compose.on-premise.yml up -d`; a managed Redis: raise its memory at your provider (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-valkeyevicting",
+          "title": "ValkeyEvicting",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum(increase(pp_valkey_evicted_keys_total[15m])) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Valkey is evicting keys: it is out of memory",
+            "what_to_do": "Evicted keys can log users out. Bundled Valkey: raise REDIS_MAX_MEMORY (and VALKEY_MEM_LIMIT above it) in .env and run `docker compose -f docker-compose.on-premise.yml up -d`; a managed Redis: raise its memory at your provider (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-ratelimitererrors",
+          "title": "RateLimiterErrors",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "sum by (role, limiter) (increase(pp_rate_limiter_errors_total[15m])) > 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "0s",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "The {{ $labels.limiter }} rate limiter of {{ $labels.role }} cannot reach Valkey",
+            "what_to_do": "Requests pass unlimited meanwhile. Bundled Valkey: run `docker compose -f docker-compose.on-premise.yml ps valkey` and `docker compose -f docker-compose.on-premise.yml logs --tail 100 valkey`; a managed Redis: your provider's console (docs/monitoring.md#platform-services)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-tlscertexpiressoon",
+          "title": "TLSCertExpiresSoon",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "(min by (host_kind) (pp_tls_cert_expiry_timestamp_seconds > 0) - time()) / 86400 < 14",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1h",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A {{ $labels.host_kind }} certificate expires in less than 14 days",
+            "what_to_do": "Automatic renewal should have run by now: check the certificate renewal of your reverse proxy (nginx, Caddy or Traefik in front of the CRM); for tenant_custom, the tenant's custom domain (docs/monitoring.md#certificates)."
+          },
+          "isPaused": false
+        },
+        {
+          "uid": "pp-tlscheckfailing",
+          "title": "TLSCheckFailing",
+          "condition": "B",
+          "data": [
+            {
+              "refId": "A",
+              "relativeTimeRange": {
+                "from": 600,
+                "to": 0
+              },
+              "datasourceUid": "victoriametrics",
+              "model": {
+                "refId": "A",
+                "datasource": {
+                  "type": "prometheus",
+                  "uid": "victoriametrics"
+                },
+                "expr": "min by (host_kind) (pp_tls_check_ok) == 0",
+                "instant": true,
+                "range": false,
+                "editorMode": "code",
+                "intervalMs": 1000,
+                "maxDataPoints": 43200
+              }
+            },
+            {
+              "refId": "B",
+              "relativeTimeRange": {
+                "from": 0,
+                "to": 0
+              },
+              "datasourceUid": "__expr__",
+              "model": {
+                "refId": "B",
+                "datasource": {
+                  "type": "__expr__",
+                  "uid": "__expr__"
+                },
+                "type": "math",
+                "expression": "$A == $A"
+              }
+            }
+          ],
+          "noDataState": "OK",
+          "execErrState": "Error",
+          "for": "1h",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "A {{ $labels.host_kind }} host fails the TLS check",
+            "what_to_do": "Open a host of that kind in a browser to see the certificate error; check its DNS and your reverse proxy's certificate, then run `docker compose -f docker-compose.on-premise.yml logs --tail 200 worker` for the check's error (docs/monitoring.md#certificates)."
+          },
+          "isPaused": false
+        }
+      ]
     }
   ]
 }
