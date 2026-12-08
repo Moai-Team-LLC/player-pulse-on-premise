@@ -13,12 +13,14 @@
 #   4. reads the release manifest (release.env) and plans the update
 #   5. checks free disk space
 #   6. adds new keys to .env (a copy is kept as .env.pre-<version>)
-#   7. pulls (or loads) the new images while the old version keeps serving, and reads the database version
+#   7. pulls (or loads) the new images while the old version keeps serving, and reads the database state and the
+#      migration plan from the new image (player-pulse migrate status)
 #   8. updates the database roles
 #   9. asks about the restore point (managed database: PITR or a snapshot; bundled: your own snapshot or the dump)
-#  10. runs the database migrations as their own step: while the old version serves ("live"), or with the app
-#      stopped when the release declares a migration that needs it ("stopped"). The restore point is taken
-#      here: before the migrations, and in stopped mode after the app roles stopped, so it holds every write
+#  10. runs the database migrations as their own step. Live: the restore point is taken, then the migrations run
+#      while the old version serves. Stopped (the new image declares a pending migration that needs the app
+#      stopped): the files below the first stop migration run while the old version serves, then the app stops,
+#      the restore point is taken (so it holds every write) and the rest run
 #  11. switches to the new files and starts the new version
 #  12. checks every service runs the new version
 #  13. when something isn't healthy: after a live update the previous version is rolled back automatically; after a
@@ -72,7 +74,7 @@ GUIDE_BACKUPS="docs/backups.md"
 DB_CONNECTION_KEYS="DB_HOST DB_PORT DB_NAME DB_SSLMODE DB_CA_CERT"
 
 # services that are not app roles: the stop list of a stopped update never includes them
-NOT_APP_ROLES=" postgres redis valkey frontend superadmin migrations migrate victoriametrics victorialogs grafana fluentbit node_exporter postgres_exporter "
+NOT_APP_ROLES=" postgres redis valkey frontend superadmin migrations migrate tools victoriametrics victorialogs grafana fluentbit node_exporter postgres_exporter "
 
 NON_INTERACTIVE=false
 ASSUME_YES=false
@@ -87,8 +89,23 @@ RESTORE_POINT=""
 # the log of this run (start_run_log) and the tee process that writes it
 RUN_LOG=""
 TEE_PID=""
-# MIGRATE_SINGLE_TX of the release being installed (space-separated migration numbers), read in step 4
-SINGLE_TX_MIGRATIONS=""
+# the migration plan from the staged image (migrate_status): DB version, dirty, newest version it knows, state,
+# first stop-the-app migration (0 = none), the notes of every pending one ("Migration N <note>." lines) and the
+# union of their roles (space-separated; empty = every app role)
+MS_DB=""
+MS_DIRTY=""
+MS_LATEST=""
+MS_STATE=""
+MS_STOP_FROM=0
+MS_STOP_NOTES=""
+MS_STOP_ROLES=""
+# the result of the last migrate_up: exit code, state (empty when its output didn't parse), version after,
+# versions it marked clean and retried (space-separated), its one-line error
+MU_RC=0
+MU_STATE=""
+MU_AFTER=""
+MU_CLEANED=""
+MU_ERROR=""
 # what a stop at this point leaves behind (phase_message): the phase, the installed version, the stopped roles
 PHASE=""
 UPD_FROM=""
@@ -305,6 +322,29 @@ app_roles_of() {
   done < <("$1" config --services)
 }
 
+# Sets stop_list and stop_roles_log (update()'s locals) from the space-separated roles $1, the ones of them the
+# running version has active; empty $1 = every app role ("all"). Uses update()'s all_services and
+# active_services. Returns 1 after printing why when a role isn't a service of the running version.
+set_stop_list() {
+  local role
+  stop_list=()
+  if [ -z "${1// /}" ]; then
+    while IFS= read -r role; do stop_list+=("$role"); done < <(app_roles_of compose_cur)
+    stop_roles_log="all"
+    return 0
+  fi
+  for role in $1; do
+    if [[ "$all_services" != *" ${role} "* ]]; then
+      err "This release can't update from ${UPD_FROM} automatically (it stops '${role}', which ${UPD_FROM} doesn't have)."
+      return 1
+    fi
+    if [[ "$active_services" == *" ${role} "* ]]; then
+      stop_list+=("$role")
+    fi
+  done
+  stop_roles_log="$(echo "$1" | tr -s ' ' ',' | sed -E 's/^,//; s/,$//')"
+}
+
 # Prints the services of compose function $1 for the active profiles, without its migration service.
 services_without_migrations() {
   "$1" config --services | grep -vxE 'migrations|migrate' || true
@@ -329,25 +369,103 @@ db_version() {
   echo "$version $dirty"
 }
 
-# A failed migration leaves its version $1 marked dirty, and every later run of this script stops on that mark.
-# Only a file the release declares single-transaction (MIGRATE_SINGLE_TX in release.env: no COMMIT, no
-# CONCURRENTLY, nothing else Postgres can't roll back) left nothing behind, because Postgres rolled the whole
-# file back. For those, mark the version before it clean again and a re-run retries that migration. Any other
-# file may have left a half-applied state (an invalid index from CREATE INDEX CONCURRENTLY, the part before an
-# explicit COMMIT), so its dirty mark stays and a person looks. Only for a migration of this update: $1 above
-# the version before it ($2).
-mark_failed_migration_clean() {
-  local n="$1" before="$2"
-  if ! [[ "$before" =~ ^[0-9]+$ ]] || (( n <= before )); then
+# Prints the JSON string value of key $2 in the one-line JSON $1 (escapes for ", \ and <, >, & undone), or
+# nothing. A key name can't match inside a string value: its quotes are escaped there.
+json_string() {
+  sed -nE "s/.*\"$2\":\"(([^\"\\\\]|\\\\.)*)\".*/\\1/p" <<< "$1" |
+    sed -e 's/\\u003c/</g' -e 's/\\u003e/>/g' -e 's/\\u0026/\&/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+}
+
+# Prints the whole-number value of key $2 in the one-line JSON $1, or nothing.
+json_number() {
+  sed -nE "s/.*\"$2\":([0-9]+)[,}].*/\\1/p" <<< "$1"
+}
+
+# Reads the database state and the migration plan with `migrate status --json` of compose function $1 (its
+# migrate image, 1.8.0 or newer) and sets MS_*. stdout is one JSON line (Go's json.Marshal, fixed keys); stderr
+# (JSON logs) goes to the run log, and to the screen on a failure. Returns 1 after printing why when the command
+# fails or a field is missing.
+migrate_status() {
+  local out json rc=0 errlog="${STAGE}/migrate-status.log" entries="" entry first=false ok=true role roles all=false
+  local version note
+  out="$("$1" run --rm --no-deps -T migrate ./player-pulse migrate status --json 2> "$errlog" < /dev/null)" || rc=$?
+  json="$(printf '%s\n' "$out" | grep -E '^\{' | tail -n1 || true)"
+  MS_DB="$(json_number "$json" db_version)"
+  MS_DIRTY="$(sed -nE 's/.*"dirty":(true|false)[,}].*/\1/p' <<< "$json")"
+  MS_LATEST="$(json_number "$json" binary_latest)"
+  MS_STATE="$(json_string "$json" state)"
+  MS_STOP_FROM="$(json_number "$json" stop_from)"
+  MS_STOP_FROM="${MS_STOP_FROM:-0}"
+  MS_STOP_NOTES=""
+  MS_STOP_ROLES=""
+  if (( MS_STOP_FROM > 0 )); then
+    # every pending stop migration: {"version":N,"roles":[...],"note":"..."}. The roles to stop are the union of
+    # their roles (one with [] = every app role): migrate up runs all of them, the later ones included.
+    entries="$(grep -oE '\{"version":[0-9]+,"roles":(\[[^]]*\]|null),"note":"([^"\\]|\\.)*"\}' <<< "$json" || true)"
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      version="$(json_number "$entry" version)"
+      [ "$version" != "$MS_STOP_FROM" ] || first=true
+      note="$(json_string "$entry" note)"
+      [ -z "$note" ] || MS_STOP_NOTES+="${MS_STOP_NOTES:+$'\n'}Migration ${version} ${note}."
+      roles="$(sed -nE 's/.*"roles":\[([^]]*)\].*/\1/p' <<< "$entry" | tr -d '"' | tr ',' ' ')"
+      [ -n "${roles// /}" ] || all=true
+      for role in $roles; do
+        [[ "$role" =~ ^[a-z0-9_-]+$ ]] || ok=false
+        [[ " ${MS_STOP_ROLES} " == *" ${role} "* ]] || MS_STOP_ROLES+="${MS_STOP_ROLES:+ }${role}"
+      done
+    done <<< "$entries"
+    [ "$first" = true ] || ok=false
+    [ "$all" = false ] || MS_STOP_ROLES=""
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$MS_DB" ] || [ -z "$MS_DIRTY" ] || [ -z "$MS_LATEST" ] ||
+    [[ " empty behind current ahead dirty " != *" ${MS_STATE:-x} "* ]] || [ "$ok" = false ]; then
+    tail -n 20 "$errlog" >&2 2>/dev/null || true
+    if [ "$rc" -ne 0 ]; then
+      err "Reading the database state with the new image failed (player-pulse migrate status, exit ${rc}):"
+    else
+      err "Couldn't read the database state from the output of player-pulse migrate status:"
+    fi
+    printf '%s\n' "$out" | tail -n 20 >&2
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ] || err "This script called the tool wrongly: send this output to support."
     return 1
   fi
-  if [[ " ${SINGLE_TX_MIGRATIONS} " != *" ${n} "* ]]; then
-    err "Migration ${n} isn't declared single-transaction by ${VERSION}: it may have left a partial change"
-    err "(for example an invalid index), so the database is not marked clean automatically."
-    return 1
+  [ -z "$RUN_LOG" ] || cat "$errlog" >> "$RUN_LOG" 2>/dev/null || true
+}
+
+# Runs `migrate up [--to $1] --json` with the staged image and sets MU_*. A migration that runs for minutes must
+# not die with the terminal: HUP is ignored while it runs (the compose client and everything it starts inherit
+# that), its logs (stderr) go to ${STAGE}/migrate.log and are printed when it ends, and the result (stdout, one
+# JSON line) to ${STAGE}/migrate.json. Output that doesn't parse counts as a failure (MU_RC 1, MU_STATE empty).
+# So does an `after` below $2, the version the database was at before this step: migrate up reports 0 when it
+# fails before it reads the version (connect, ping), which says nothing about the database.
+migrate_up() {
+  local args=(./player-pulse migrate up) json floor="${2:-0}"
+  [ -z "$1" ] || args+=(--to "$1")
+  args+=(--json)
+  trap '' HUP
+  MU_RC=0
+  compose_staged run --rm --no-deps -T migrate "${args[@]}" > "${STAGE}/migrate.json" 2> "${STAGE}/migrate.log" < /dev/null || MU_RC=$?
+  trap on_signal HUP
+  cat "${STAGE}/migrate.log" || true
+  json="$(grep -E '^\{' "${STAGE}/migrate.json" | tail -n1 || true)"
+  MU_STATE="$(json_string "$json" state)"
+  MU_AFTER="$(json_number "$json" after)"
+  MU_CLEANED="$(sed -nE 's/.*"cleaned":\[([0-9,]*)\].*/\1/p' <<< "$json" | tr ',' ' ')"
+  MU_ERROR="$(json_string "$json" error)"
+  if [[ " current ahead partial dirty failed " != *" ${MU_STATE:-x} "* ]] || [ -z "$MU_AFTER" ]; then
+    MU_STATE=""
+    MU_AFTER=""
+    err "Couldn't read the result of player-pulse migrate up (exit ${MU_RC}). Its output:"
+    tail -n 20 "${STAGE}/migrate.json" >&2 || true
+    [ "$MU_RC" -eq 0 ] || [ "$MU_RC" -eq 1 ] || err "This script called the tool wrongly: send this output to support."
+    [ "$MU_RC" -ne 0 ] || MU_RC=1
+  elif (( MU_AFTER < floor )); then
+    err "player-pulse migrate up (exit ${MU_RC}) reported version ${MU_AFTER}, below the version the database was at (${floor}): the state of the database is unknown."
+    MU_STATE=""
+    MU_AFTER=""
+    [ "$MU_RC" -ne 0 ] || MU_RC=1
   fi
-  say "Migration ${n} failed and was not applied; marking the database back at version $(( n - 1 ))..."
-  compose_staged run --rm --no-deps -T migrate ./player-pulse migrate force --version "$(( n - 1 ))"
 }
 
 utc_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -1376,11 +1494,12 @@ role_impact() {
 }
 
 update() {
-  local from manifest upgrade_from_min stop_app stop_roles_declared stop_app_note n role
+  local from manifest upgrade_from_min stop_roles_declared stop_roles_src n role
   local all_services active_services stop_list=() stop_roles_log="-" managed_roles_changed=false
-  local root avail_kb need_kb dump_kb here_need_kb db_bytes version_line db_before db_now dirty update_mode="live" stop_from="-"
-  local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out marked
-  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out migrate_rc state
+  local root avail_kb need_kb dump_kb here_need_kb db_bytes db_before db_now update_mode="live" stop_from="-"
+  local restore="" t0 t1 migrate_s="-" db_after="-" p profile_args=() installed_roles stuck_out live_part=false
+  local db_text="The database was not changed."
+  local plan_from plan_to plan_mode plan_phase plan_stop_from plan_roles continuing=false check_out state
 
   from="$(installed_version)"
   [ -n "$from" ] || die "Can't tell which bundle is installed: ${BUNDLE_VERSION_FILE} is missing. Nothing was changed; contact support."
@@ -1459,21 +1578,14 @@ update() {
   PHASE="plan"
   manifest="${STAGE}/bundle/${RELEASE_FILE}"
   upgrade_from_min="$(manifest_value "$manifest" UPGRADE_FROM_MIN)"
-  stop_app="$(manifest_value "$manifest" MIGRATE_STOP_APP)"
+  # which migrations need the app stopped comes from the new image after the pull (migrate status); release.env
+  # may only override the roles to stop for them
   stop_roles_declared="$(manifest_value "$manifest" MIGRATE_STOP_ROLES)"
-  stop_app_note="$(manifest_value "$manifest" MIGRATE_STOP_APP_NOTE)"
-  SINGLE_TX_MIGRATIONS="$(manifest_value "$manifest" MIGRATE_SINGLE_TX | tr -s ' ')"
   if [ -n "$upgrade_from_min" ] && version_lt "$from" "$upgrade_from_min"; then
     rm -rf "$STAGE"
     die "Bundle ${VERSION} updates installs from ${upgrade_from_min} or newer; this one is ${from}." \
       "Update to ${upgrade_from_min} first: ./update.sh ${upgrade_from_min}, then to ${VERSION}. Nothing was changed."
   fi
-  for n in $stop_app; do
-    if ! [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]]; then
-      rm -rf "$STAGE"
-      die "Broken release manifest: MIGRATE_STOP_APP holds '${n}'. Nothing was changed; contact support."
-    fi
-  done
   if ! all_services="$(compose_cur --profile '*' config --services)" || ! active_services="$(compose_cur config --services)"; then
     rm -rf "$STAGE"
     die "Reading the services of the running version failed (see the error above). Nothing was changed." \
@@ -1481,19 +1593,9 @@ update() {
   fi
   all_services=" $(tr '\n' ' ' <<< "$all_services") "
   active_services=" $(tr '\n' ' ' <<< "$active_services") "
-  if [ -n "$stop_roles_declared" ]; then
-    for role in $stop_roles_declared; do
-      if [[ "$all_services" != *" ${role} "* ]]; then
-        rm -rf "$STAGE"
-        die "This release can't update from ${from} automatically (it stops '${role}', which ${from} doesn't have)." \
-          "Nothing was changed; contact support."
-      fi
-      [[ "$active_services" == *" ${role} "* ]] && stop_list+=("$role")
-    done
-    stop_roles_log="$(echo "$stop_roles_declared" | tr -s ' ' ',')"
-  else
-    while IFS= read -r role; do stop_list+=("$role"); done < <(app_roles_of compose_cur)
-    stop_roles_log="all"
+  if [ -n "$stop_roles_declared" ] && ! set_stop_list "$stop_roles_declared"; then
+    rm -rf "$STAGE"
+    die "Nothing was changed; contact support."
   fi
   # the installed version's roles.sql: kept in .update/ once step 8 has written the new files into postgres/
   installed_roles="postgres/roles.sql"
@@ -1621,18 +1723,23 @@ update() {
       "Download the release again and re-run: ./update.sh ${VERSION}"
   fi
 
-  if ! version_line="$(db_version compose_staged)"; then
+  # the database state and the migration plan, from the new image (migrate status)
+  if ! migrate_status compose_staged; then
     if [ "$plan_mode" = "stopped" ]; then
       die "An earlier attempt of this update stopped ${plan_roles//,/, }; they may still be stopped." \
         "Re-run the same command once the database is reachable, or send this output to support."
     fi
     die "The running version was not touched. Send this output to support."
   fi
-  read -r db_now dirty <<< "$version_line"
-  # A version found dirty here is never marked clean: the earlier run may have been killed after the database
-  # committed the file but before it wrote the clean mark (W02), and forcing the version back would run the file
-  # twice. Only a failure this script's own migrate step just saw is marked clean (further down).
-  if [ "$dirty" = "true" ]; then
+  db_now="$MS_DB"
+  if [ "$MS_STATE" = "ahead" ]; then
+    die "The database is newer than ${VERSION} (version ${MS_DB}; ${VERSION} knows up to ${MS_LATEST}). Nothing was changed." \
+      "An update can't go onto a newer database. To go back one step use: ./update.sh --rollback"
+  fi
+  # A version found dirty here is never marked clean (migrate up runs without --clean-dirty): the earlier run may
+  # have been killed after the database committed the file but before it wrote the clean mark (W02), and forcing
+  # the version back would run the file twice. Only a failure migrate up itself just saw is marked clean by it.
+  if [ "$MS_DIRTY" = "true" ]; then
     if [ "$plan_mode" = "stopped" ]; then
       # the earlier attempt's migrate step failed or was cut off: record it, so --rollback can start the
       # installed version once the restore point is restored
@@ -1645,26 +1752,47 @@ update() {
     die "A database migration stopped halfway (version ${db_now}, dirty). The running version was not touched." \
       "Send this output to support."
   fi
+  # state behind or empty: the plan below; current: nothing to apply, migrate up still runs (a no-op for the
+  # schema; it bootstraps the super admin and backfills the default email templates, as every update did)
   db_before="$db_now"
-  for n in $stop_app; do
-    if (( n > db_before )); then
-      update_mode="stopped"
-      if [ "$stop_from" = "-" ] || (( n < stop_from )); then
-        stop_from="$n"
-      fi
-    fi
-  done
+  if (( MS_STOP_FROM > 0 )); then
+    update_mode="stopped"
+    stop_from="$MS_STOP_FROM"
+  fi
   # an earlier attempt of this update already ran migrations past its stop migration with the app stopped:
-  # continue that attempt (its mode, starting version and restore point), never plan it again as live
+  # continue that attempt (its mode, starting version, roles and restore point), never plan it again as live
   if [ "$plan_mode" = "stopped" ] && [[ "$plan_stop_from" =~ ^[0-9]+$ ]] && (( db_now >= plan_stop_from )); then
     continuing=true
     update_mode="stopped"
     stop_from="$plan_stop_from"
     db_before="$(plan_field db_before)"
-    stop_roles_log="$(plan_field stop_roles)"
     restore="$(plan_field restore)"
   fi
   if [ "$update_mode" = "stopped" ]; then
+    # the roles to stop: release.env's override (set in step 4), else the ones the earlier attempt stopped, else
+    # the image's roles for its pending stop migrations (empty = every app role). A continued attempt with stop
+    # migrations still pending stops their roles too.
+    if [ -z "$stop_roles_declared" ]; then
+      stop_roles_src="$MS_STOP_ROLES"
+      if [ "$continuing" = true ]; then
+        stop_roles_src="$(plan_field stop_roles)"
+        [ "$stop_roles_src" != "all" ] || stop_roles_src=""
+        stop_roles_src="${stop_roles_src//,/ }"
+        if [ -n "$stop_roles_src" ] && (( MS_STOP_FROM > 0 )); then
+          if [ -z "$MS_STOP_ROLES" ]; then
+            stop_roles_src=""
+          else
+            for role in $MS_STOP_ROLES; do
+              [[ " ${stop_roles_src} " == *" ${role} "* ]] || stop_roles_src+=" ${role}"
+            done
+          fi
+        fi
+      fi
+      if ! set_stop_list "$stop_roles_src"; then
+        [ "$continuing" = false ] || die "Nothing more was changed; contact support."
+        die "The running version was not touched. Contact support."
+      fi
+    fi
     if [ ${#stop_list[@]} -eq 0 ]; then
       die "This update needs the app stopped, but no app role to stop was found. The running version was not touched." \
         "Contact support."
@@ -1678,20 +1806,20 @@ update() {
     say "the rest of the migrations run, and ${VERSION} starts. The restore point of that attempt: ${restore:-none}"
     confirm_or_stop "Continue the update to ${VERSION}?" "Nothing more was changed; ${stop_list[*]} may still be stopped."
   elif [ "$update_mode" = "stopped" ]; then
-    if [ -z "$stop_roles_declared" ]; then
+    if [ "$stop_roles_log" = "all" ]; then
       say "This update stops the CRM while the database is updated."
-      [ -z "$stop_app_note" ] || say "$stop_app_note"
+      [ -z "$MS_STOP_NOTES" ] || say "$MS_STOP_NOTES"
       say "Staff can't work and integrations get errors until the new version is up."
     else
       say "This update stops ${stop_list[*]} while the database is updated."
-      [ -z "$stop_app_note" ] || say "$stop_app_note"
+      [ -z "$MS_STOP_NOTES" ] || say "$MS_STOP_NOTES"
       say "Everything else keeps serving."
       for role in "${stop_list[@]}"; do
         say "  - ${role}: $(role_impact "$role")"
       done
     fi
     say "Going back later rolls these database changes back the same way (another stop of about the same length)."
-    if [ -z "$stop_roles_declared" ]; then
+    if [ "$stop_roles_log" = "all" ]; then
       confirm_or_stop "Stop the CRM and continue?" "Nothing was stopped; the running version was not touched."
     else
       confirm_or_stop "Stop ${stop_list[*]} and continue?" "Nothing was stopped; the running version was not touched."
@@ -1737,7 +1865,45 @@ update() {
     ask_restore_point
   fi
 
-  # 10. stop (stopped mode), restore point, migrations. The plan is saved first, so a re-run after a stop from
+  # 10. A stopped update first runs the files below its first stop migration while the old version still serves
+  # (index Settled 11): they are expand-only, and migrate up marks a failed single-transaction file clean itself.
+  # No plan is saved yet: a stop in this part leaves the old version serving, and a re-run plans again.
+  if [ "$update_mode" = "stopped" ] && [ "$continuing" = false ] && (( stop_from - 1 > db_before )); then
+    PHASE="migrate-live"
+    live_part=true
+    say "Running the database migrations below ${stop_from} while ${from} keeps serving..."
+    t0="$(date +%s)"
+    migrate_up "$(( stop_from - 1 ))" "$db_before"
+    t1="$(date +%s)"
+    if [ "$MU_RC" -ne 0 ]; then
+      err ""
+      err "The database migrations of ${VERSION} below ${stop_from} failed."
+      [ -z "$MU_ERROR" ] || say "$MU_ERROR"
+      err "Last lines:"
+      tail -n 30 "${STAGE}/migrate.log" >&2 || true
+      if [ "$plan_mode" = "stopped" ] && [ "$MU_STATE" = "failed" ]; then
+        # an earlier attempt may have left the roles stopped: the database is one the old version runs on
+        compose_cur up -d --no-deps "${stop_list[@]}" || true
+      fi
+      rm -f "$PLAN_FILE"
+      if [ "$MU_STATE" = "failed" ]; then
+        (( MU_AFTER <= db_before )) || warn_plain_up "$from"
+        die "The old version is still serving; nothing was stopped or switched." \
+          "Re-run the same command, or send this output to support."
+      fi
+      if [ "$MU_STATE" = "dirty" ]; then
+        die "A migration below ${stop_from} stopped halfway (version ${MU_AFTER}, dirty). The old version is still serving; nothing was stopped. No restore point was taken yet." \
+          "Send this output to support."
+      fi
+      die "The old version is still serving; nothing was stopped. No restore point was taken yet." \
+        "Send this output to support."
+    fi
+    say "The migrations up to ${MU_AFTER} ran in $(( t1 - t0 )) s; ${from} keeps serving."
+    db_text="The migrations up to ${MU_AFTER} already ran; ${from} works with them."
+    db_before="$MU_AFTER"
+  fi
+
+  # Then: stop (stopped mode), restore point, migrations. The plan is saved first, so a re-run after a stop from
   # here on continues this update.
   write_plan migrate "$from" "$VERSION" "$update_mode" "$db_before" "-" "$stop_from" "$stop_roles_log" "-" "${restore:--}"
   if [ "$update_mode" = "stopped" ]; then
@@ -1749,7 +1915,8 @@ update() {
       fi
       compose_cur up -d --no-deps "${stop_list[@]}" || true
       rm -f "$PLAN_FILE"
-      die "Stopping ${stop_list[*]} failed (see the error above); they were started again. The database was not changed." \
+      [ "$live_part" = false ] || warn_plain_up "$from"
+      die "Stopping ${stop_list[*]} failed (see the error above); they were started again. ${db_text}" \
         "Re-run the same command."
     fi
   fi
@@ -1758,7 +1925,8 @@ update() {
       if [ "$update_mode" = "stopped" ]; then
         compose_cur up -d --no-deps "${stop_list[@]}" || true
         rm -f "$PLAN_FILE"
-        die "${stop_list[*]} were started again. The database was not changed." "Re-run: ./update.sh ${VERSION}"
+        [ "$live_part" = false ] || warn_plain_up "$from"
+        die "${stop_list[*]} were started again. ${db_text}" "Re-run: ./update.sh ${VERSION}"
       fi
       die "The running version was not touched." "Re-run: ./update.sh ${VERSION}"
     fi
@@ -1779,77 +1947,73 @@ update() {
     say "Running the database migrations of ${VERSION}..."
   fi
   t0="$(date +%s)"
-  # A dropped SSH session sends SIGHUP to this process group, and a migration that runs for minutes must not die
-  # with the terminal: HUP is ignored while it runs (the compose client and everything it starts inherit that),
-  # and its output goes to the log file, not to the terminal, so a terminal that is gone can't break its pipe.
-  # The log is printed when the migration ends.
-  trap '' HUP
-  migrate_rc=0
-  compose_staged run --rm --no-deps -T migrate > "${STAGE}/migrate.log" 2>&1 < /dev/null || migrate_rc=$?
-  trap on_signal HUP
-  cat "${STAGE}/migrate.log" || true
-  if [ "$migrate_rc" -ne 0 ]; then
-    t1="$(date +%s)"
-    migrate_s=$(( t1 - t0 ))
+  # the version the database is at now: db_before, or the later db_now of an attempt this run continues
+  n="$db_now"
+  if [[ "$db_before" =~ ^[0-9]+$ ]] && (( db_before > db_now )); then
+    n="$db_before"
+  fi
+  migrate_up "" "$n"
+  t1="$(date +%s)"
+  migrate_s=$(( t1 - t0 ))
+  if [ "$MU_RC" -ne 0 ]; then
     err ""
-    err "The database migrations of ${VERSION} failed. Last lines:"
-    tail -n 30 "${STAGE}/migrate.log" >&2
+    err "The database migrations of ${VERSION} failed."
+    # one line, never a secret (the binary redacts it); not written to .update_log
+    [ -z "$MU_ERROR" ] || say "$MU_ERROR"
+    err "Last lines:"
+    tail -n 30 "${STAGE}/migrate.log" >&2 || true
+    if [ "$MU_STATE" = "current" ]; then
+      # every migration ran; only the setup after them (super admin, default email templates) failed
+      err "The database has every migration of ${VERSION} (version ${MU_AFTER}); only the setup after the migrations failed (see the error above)."
+      if [ "$update_mode" = "live" ]; then
+        rm -f "$PLAN_FILE"
+        (( MU_AFTER <= db_before )) || warn_plain_up "$from"
+        die "The old version is still serving; nothing was switched." "Re-run: ./update.sh ${VERSION}"
+      fi
+      db_after="$MU_AFTER"
+      echo "time=$(utc_now) from=${from} to=${VERSION} mode=${update_mode} result=migrate-failed db_before=${db_before} db_after=${db_after} stop_from=${stop_from} stop_roles=${stop_roles_log} migrate_s=${migrate_s} restore=${restore}" >> "$UPDATE_LOG"
+      err "${stop_list[*]} stay stopped. Re-run ./update.sh ${VERSION}: it continues this update."
+      err "Or go back instead:"
+      print_restore_steps "$restore"
+      exit 1
+    fi
     if [ "$update_mode" = "live" ]; then
       rm -f "$PLAN_FILE"
-      if version_line="$(db_version compose_staged)"; then
-        read -r n dirty <<< "$version_line"
-        if [ "$dirty" = "true" ] && ! mark_failed_migration_clean "$n" "$db_before"; then
-          die "The old version is still serving; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
-            "Send this output to support."
-        fi
-      fi
-      if [[ "${n:-}" =~ ^[0-9]+$ && "$db_before" =~ ^[0-9]+$ ]] && (( n > db_before )); then
-        warn_plain_up "$from"
-      fi
-      die "The old version is still serving; nothing was switched." \
-        "Re-run the same command, or send this output to support."
-    fi
-    if version_line="$(db_version compose_staged)"; then
-      read -r n dirty <<< "$version_line"
-      # A failed single-transaction file (the stop migration itself included) left nothing behind: the database
-      # is really at the version below it. Mark it clean, as in the live case.
-      marked=true
-      if [ "$dirty" = "true" ] && (( n <= stop_from )); then
-        if mark_failed_migration_clean "$n" "$db_before"; then
-          n=$(( n - 1 ))
-          dirty="false"
-        else
-          marked=false
-        fi
-      fi
-      # every migration below the stop migration is one the old version still works with, so a failure there
-      # (dirty or not) leaves a database it can run on: start it again. A database at the stop migration or
-      # past it, or one the old version can't run on, keeps the roles stopped: only the restore point (taken
-      # with them stopped, so it holds every write) or --rollback brings it back.
-      if (( n < stop_from )); then
-        compose_cur up -d --no-deps "${stop_list[@]}" || true
-        rm -f "$PLAN_FILE"
-        warn_plain_up "$from"
-        if [ "$marked" = false ]; then
-          die "The old version is serving again; nothing was switched. The database stays marked half-migrated (version ${n}, dirty)." \
-            "Send this output to support."
-        fi
-        die "The old version is serving again; nothing was switched." \
+      if [ "$MU_STATE" = "failed" ]; then
+        (( MU_AFTER <= db_before )) || warn_plain_up "$from"
+        die "The old version is still serving; nothing was switched." \
           "Re-run the same command, or send this output to support."
       fi
-      db_after="$n"
+      if [ "$MU_STATE" = "dirty" ]; then
+        die "The old version is still serving; nothing was switched. The database stays marked half-migrated (version ${MU_AFTER}, dirty)." \
+          "Send this output to support."
+      fi
+      die "The old version is still serving; nothing was switched. The state of the database is unknown (see above)." \
+        "Send this output to support."
     fi
+    # A failure below the stop migration that left nothing behind (migrate up marked a failed single-transaction
+    # file clean, the stop migration itself included) leaves a database the old version runs on: start it again.
+    # A database at the stop migration or past it, dirty, or unknown keeps the roles stopped: only the restore
+    # point (taken with them stopped, so it holds every write) or --rollback brings it back. A continued attempt
+    # is past the stop migration already: it never starts the old roles.
+    if [ "$continuing" = false ] && [ "$MU_STATE" = "failed" ] && (( MU_AFTER >= db_before && MU_AFTER < stop_from )); then
+      compose_cur up -d --no-deps "${stop_list[@]}" || true
+      rm -f "$PLAN_FILE"
+      warn_plain_up "$from"
+      die "The old version is serving again; nothing was switched." \
+        "Re-run the same command, or send this output to support."
+    fi
+    db_after="${MU_AFTER:--}"
     echo "time=$(utc_now) from=${from} to=${VERSION} mode=${update_mode} result=migrate-failed db_before=${db_before} db_after=${db_after} stop_from=${stop_from} stop_roles=${stop_roles_log} migrate_s=${migrate_s} restore=${restore}" >> "$UPDATE_LOG"
     err "The database is between two versions; ${stop_list[*]} stay stopped."
     print_restore_steps "$restore"
     exit 1
   fi
-  t1="$(date +%s)"
-  migrate_s=$(( t1 - t0 ))
-  if version_line="$(db_version compose_staged)"; then
-    read -r db_after _ <<< "$version_line"
-  fi
+  db_after="$MU_AFTER"
   say "Database updated in ${migrate_s} s."
+  for n in $MU_CLEANED; do
+    say "Migration ${n} failed earlier and left nothing; it ran again."
+  done
 
   finish_update
 }

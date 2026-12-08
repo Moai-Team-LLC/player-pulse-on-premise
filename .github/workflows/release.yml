@@ -50,7 +50,7 @@ jobs:
               failed=1
             fi
           done
-          # The number lives in release.env (MIGRATE_STOP_APP_NOTE) and in the CHANGELOG upgrade notes (the published release notes).
+          # The stop note lives in the backend manifest (migrate status) and in the CHANGELOG upgrade notes (the published release notes); release.env is checked too.
           for file in release.env CHANGELOG.md; do
             if grep -q '<measured>' "$file"; then
               echo "$file still holds the <measured> placeholder"
