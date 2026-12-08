@@ -5,6 +5,11 @@
 # If a first-time install fails partway through, don't re-run this script
 # plain — .env already exists and secrets shouldn't be regenerated.
 # Instead run: ./install.sh --resume
+#
+# Dead server: ./install.sh --existing-env=<saved .env> sets up a new server from the old one's saved .env.
+# With an external database the data stays there and this server connects to it. With the bundled database
+# the data was on the dead server's disk: pass the latest dump you kept with --restore-dump=<dump>, and
+# ./restore.sh puts it into the new database.
 set -euo pipefail
 umask 077
 
@@ -287,9 +292,15 @@ Pass all required flags plus --non-interactive --env-copied to run without quest
 
   --offline=<file>               Install from the offline bundle (player-pulse-<version>-offline.tar):
                                  its images are loaded instead of pulled
-  --existing-env=<path>          Dead server: set up this new server from the saved .env of an
-                                 install whose database is an external Postgres. No prompts,
-                                 and no secret is generated or changed
+  --existing-env=<path>          Dead server: set up this new server from the saved .env of the
+                                 old one. No prompts, and no secret is generated or changed.
+                                 External Postgres: the data stays there. Bundled database:
+                                 add --restore-dump
+  --restore-dump=<file>          Dead server on the bundled database, with --existing-env (or
+                                 --resume of such an install): the latest dump you kept (a
+                                 backups/pre-update-*.dump or a nightly dump), restored by
+                                 ./restore.sh. A failed restore is retried with
+                                 ./restore.sh --dump <file>, not --resume
   --secrets-file=<path>          Read the secret values from this file (mode 0600, KEY=value lines)
                                  instead of their flags, which every user on the server can see
                                  in the process list. Keys: LICENSE_KEY, MAILGUN_API_KEY,
@@ -356,6 +367,7 @@ ALERT_SMTP_PASSWORD=""
 ALERT_SMTP_FROM=""
 OFFLINE_FILE=""
 EXISTING_ENV=""
+RESTORE_DUMP=""
 SECRETS_FILE=""
 ENV_COPIED=false
 NON_INTERACTIVE=false
@@ -413,6 +425,7 @@ for arg in "$@"; do
     --alert-smtp-password=*) ALERT_SMTP_PASSWORD="${arg#*=}" ;;
     --offline=*) OFFLINE_FILE="${arg#*=}" ;;
     --existing-env=*) EXISTING_ENV="${arg#*=}" ;;
+    --restore-dump=*) RESTORE_DUMP="${arg#*=}" ;;
     --secrets-file=*) SECRETS_FILE="${arg#*=}" ;;
     --env-copied) ENV_COPIED=true ;;
     --non-interactive) NON_INTERACTIVE=true ;;
@@ -487,6 +500,23 @@ if [ "$MODE" = dead-server ]; then
 elif [ "$MODE" = resume ] && [ "$(cat "$INSTALL_MODE_FILE" 2>/dev/null || true)" = dead-server ]; then
   DEAD_SERVER=true
 fi
+# --restore-dump: checked here, before anything changes; made absolute, as this script has cd'd to its directory.
+if [ -n "$RESTORE_DUMP" ]; then
+  if [ "$DEAD_SERVER" != true ]; then
+    echo "--restore-dump works only with --existing-env. Nothing was changed." >&2
+    exit 1
+  fi
+  RESTORE_DUMP="${RESTORE_DUMP/#\~/$HOME}"
+  [[ "$RESTORE_DUMP" == /* ]] || RESTORE_DUMP="${CALLER_DIR}/${RESTORE_DUMP}"
+  if [[ "$RESTORE_DUMP" == *.partial ]]; then
+    echo "${RESTORE_DUMP} is an unfinished dump (.partial): use a finished one. Nothing was changed." >&2
+    exit 1
+  fi
+  if [ ! -f "$RESTORE_DUMP" ] || [ ! -r "$RESTORE_DUMP" ]; then
+    echo "--restore-dump: ${RESTORE_DUMP} isn't a readable file. Nothing was changed." >&2
+    exit 1
+  fi
+fi
 if [ -n "$MONITORING" ] && [[ ! "$MONITORING" =~ ^(yes|no)$ ]]; then
   echo "--monitoring must be yes or no, got '${MONITORING}'. Nothing was changed." >&2
   exit 1
@@ -535,12 +565,6 @@ if [ "$MODE" = dead-server ]; then
     echo "${EXISTING_ENV} isn't a readable file. Nothing was changed." >&2
     exit 1
   fi
-  if [ -z "$(env_value DB_HOST "$EXISTING_ENV")" ]; then
-    echo "${EXISTING_ENV} has no DB_HOST: that install used the bundled database. Nothing was changed." >&2
-    echo "A bundled database lives on the dead server's disk; restore it from a dump first —" >&2
-    echo "available with the restore command (coming)." >&2
-    exit 1
-  fi
   # Keys every 1.8 .env has. A file saved before 1.8 lacks them: its server never ran 1.8.
   missing_keys=()
   for key in DB_MONITOR_PASSWORD INTEGRATIONS_DOMAIN GRAFANA_ADMIN_PASSWORD; do
@@ -556,6 +580,40 @@ if [ "$MODE" = dead-server ]; then
     exit 1
   fi
   unset missing_keys key
+fi
+
+# A dead server on the bundled database: the data was on the old server's disk, so it comes from a dump, through
+# ./restore.sh (step 11). The dump's path isn't stored: a --resume passes it again.
+DEAD_SERVER_BUNDLED=false
+if [ "$DEAD_SERVER" = true ]; then
+  if [ "$MODE" = resume ]; then
+    saved_env="$ENV_FILE"
+    rerun_cmd="./install.sh --resume --restore-dump=<dump>"
+  else
+    saved_env="$EXISTING_ENV"
+    rerun_cmd="./install.sh --existing-env=${EXISTING_ENV} --restore-dump=<dump>"
+  fi
+  saved_db_host="$(env_value DB_HOST "$saved_env")"
+  if [ -z "$saved_db_host" ]; then
+    # .bundle_version is written just before restore.sh runs (step 11), and nothing after a finished restore stops
+    # the install. So here restore.sh failed: it may have dropped the database, and a resume would fail at the roles
+    # (step 8) or the doctor (8b) before reaching it again. restore.sh alone finishes the install.
+    if [ "$MODE" = resume ] && [ -f .bundle_version ]; then
+      echo "This install already reached the restore (./restore.sh); --resume can't repeat it. Nothing was changed." >&2
+      echo "Fix the cause of the restore failure, then run: ./restore.sh --dump ${RESTORE_DUMP:-<dump>}" >&2
+      exit 1
+    fi
+    if [ -z "$RESTORE_DUMP" ]; then
+      echo "${saved_env} has no DB_HOST: that install used the bundled database. Pass the latest dump you kept:" >&2
+      echo "  ${rerun_cmd} (docs/backups.md, Dead server). Nothing was changed." >&2
+      exit 1
+    fi
+    DEAD_SERVER_BUNDLED=true
+  elif [ -n "$RESTORE_DUMP" ]; then
+    echo "--restore-dump is for a bundled database; this .env uses DB_HOST=${saved_db_host}, whose data stays where it is. Nothing was changed." >&2
+    exit 1
+  fi
+  unset saved_env rerun_cmd saved_db_host
 fi
 
 start_install_log
@@ -1337,7 +1395,8 @@ fi
 # records no PITR time. So it only installs the version the old server ran. A pending migration that needs the
 # app stopped (stop_from in migrate status) means a newer version: that one is installed through ./update.sh,
 # which asks for the restore point and stops the app.
-if [ "$DEAD_SERVER" = true ]; then
+# A bundled dead server skips this: its new database stays empty until restore.sh (step 11).
+if [ "$DEAD_SERVER" = true ] && [ "$DEAD_SERVER_BUNDLED" != true ]; then
   echo "Reading the database version..."
   # migrate status --json: one compact JSON line on stdout, read by sed; stderr (JSON logs) kept for the failure
   # text and install.log, never parsed.
@@ -1409,14 +1468,15 @@ fi
 
 # ── 8b. Settings and services, before the schema is touched ───────────────────
 # NET is left out: no app answers yet. On a new database doctor warns (exit 3) about the empty schema and the key
-# check values; on a dead server a warning is about real data, so it asks.
+# check values; on a dead server a warning is about real data, so it asks. A bundled dead server's database is
+# still the new, empty one here (the dump comes in step 11): as a new install.
 echo "Checking the settings and services (player-pulse doctor)..."
 DOCTOR_RC=0
 run_doctor CFG,DB,MIG,KV,S3,TIME,LIC,KEY || DOCTOR_RC=$?
 tool_rc_or_stop "$DOCTOR_RC" "player-pulse doctor" \
   "Nothing was started. ${ENV_FILE} and the database roles are kept. Fix the problem, then: ./install.sh --resume"
 if [ "$DOCTOR_RC" -eq 3 ]; then
-  if [ "$DEAD_SERVER" != true ]; then
+  if [ "$DEAD_SERVER" != true ] || [ "$DEAD_SERVER_BUNDLED" = true ]; then
     echo "Warnings on a new database are expected: the schema is empty and the key check value is written on the first start."
   elif [ "$NON_INTERACTIVE" != true ]; then
     read -r -p "Continue? [Y/n]: " answer || answer=n
@@ -1429,19 +1489,22 @@ if [ "$DOCTOR_RC" -eq 3 ]; then
 fi
 
 # ── 9. Migrations, as their own step ──────────────────────────────────────────
-# migrate up, then the super admin bootstrap (only while there is no super admin).
-echo "Updating the database schema..."
-MIGRATE_LOG="$(mktemp)"
-if ! docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate < /dev/null > "$MIGRATE_LOG" 2>&1; then
-  echo "The database migrations failed. Their last lines:" >&2
-  tail -n 30 "$MIGRATE_LOG" >&2
-  echo "No app service was started. ${ENV_FILE} and the database are kept." >&2
-  echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
-  exit 1
+# migrate up, then the super admin bootstrap (only while there is no super admin). A bundled dead server skips it:
+# on the still empty database it would bootstrap a new super admin; restore.sh migrates the restored one if behind.
+if [ "$DEAD_SERVER_BUNDLED" != true ]; then
+  echo "Updating the database schema..."
+  MIGRATE_LOG="$(mktemp)"
+  if ! docker compose -f "$COMPOSE_FILE" run --rm -T --no-deps migrate < /dev/null > "$MIGRATE_LOG" 2>&1; then
+    echo "The database migrations failed. Their last lines:" >&2
+    tail -n 30 "$MIGRATE_LOG" >&2
+    echo "No app service was started. ${ENV_FILE} and the database are kept." >&2
+    echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
+    exit 1
+  fi
+  rm -f "$MIGRATE_LOG"
+  MIGRATE_LOG=""
+  echo "Database schema up to date."
 fi
-rm -f "$MIGRATE_LOG"
-MIGRATE_LOG=""
-echo "Database schema up to date."
 
 # ── 10. TRUSTED_PROXIES ───────────────────────────────────────────────────────
 GATEWAY="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose -f "$COMPOSE_FILE" ps -q frontend)" 2>/dev/null || true)"
@@ -1461,24 +1524,40 @@ elif [ "$DEAD_SERVER" = true ] && [ -n "$GATEWAY" ] && [ "$TRUSTED_PROXIES_VALUE
 fi
 
 # ── 11. Start ─────────────────────────────────────────────────────────────────
-echo "Starting services and waiting until they're healthy (up to 5 minutes)..."
-if ! docker compose -f "$COMPOSE_FILE" up -d --wait --wait-timeout 300; then
-  echo >&2
-  echo "The services didn't all start healthy (waited up to 5 minutes). Not healthy:" >&2
-  report_stuck_services
-  echo "The database and ${ENV_FILE} are kept; nothing was deleted." >&2
-  echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
-  exit 1
+RESTORED_AT=""
+if [ "$DEAD_SERVER_BUNDLED" = true ]; then
+  # restore.sh stops, restores the dump, applies the roles again, migrates if behind, runs the restore checks,
+  # starts and runs verify. .bundle_version first, so an install finished by hand with ./restore.sh (below) has it.
+  echo "$BUNDLE_VERSION" > .bundle_version || true
+  echo "Restoring the database from ${RESTORE_DUMP} (./restore.sh)..."
+  if ! PP_INSTALL_DIR="$SCRIPT_DIR" ./restore.sh --dump "$RESTORE_DUMP" --yes --non-interactive < /dev/null; then
+    echo >&2
+    echo "Restoring the dump failed (above). The files and .env of this install are in place." >&2
+    echo "Fix the cause, then run: ./restore.sh --dump ${RESTORE_DUMP}" >&2
+    exit 1
+  fi
+  # The restore point restore.sh recorded: the dump's time.
+  RESTORED_AT="$(sed -nE 's/.* action=restore .*restore_point=([^ ]*) .*result=ok$/\1/p' .update_log 2>/dev/null | tail -n1 || true)"
+else
+  echo "Starting services and waiting until they're healthy (up to 5 minutes)..."
+  if ! docker compose -f "$COMPOSE_FILE" up -d --wait --wait-timeout 300; then
+    echo >&2
+    echo "The services didn't all start healthy (waited up to 5 minutes). Not healthy:" >&2
+    report_stuck_services
+    echo "The database and ${ENV_FILE} are kept; nothing was deleted." >&2
+    echo "Once fixed, retry without regenerating secrets: ./install.sh --resume" >&2
+    exit 1
+  fi
+
+  echo "All services are healthy."
+
+  # ── 11b. Every role runs this version, then every check ─────────────────────
+  echo "Checking that every role runs ${BUNDLE_VERSION} (player-pulse verify)..."
+  VERIFY_RC=0
+  run_tool verify --roles "$(app_roles_csv)" || VERIFY_RC=$?
+  tool_rc_or_stop "$VERIFY_RC" "player-pulse verify" \
+    "The services started but not every role reports this version. The database and ${ENV_FILE} are kept; nothing was deleted. Once fixed, retry without regenerating secrets: ./install.sh --resume"
 fi
-
-echo "All services are healthy."
-
-# ── 11b. Every role runs this version, then every check ───────────────────────
-echo "Checking that every role runs ${BUNDLE_VERSION} (player-pulse verify)..."
-VERIFY_RC=0
-run_tool verify --roles "$(app_roles_csv)" || VERIFY_RC=$?
-tool_rc_or_stop "$VERIFY_RC" "player-pulse verify" \
-  "The services started but not every role reports this version. The database and ${ENV_FILE} are kept; nothing was deleted. Once fixed, retry without regenerating secrets: ./install.sh --resume"
 
 # A problem here doesn't stop the install: the CRM runs, and the admin must still see the summary and the admin
 # password note. The script exits 1 at the very end.
@@ -1583,7 +1662,16 @@ echo "########################################################################"
 echo "# Installation complete (bundle ${BUNDLE_VERSION})"
 echo "########################################################################"
 echo
-if [ "$DEAD_SERVER" = true ]; then
+if [ "$DEAD_SERVER_BUNDLED" = true ]; then
+  echo "Restored from $(basename "$RESTORE_DUMP") (data up to ${RESTORED_AT:-the time the dump was taken})."
+  echo "After the restore:"
+  echo "  - Re-apply the player erasures made after that time by hand (PP-RST-001, docs/checks.md#pp-rst-001)."
+  echo "  - Ask the owners of the WhatsApp numbers listed above to link them again if they show"
+  echo "    \"connection problem\" or \"logged out\"."
+  echo "Point DNS or your reverse proxy at this server."
+  echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
+  echo
+elif [ "$DEAD_SERVER" = true ]; then
   echo "This install runs bundle ${BUNDLE_VERSION}; it must be the version the old server ran. For a newer one, run ./update.sh <version> now."
   echo "The database and files are the existing ones. Point DNS or your reverse proxy at this server."
   echo "Took $(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s."
