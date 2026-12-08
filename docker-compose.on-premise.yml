@@ -14,7 +14,7 @@ x-certs-mount: &certs-mount ./certs:/app/certs:ro
 x-certs: &certs
   - *certs-mount
 
-# every app role and migrate: read-only root filesystem, no capabilities, no privilege gain. The image runs as
+# every app role, migrate and tools: read-only root filesystem, no capabilities, no privilege gain. The image runs as
 # 10001:10001 and writes only to /tmp (a tmpfs or a disk volume, set per service).
 x-app-hardening: &app-hardening
   read_only: true
@@ -144,6 +144,23 @@ x-env-adapters: &env-adapters
   ALLOW_PRIVATE_WEBHOOK_URLS: ${ALLOW_PRIVATE_WEBHOOK_URLS:-true}
   DIALER_CAMPAIGN_MAX_MEMBERS: ${DIALER_CAMPAIGN_MAX_MEMBERS:-}
 
+# background jobs (River) in worker; empty = the app's default (.env.example, "Background jobs")
+x-env-river-worker: &env-river-worker
+  RIVER_INTERACTIVE_WORKERS: ${RIVER_INTERACTIVE_WORKERS:-}
+  RIVER_GRANT_WORKERS: ${RIVER_GRANT_WORKERS:-}
+  RIVER_BULK_WORKERS: ${RIVER_BULK_WORKERS:-}
+  RIVER_MAINTENANCE_WORKERS: ${RIVER_MAINTENANCE_WORKERS:-}
+  RIVER_SWEEP_WORKERS: ${RIVER_SWEEP_WORKERS:-}
+  RIVER_POLL_ONLY: ${RIVER_POLL_ONLY:-}
+  RIVER_COMPLETED_RETENTION: ${RIVER_COMPLETED_RETENTION:-}
+  RIVER_FAILED_RETENTION: ${RIVER_FAILED_RETENTION:-}
+
+# background jobs (River) in whatsapp: its two queues
+x-env-river-whatsapp: &env-river-whatsapp
+  RIVER_WHATSAPP_CONTROL_WORKERS: ${RIVER_WHATSAPP_CONTROL_WORKERS:-}
+  RIVER_WHATSAPP_MESSAGE_WORKERS: ${RIVER_WHATSAPP_MESSAGE_WORKERS:-}
+  RIVER_POLL_ONLY: ${RIVER_POLL_ONLY:-}
+
 services:
   # schema changes: never started by `up` (profile migrate); the scripts run
   # docker compose run --rm --no-deps migrate
@@ -166,6 +183,39 @@ services:
       postgres:
         condition: service_healthy
         required: false
+    networks:
+      - data
+      - internal
+
+  # one-off subcommands (doctor, verify, restore, sample-data): never started by `up` (profile tools); the scripts
+  # run docker compose run --rm --no-deps -T tools ./player-pulse <subcommand>. Every app role's settings except
+  # whatsapp's: no WhatsApp key here, the whatsapp service checks its own (doctor --only CFG --roles whatsapp).
+  tools:
+    <<: *app-hardening
+    image: ${REGISTRY:-ghcr.io/moai-team-llc}/player-pulse-backend-on-premise:1.8.0
+    command: ["./player-pulse", "doctor"]
+    profiles: ["tools"]
+    restart: "no"
+    mem_limit: ${TOOLS_MEM_LIMIT:-256m}
+    tmpfs: ["/tmp:size=64m"]
+    volumes: *certs
+    environment:
+      <<: [*env-core, *env-http, *env-s3, *env-mail, *env-import, *env-adapters, *env-river-worker]
+      # api-only keys, so doctor checks the api's settings too
+      LOGIN_VERIFICATION_ENABLED: ${LOGIN_VERIFICATION_ENABLED:-true}
+      BASE_DOMAIN: ${BASE_DOMAIN}
+      SUPER_ADMIN_DOMAIN: ${SUPER_ADMIN_DOMAIN}
+      INTEGRATIONS_DOMAIN: ${INTEGRATIONS_DOMAIN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS}
+      CORS_HEADERS: ${CORS_HEADERS:-Origin,Content-Type,Accept,Authorization}
+      CORS_METHODS: ${CORS_METHODS:-GET,POST,PUT,PATCH,DELETE,OPTIONS}
+      SIGNING_KEY: ${SIGNING_KEY}
+      MAIL_SIGNING_KEY: ${MAIL_SIGNING_KEY}
+      ACCESS_TOKEN_EXPIRATION_DURATION: ${ACCESS_TOKEN_EXPIRATION_DURATION:-}
+      REFRESH_TOKEN_EXPIRATION_DURATION: ${REFRESH_TOKEN_EXPIRATION_DURATION:-}
+      SESSION_REFRESH_TOKEN_EXPIRATION_DURATION: ${SESSION_REFRESH_TOKEN_EXPIRATION_DURATION:-}
+      SESSION_MAX_LIFETIME: ${SESSION_MAX_LIFETIME:-}
+      MAIL_RESET_EXPIRATION_DURATION: ${MAIL_RESET_EXPIRATION_DURATION:-}
     networks:
       - data
       - internal
@@ -259,8 +309,7 @@ services:
     mem_limit: ${WORKER_MEM_LIMIT:-512m}
     tmpfs: ["/tmp:size=64m"]
     environment:
-      <<: [*env-core, *env-s3, *env-mail, *env-adapters]
-      OUTBOX_RETENTION: ${OUTBOX_RETENTION:-}
+      <<: [*env-core, *env-s3, *env-mail, *env-adapters, *env-river-worker]
     volumes: *certs
     depends_on: *depends-data
     healthcheck: *app-healthcheck
@@ -295,7 +344,7 @@ services:
     restart: unless-stopped
     mem_limit: ${WHATSAPP_MEM_LIMIT:-1g}
     environment:
-      <<: [*env-core, *env-s3]
+      <<: [*env-core, *env-s3, *env-river-whatsapp]
       WHATSAPP_PGX_DATABASE: postgresql://pp_whatsapp:${DB_WHATSAPP_PASSWORD}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DB_NAME}?search_path=whatsapp&sslmode=${DB_SSLMODE:-disable}&sslrootcert=${DB_CA_CERT:-}
       WHATSAPP_DB_MAX_CONNS: ${WHATSAPP_DB_MAX_CONNS:-}
       WHATSAPP_DEVICE_NAME: ${WHATSAPP_DEVICE_NAME:-}

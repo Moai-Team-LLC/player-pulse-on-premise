@@ -58,15 +58,18 @@ jobs:
             # the only services with a writable root filesystem, on purpose (docs/setup-guide.md, section 7):
             # nginx in the frontends and the data stores and Grafana write to their own paths. Every other service is read_only.
             | ["frontend", "superadmin", "postgres", "valkey", "victoriametrics", "victorialogs", "grafana"] as $writable
+            # tools (doctor, verify, restore) holds every app role's secrets except whatsapp's database password
+            | ($app_roles + ["tools"]) as $app_and_tools
             | {"DB_PASSWORD": ["postgres"], "DB_OWNER_PASSWORD": ["migrate"], "DB_WHATSAPP_PASSWORD": ["whatsapp"],
                "DB_MONITOR_PASSWORD": ["postgres_exporter"], "GRAFANA_ADMIN_PASSWORD": ["grafana"],
-               "ALERT_SMTP_PASSWORD": ["grafana"], "SMTP_PASSWORD": ["api", "worker", "grafana"],
-               "BOOTSTRAP_SUPER_ADMIN_PASSWORD": ["migrate"], "SIGNING_KEY": ["api"], "MAIL_SIGNING_KEY": ["api"],
-               "DB_ADMIN_USER": [], "PGPASSWORD": [],
-               "PII_MASTER_KEY": $app_roles, "ADAPTER_CREDENTIALS_MASTER_KEY": $app_roles, "LICENSE_KEY": $app_roles,
-               "DB_APP_PASSWORD": $app_roles, "REDIS_PASSWORD": ($app_roles + ["valkey"]),
-               "S3_SECRET_KEY": ["api", "webhooks", "worker", "import", "whatsapp"],
-               "MAILGUN_API_KEY": ["api", "worker"]} as $owners
+               "ALERT_SMTP_PASSWORD": ["grafana"], "SMTP_PASSWORD": ["api", "worker", "tools", "grafana"],
+               "BOOTSTRAP_SUPER_ADMIN_PASSWORD": ["migrate"], "SIGNING_KEY": ["api", "tools"],
+               "MAIL_SIGNING_KEY": ["api", "tools"], "DB_ADMIN_USER": [], "PGPASSWORD": [],
+               "PII_MASTER_KEY": $app_and_tools, "ADAPTER_CREDENTIALS_MASTER_KEY": $app_and_tools,
+               "LICENSE_KEY": $app_and_tools, "DB_APP_PASSWORD": $app_and_tools,
+               "REDIS_PASSWORD": ($app_and_tools + ["valkey"]),
+               "S3_SECRET_KEY": ["api", "webhooks", "worker", "import", "whatsapp", "tools"],
+               "MAILGUN_API_KEY": ["api", "worker", "tools"]} as $owners
             | (.services | keys) as $services
             | ($app_roles[] | select(among($services) | not) | "\(.): app role missing from the compose file"),
               (.services | to_entries[] | .key as $s | .value as $v | ($v | tostring) as $text
@@ -85,12 +88,12 @@ jobs:
                   (if $text | test("GOMEMLIMIT") then "\($s): sets GOMEMLIMIT, the app derives it from mem_limit" else empty end),
                   (if $v.mem_limit == null then "\($s): no mem_limit" else empty end),
                   (if ($s | among($writable) | not) and $v.read_only != true then "\($s): read_only must be true (only \($writable | join(", ")) may be writable)" else empty end),
-                  (if $s | among($app_roles + ["migrate"]) then
+                  (if $s | among($app_roles + ["migrate", "tools"]) then
                     (if "ALL" | among($v.cap_drop | list) | not then "\($s): cap_drop must include ALL" else empty end),
                     (if "no-new-privileges:true" | among($v.security_opt | list) | not then "\($s): security_opt must include no-new-privileges:true" else empty end),
                     (if ($v.stop_grace_period | tostring) != "30s" then "\($s): stop_grace_period must be 30s" else empty end)
                   else empty end),
-                  (if $s | among(["connector", "webhooks", "worker", "migrate"]) then
+                  (if $s | among(["connector", "webhooks", "worker", "migrate", "tools"]) then
                     (if "/tmp:size=64m" | among($v.tmpfs | list) | not then "\($s): needs tmpfs /tmp:size=64m" else empty end)
                   else empty end),
                   (if $s | among(["api", "import", "whatsapp"]) then
@@ -106,7 +109,7 @@ jobs:
                 ][])
           JQ
           violations="$(jq -r "$rules" "$compose_json")"
-          # Self-test: the same rules on a copy broken in six ways must report every one, so a rule that silently
+          # Self-test: the same rules on a copy broken in seven ways must report every one, so a rule that silently
           # stopped matching (a renamed key, a jq typo) fails here instead of passing every compose file.
           broken_json="$(mktemp)"
           jq '
@@ -116,6 +119,7 @@ jobs:
             | del(.services.postgres_exporter.mem_limit)
             | .services.postgres.networks.internal = null
             | .services.valkey.env_file = ["secrets.env"]
+            | .services.tools.environment.DB_OWNER_PASSWORD = "${DB_OWNER_PASSWORD}"
           ' "$compose_json" > "$broken_json"
           broken="$(jq -r "$rules" "$broken_json")"
           rm -f "$compose_json" "$broken_json"
@@ -126,7 +130,8 @@ jobs:
             "grafana: no mem_limit" \
             "postgres_exporter: no mem_limit" \
             "postgres: on network internal, only data is allowed" \
-            "valkey: env_file is not allowed"; do
+            "valkey: env_file is not allowed" \
+            "tools: uses DB_OWNER_PASSWORD, only migrate may"; do
             if ! grep -qF -- "$expected" <<<"$broken"; then
               echo "self-test: the rules did not report '$expected' on the broken copy"
               selftest_failed=1
