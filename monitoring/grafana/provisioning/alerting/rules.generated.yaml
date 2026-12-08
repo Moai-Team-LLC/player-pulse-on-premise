@@ -964,7 +964,7 @@
           },
           "annotations": {
             "summary": "The {{ $labels.key }} key does not match the data in the database",
-            "what_to_do": "Stop the CRM now: the running processes see a database or key that doesn't match. Run the doctor (PP-KEY-001): `docker compose -f docker-compose.on-premise.yml run --rm --no-deps -T tools ./player-pulse doctor --only KEY` (docs/monitoring.md#keys)."
+            "what_to_do": "Stop the CRM now: the running processes see a database or key that doesn't match. Stop the app roles only, so the database and Valkey keep running: `docker compose -f docker-compose.on-premise.yml stop api connector webhooks worker import whatsapp`. Then run the doctor (PP-KEY-001): `docker compose -f docker-compose.on-premise.yml run --rm --no-deps -T tools ./player-pulse doctor --only KEY` (docs/monitoring.md#keys)."
           },
           "isPaused": false
         },
@@ -2588,7 +2588,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.role }} uses more than 90% of its database connections",
-            "what_to_do": "Open the dashboard App: Platform for slow queries; raise the role's DB_MAX_CONNS in .env only if the database has room (docs/monitoring.md#platform-services)."
+            "what_to_do": "Open the dashboard App: Platform and look for slow queries first. DB_MAX_CONNS in .env sets the pool size of every role at once (there is no per-role key): raise it only if the database's connection limit covers all six roles times the new value. For the bundled database raise PG_MAX_CONNECTIONS first; for a managed one check your provider's limit (docs/monitoring.md#platform-services)."
           },
           "isPaused": false
         },
