@@ -178,8 +178,11 @@ it changes anything (`--yes` skips the question). Then it:
 
 Everything entered after the dump was taken is lost. The CRM is stopped from
 step 1 to step 6: minutes for a database of a few GB, longer for a big one.
-A dump newer than the installed version is refused: install the version the
-data came from.
+Use a dump of the installed version or an older one. `restore.sh` checks
+the dump's version only after step 2: a dump newer than the installed
+version (or one taken during a failed migration) has already replaced the
+database when it stops, and it leaves the CRM stopped. Install the version
+the data came from, then run `./restore.sh --dump <file>` again.
 
 After `restore.sh`, `update.sh --rollback` is refused: the previous version
 isn't the one the restored data belongs to. Update again instead.
@@ -298,8 +301,10 @@ server from the latest dump and the saved `.env`. The target is 30 minutes.
 1. Download the latest nightly dump from `backups/db/` in your bucket (see
    "Get a dump back" above), or take the newest pre-update dump you kept.
 2. Prepare the new server as in sections 2 and 3 of the
-   [setup guide](setup-guide.md), with the version the old server ran (or a
-   newer one: `restore.sh` brings an older dump up to it). Copy the saved
+   [setup guide](setup-guide.md), with the **same version** the old server
+   ran. To move to a newer version, finish these steps first, then run
+   `./update.sh <version>`: the update adds the `.env` keys a newer release
+   needs and runs its one-time steps, and the installer doesn't. Copy the saved
    `.env` and the dump to it, for example to `/root/saved.env` and
    `/root/pp-20270115T030000Z-1.8.0.dump`, readable only by you.
 3. Run the installer with both:
@@ -480,8 +485,9 @@ A backup you've never restored is a hope. Twice a year, restore into an
       Postgres), or the latest nightly dump or a pre-update dump (bundled
       database).
 - [ ] A **copy** of your saved `.env` for the rehearsal, never the original.
-      In the copy only, point `DB_HOST` and `DB_PORT` (and `DB_CA_CERT`) at
-      the restored database, give the `S3_*` settings a copy of the bucket
+      In the copy only: for an external Postgres, point `DB_HOST` and
+      `DB_PORT` (and `DB_CA_CERT`) at the restored database; for the bundled
+      database, keep `DB_HOST` empty. In both, give the `S3_*` settings a copy of the bucket
       with its own key (the install's checks write and delete a test object,
       so a read-only key stops them), and set `BACKUP_NIGHTLY=false`. The
       saved `.env`
@@ -494,7 +500,8 @@ A backup you've never restored is a hope. Twice a year, restore into an
       `./install.sh --existing-env=<the copy>` for an external database, or
       `./install.sh --existing-env=<the copy> --restore-dump=<the dump>` for
       the bundled database (it runs `restore.sh`).
-- [ ] `restore.sh` ended with every service reporting in, and the doctor
+- [ ] The installer (and `restore.sh`, bundled database) ended with every
+      service reporting in, and the doctor
       shows no problem ([Check codes](checks.md)).
 - [ ] Log in, open a few players: names and phone numbers show, so the keys
       in the saved `.env` match the data.

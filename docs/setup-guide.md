@@ -269,8 +269,9 @@ allows `PG_MAX_CONNECTIONS` connections (150 by default).
 calls, bonus grants, campaigns and periodic jobs. `whatsapp` runs the
 WhatsApp queues. The defaults fit size S and M; change them only when the
 dashboard **App: Jobs and queues** shows jobs waiting while the database has
-room ([Monitoring](monitoring.md#background-jobs)). The keys are commented
-out in `.env`, with their defaults:
+room ([Monitoring](monitoring.md#background-jobs)). The keys are listed,
+commented out with their defaults, in `.env.example`; `.env` doesn't have
+them until you add them:
 
 | Key                              | Default | What it sets                                                           |
 | -------------------------------- | ------: | ---------------------------------------------------------------------- |
@@ -283,17 +284,22 @@ out in `.env`, with their defaults:
 | `RIVER_WHATSAPP_MESSAGE_WORKERS` |      32 | WhatsApp messages at once (`whatsapp`)                                 |
 | `RIVER_COMPLETED_RETENTION`      |    336h | how long finished jobs are kept (14 days)                              |
 | `RIVER_FAILED_RETENTION`         |   2160h | how long failed or cancelled jobs are kept (90 days)                   |
-| `RIVER_POLL_ONLY`                |   false | `true` only behind PgBouncer in transaction mode (below)               |
+| `RIVER_POLL_ONLY`                |   false | leave `false` (below)                                                  |
 
-More jobs at once need more database connections: raise `DB_MAX_CONNS` only
-within the connection budget above. To apply a change, uncomment the line,
-set the value, and run `docker compose -f docker-compose.on-premise.yml up -d`.
+To change one, add `KEY=value` to `.env` and run
+`docker compose -f docker-compose.on-premise.yml up -d`.
 
-`RIVER_POLL_ONLY=true` is for a database reached through PgBouncer in
-transaction mode, which doesn't pass the notifications that start a job at
-once: jobs then start by polling, about a second later. The CRM's own
-connections still need a direct or session-mode connection (see "Database
-connections" in the support matrix above).
+More jobs at once need more database connections, and `worker` and
+`whatsapp` already have their own pools (table above). `DB_MAX_CONNS` is
+not a way to give one service more: it sets the pool of **every** app
+service at once, so 6 × its value plus `WHATSAPP_DB_MAX_CONNS` must stay
+below the database's limit. On the bundled database, raise
+`PG_MAX_CONNECTIONS` first.
+
+Leave `RIVER_POLL_ONLY` at `false`. On a supported connection (direct or
+session mode, see "Database connections" in the support matrix above) the
+database tells `worker` and `whatsapp` about a new job at once. With `true`
+they find new jobs by polling instead, about a second later.
 
 **Provider send limits are not in `.env`.** Each integration has its own
 rate limit per second, set in the CRM on the integration's settings

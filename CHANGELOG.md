@@ -54,7 +54,7 @@ release notes. Versions up to 1.7.0 predate this file: see the
 - Nightly backup of the bundled database, on by default: the services `backup` (a `pg_dump` at `BACKUP_TIME_UTC`,
   03:00 UTC by default) and `backup_upload` (into your S3 bucket under `backups/db/`, 14 days kept). Turn it off with
   `BACKUP_NIGHTLY=false`; absent with an external Postgres (`docs/backups.md`)
-- Background job settings in `.env`, commented out with their defaults: `RIVER_*_WORKERS` per queue,
+- Background job settings, listed commented out with their defaults in `.env.example`: `RIVER_*_WORKERS` per queue,
   `RIVER_POLL_ONLY`, `RIVER_COMPLETED_RETENTION`, `RIVER_FAILED_RETENTION` (setup guide, section 2); and
   `DB_SLOW_QUERY_THRESHOLD` (500 ms)
 - Monitoring: alert rules for the CRM's own work (requests and the Connector, background jobs, providers and
