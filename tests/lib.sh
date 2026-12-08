@@ -114,6 +114,27 @@ log_field() {
   sed -nE "s/.* $2=([^ ]*).*/\1/p" <<<" $1"
 }
 
+# The keys of an .update_log line $1, in order, space-separated (its shape, without the values).
+log_keys() {
+  tr ' ' '\n' <<<"$1" | sed -nE 's/^([a-z_]+)=.*/\1/p' | paste -sd' ' -
+}
+
+# assert_before <log> <first> <second>: the first line matching <first> (grep basic regex) comes before the first
+# line matching <second> in <log>; both must be there.
+assert_before() {
+  local log="$1" a b
+  a="$(grep -n -m1 -e "$2" "$log" | cut -d: -f1 || true)"
+  b="$(grep -n -m1 -e "$3" "$log" | cut -d: -f1 || true)"
+  [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] \
+    || fail "in ${log}, '$2' (line ${a:-missing}) doesn't come before '$3' (line ${b:-missing})" "$log"
+  say "ok  '$2' comes before '$3'"
+}
+
+# The lines of <log> from the first match of <start> to the next match of <end> (sed address regexes).
+log_section() {
+  sed -n "/$2/,/$3/p" "$1"
+}
+
 need_tools() {
   local t missing=()
   for t in "$@"; do
@@ -215,6 +236,20 @@ pp_compose() {
   local dir="$1"
   shift
   (cd "$dir" && docker compose -f docker-compose.on-premise.yml "$@")
+}
+
+# tools_run <dir> <args...>: ./player-pulse <args> in the tools service of install <dir>, as the scripts run it.
+tools_run() {
+  local dir="$1"
+  shift
+  pp_compose "$dir" run --rm --no-deps -T tools ./player-pulse "$@" </dev/null
+}
+
+# migrate_status_field <dir> <field>: a field of `player-pulse migrate status --json` (the migrate service, as
+# update.sh reads it) of install <dir>.
+migrate_status_field() {
+  pp_compose "$1" run --rm --no-deps -T migrate ./player-pulse migrate status --json </dev/null 2>/dev/null \
+    | grep -E '^\{' | tail -n1 | jq -r --arg f "$2" '.[$f] | tostring'
 }
 
 # The container id of service $2 in project $1 (running or not), or nothing.
@@ -736,52 +771,109 @@ legacy_prepare() {
   fi
 }
 
-# legacy_upgrade <variant> <bundle label> [update.sh flags...]: legacy_prepare, then 1.8's update.sh
-# <TEST_VERSION> --offline <bundle> --yes --env-copied (plus the extra flags). While the update runs, the
-# migrate step is watched (its `migrate up` container):
-#   MIGRATE_SEEN=true|false, RUNNING_DURING (services running then), API_DURING (GET /api/v1/tenants status).
-# Sets UPD_RC (update.sh's exit code) and UPD_LOG, besides what legacy_prepare sets.
-legacy_upgrade() {
-  local variant="$1" label="$2" bundle pid cmd id
+# run_update_watched <dir> <log> <update.sh args...>: ./update.sh <args> --non-interactive in <dir> (project $P),
+# output in <log>, with its two migrate steps watched while it runs. A stopped update first runs the files below
+# its first stop migration while the old version serves (the live part: "Running the database migrations below N
+# while … keeps serving", `migrate up --to N-1 --json`, ended by "The migrations up to N ran in"), then the
+# migrate step proper ("Running the database migrations of", `migrate up --json`, ended by "Database updated in").
+# A fast migrate container can come and go between two `docker ps` polls, so the log lines count too. Sets:
+#   LIVE_SEEN=true|false, LIVE_RUNNING (services running during the live part), LIVE_API (GET /api/v1/tenants)
+#   MIGRATE_SEEN=true|false, RUNNING_DURING, API_DURING: the same for the migrate step proper
+#   UPD_RC: update.sh's exit code
+# The API status needs a super admin session (SA_COOKIE, from sa_login).
+run_update_watched() {
+  local dir="$1" log="$2" pid cmd id now
   shift 2
-  legacy_prepare "$variant" "$label"
-  bundle="$(bundle_path "$label")"
-
-  UPD_LOG="${PP_TEST_WORK}/${P}.update.log"
   MIGRATE_SEEN=false
   RUNNING_DURING=""
   API_DURING=""
-  say "update.sh ${TEST_VERSION} --offline (${label}) $*"
-  (cd "$DIR" && ./update.sh "$TEST_VERSION" --offline "$bundle" --yes --env-copied "$@" --non-interactive) >"$UPD_LOG" 2>&1 &
+  LIVE_SEEN=false
+  LIVE_RUNNING=""
+  LIVE_API=""
+  (cd "$dir" && ./update.sh "$@" --non-interactive) >"$log" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
-    # The migrate step runs from update.sh's "Running the database migrations" line to its "Database updated"
-    # line; a fast migrate container can come and go between two `docker ps` polls, so either sign counts.
-    if [ "$MIGRATE_SEEN" = false ] && grep -q 'Running the database migrations' "$UPD_LOG" \
-      && ! grep -q 'Database updated in' "$UPD_LOG"; then
-      RUNNING_DURING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+    if [ "$LIVE_SEEN" = false ] && grep -q 'Running the database migrations below .* keeps serving' "$log" \
+      && ! grep -q 'The migrations up to .* ran in' "$log"; then
+      now="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+      LIVE_API="$(sa_api GET /api/v1/tenants)"
+      LIVE_RUNNING="$now"
+      grep -q 'The migrations up to .* ran in' "$log" || LIVE_SEEN=true
+    fi
+    if [ "$MIGRATE_SEEN" = false ] && grep -q 'Running the database migrations of ' "$log" \
+      && ! grep -q 'Database updated in' "$log"; then
+      now="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
       API_DURING="$(sa_api GET /api/v1/tenants)"
-      grep -q 'Database updated in' "$UPD_LOG" || MIGRATE_SEEN=true
+      RUNNING_DURING="$now"
+      grep -q 'Database updated in' "$log" || MIGRATE_SEEN=true
     fi
-    if [ "$MIGRATE_SEEN" = false ]; then
-      for id in $(docker ps -q --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=migrate"); do
-        cmd="$(docker inspect -f '{{join .Config.Cmd " "}}' "$id" 2>/dev/null || true)"
-        if [ "$cmd" = "./player-pulse migrate up" ]; then
-          RUNNING_DURING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
-          API_DURING="$(sa_api GET /api/v1/tenants)"
-          MIGRATE_SEEN=true
-        fi
-      done
-    fi
-    capture_restarts "$P" "${UPD_LOG}.restarts"
+    for id in $(docker ps -q --filter "label=com.docker.compose.project=${P}" --filter "label=com.docker.compose.service=migrate"); do
+      cmd="$(docker inspect -f '{{join .Config.Cmd " "}}' "$id" 2>/dev/null || true)"
+      case "$cmd" in
+        "./player-pulse migrate up --to "*)
+          if [ "$LIVE_SEEN" = false ]; then
+            LIVE_RUNNING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+            LIVE_API="$(sa_api GET /api/v1/tenants)"
+            LIVE_SEEN=true
+          fi
+          ;;
+        "./player-pulse migrate up --json")
+          if [ "$MIGRATE_SEEN" = false ]; then
+            RUNNING_DURING="$(running_services "$P" | grep -vx migrate | tr '\n' ' ' || true)"
+            API_DURING="$(sa_api GET /api/v1/tenants)"
+            MIGRATE_SEEN=true
+          fi
+          ;;
+      esac
+    done
+    capture_restarts "$P" "${log}.restarts"
     sleep 0.2
   done
   UPD_RC=0
   wait "$pid" || UPD_RC=$?
-  if [ "$UPD_RC" != 0 ] && [ -s "${UPD_LOG}.restarts" ]; then
-    cat "${UPD_LOG}.restarts" >>"$UPD_LOG"
+  if [ "$UPD_RC" != 0 ] && [ -s "${log}.restarts" ]; then
+    cat "${log}.restarts" >>"$log"
   fi
 }
+
+# legacy_upgrade <variant> <bundle label> [update.sh flags...]: legacy_prepare, then 1.8's update.sh
+# <TEST_VERSION> --offline <bundle> --yes --env-copied (plus the extra flags), watched by run_update_watched (its
+# LIVE_* / MIGRATE_SEEN / RUNNING_DURING / API_DURING). Sets UPD_RC and UPD_LOG, besides what legacy_prepare sets.
+legacy_upgrade() {
+  local variant="$1" label="$2" bundle
+  shift 2
+  legacy_prepare "$variant" "$label"
+  bundle="$(bundle_path "$label")"
+  UPD_LOG="${PP_TEST_WORK}/${P}.update.log"
+  say "update.sh ${TEST_VERSION} --offline (${label}) $*"
+  run_update_watched "$DIR" "$UPD_LOG" "$TEST_VERSION" --offline "$bundle" --yes --env-copied "$@"
+}
+
+# assert_doctor_then_verify <log> <version>: the update in <log> ran <version>'s doctor before it changed anything
+# (its report before the first "Stopping " line, or before the migrations when nothing stopped) with no problem,
+# and player-pulse verify after the switch with exit 0 (its report after "Switching to", no problem).
+assert_doctor_then_verify() {
+  local log="$1" v="$2" first_change
+  check "the doctor report of ${v} is in the output" grep -q "^player-pulse doctor, version " "$log"
+  if grep -q '^Stopping ' "$log"; then
+    first_change='^Stopping '
+  else
+    first_change='^Running the database migrations'
+  fi
+  assert_before "$log" '^player-pulse doctor, version ' "$first_change"
+  assert_before "$log" "Checking the settings and services with ${v} (player-pulse doctor)" '^player-pulse doctor, version '
+  # both reports (tools, and the whatsapp service's CFG check) come before the first change
+  if log_section "$log" 'Checking the settings and services with' "$first_change" | grep -E '^FAIL +PP-'; then
+    fail "the doctor report has a FAIL line, yet the update went on" "$log"
+  fi
+  say "ok  the doctor reports have no FAIL line"
+  assert_before "$log" "^Switching to ${v}" '^player-pulse verify, version '
+  check "verify after the switch: no problem" bash -c "sed -n '/^player-pulse verify, version /,/^Result: /p' '$log' | grep -qE '^Result: [0-9]+ warnings, 0 problems'"
+  check "no 'Not every role reports' line" bash -c "! grep -q 'Not every role reports' '$log'"
+}
+
+# The keys of every update line of .update_log (unchanged in 1.8).
+UPDATE_LOG_KEYS="time from to mode result db_before db_after stop_from stop_roles migrate_s restore"
 
 # Appends the logs of every container of project $1 that restarted (once per container) to file $2: an
 # automatic rollback replaces those containers, and their logs with them.
