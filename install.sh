@@ -97,6 +97,17 @@ env_value() {
   grep "^$1=" "$file" | tail -n1 | cut -d= -f2- | sed -e 's/[[:space:]]#.*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true
 }
 
+# Fails when env file $1 turns the nightly backup on (BACKUP_NIGHTLY true or unset) with a BACKUP_TIME_UTC that
+# isn't HH:MM: the backup service would exit on it and restart forever (backup/dump.sh makes the same check).
+backup_time_ok() {
+  local nightly time
+  nightly="$(env_value BACKUP_NIGHTLY "$1")"
+  time="$(env_value BACKUP_TIME_UTC "$1")"
+  [ "${nightly:-true}" = true ] || return 0
+  [ -n "$time" ] || return 0
+  [[ "$time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]
+}
+
 # Sets KEY $1 to the (non-secret) value $2 in .env: replaces its line, or appends one.
 set_env_key() {
   if grep -q "^$1=" "$ENV_FILE"; then
@@ -553,6 +564,11 @@ if [ "$MODE" = resume ]; then
     fi
   fi
   unset bootstrap_password bootstrap_bytes
+  if ! backup_time_ok "$ENV_FILE"; then
+    echo "BACKUP_TIME_UTC=$(env_value BACKUP_TIME_UTC) in ${ENV_FILE} is not a time HH:MM (UTC, 00:00 to 23:59). Nothing was changed." >&2
+    echo "Fix it (or set BACKUP_NIGHTLY=false), then run ./install.sh --resume" >&2
+    exit 1
+  fi
 fi
 
 if [ "$MODE" = dead-server ]; then
@@ -580,6 +596,11 @@ if [ "$MODE" = dead-server ]; then
     exit 1
   fi
   unset missing_keys key
+  if ! backup_time_ok "$EXISTING_ENV"; then
+    echo "BACKUP_TIME_UTC=$(env_value BACKUP_TIME_UTC "$EXISTING_ENV") in ${EXISTING_ENV} is not a time HH:MM (UTC, 00:00 to 23:59). Nothing was changed." >&2
+    echo "Fix it in that file (or set BACKUP_NIGHTLY=false), then run the same command again." >&2
+    exit 1
+  fi
 fi
 
 # A dead server on the bundled database: the data was on the old server's disk, so it comes from a dump, through
@@ -1367,9 +1388,10 @@ echo "Images OK."
 # first (frontend is on the published-ports network), read the gateway, then start the app.
 echo "Starting the frontend and the bundled containers..."
 # Containers read these as other users (Grafana uid 472, Postgres, Fluent Bit and VictoriaMetrics as root without
-# DAC_OVERRIDE). An archive extracted under a hardened umask (027, CIS) leaves them unreadable to those users.
-chmod -R a+rX monitoring proxy postgres
-chmod 755 postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
+# DAC_OVERRIDE; backup and backup_upload as uid 10001). An archive extracted under a hardened umask (027, CIS)
+# leaves them unreadable to those users.
+chmod -R a+rX monitoring proxy postgres backup
+chmod 755 backup postgres postgres/apply-roles.sh && chmod 644 postgres/pg_hba.conf postgres/roles.sql
 START_SERVICES=(frontend)
 if [ "$DATABASE_MODE" = "bundled" ]; then
   START_SERVICES+=(postgres)

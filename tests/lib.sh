@@ -474,7 +474,7 @@ extract_bundle() {
   archive="$(tar -tf "$tarfile" | grep -E '^player-pulse-.*\.tar\.gz$' | head -n1)"
   tar -xf "$tarfile" -C "$tmp" "$archive"
   # under umask 077 and without the archive's modes, as a hardened host's admin extracts it (W16): install.sh
-  # must make monitoring/, proxy/ and postgres/ readable for the containers
+  # must make monitoring/, proxy/, postgres/ and backup/ readable for the containers
   (umask 077 && tar -xzf "$tmp/$archive" -C "$tmp" --no-same-permissions)
   rm -f "${tmp:?}/${archive}"
   # the archive's top directory becomes the install directory (its name is the compose project)
