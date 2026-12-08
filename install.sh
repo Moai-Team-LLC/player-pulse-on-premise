@@ -26,6 +26,7 @@ STARTED_AT="$SECONDS"
 
 # Temp files and the extracted offline bundle, removed on exit.
 MIGRATE_LOG=""
+TOOL_STDERR=""
 OFFLINE_DIR=""
 # Everything the installer prints also goes to install.log (appended on --resume), so an SSH session that
 # drops doesn't take the record with it. start_install_log sets these.
@@ -34,6 +35,7 @@ INSTALL_TEE_PID=""
 cleanup() {
   local rc=$?
   [ -n "$MIGRATE_LOG" ] && rm -f "$MIGRATE_LOG"
+  [ -n "$TOOL_STDERR" ] && rm -f "$TOOL_STDERR"
   [ -n "$OFFLINE_DIR" ] && [ -d "$OFFLINE_DIR" ] && rm -rf "$OFFLINE_DIR"
   if [ "$rc" -ne 0 ] && [ -n "$INSTALL_LOG" ]; then
     echo "The full output of this run is in ${PWD}/${INSTALL_LOG}." >&2
@@ -143,10 +145,28 @@ app_roles_csv() {
   echo "${roles[*]}"
 }
 
-# Runs ./player-pulse <args> in the tools service. stdout is the human report: on the screen and in install.log;
-# stderr (JSON log lines) goes to install.log only. Returns the tool's exit code.
+# run_in_service <service> <args>: runs ./player-pulse <args> in that service. stdout is the human report: on the
+# screen and in install.log. stderr (JSON log lines, and the tool's or Docker Compose's own error messages) goes to
+# install.log; on an exit code other than 0 or 3 its last 20 lines are also printed, so a stop always shows its
+# reason. Returns the tool's exit code.
+run_in_service() {
+  local service="$1" rc=0
+  shift
+  TOOL_STDERR="$(mktemp)"
+  docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T "$service" ./player-pulse "$@" < /dev/null 2> "$TOOL_STDERR" || rc=$?
+  cat "$TOOL_STDERR" >> "${INSTALL_LOG:-/dev/null}"
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ -s "$TOOL_STDERR" ]; then
+    echo "The last lines the ${service} service printed on stderr:" >&2
+    tail -n 20 "$TOOL_STDERR" >&2
+  fi
+  rm -f "$TOOL_STDERR"
+  TOOL_STDERR=""
+  return "$rc"
+}
+
+# Runs ./player-pulse <args> in the tools service (see run_in_service).
 run_tool() {
-  docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T tools ./player-pulse "$@" < /dev/null 2>> "${INSTALL_LOG:-/dev/null}"
+  run_in_service tools "$@"
 }
 
 # run_doctor <areas>: doctor in tools for every app role but whatsapp, and, when whatsapp runs, doctor --only CFG in
@@ -156,8 +176,7 @@ run_doctor() {
   local rc=0 wa_rc=0
   run_tool doctor --roles "$(app_roles_csv no-whatsapp)" --only "$1" || rc=$?
   if [[ ",$(app_roles_csv)," == *",whatsapp,"* ]]; then
-    docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T whatsapp ./player-pulse doctor --only CFG --roles whatsapp \
-      < /dev/null 2>> "${INSTALL_LOG:-/dev/null}" || wa_rc=$?
+    run_in_service whatsapp doctor --only CFG --roles whatsapp || wa_rc=$?
   fi
   local code
   for code in "$rc" "$wa_rc"; do
@@ -186,7 +205,7 @@ tool_rc_or_stop() {
       exit 1
       ;;
     *)
-      echo "install.sh called the tool wrongly (exit $1): send this output to support." >&2
+      echo "install.sh called the tool wrongly (exit $1): send this output to support. $3" >&2
       exit 1
       ;;
   esac
@@ -1330,8 +1349,7 @@ if [ "$DEAD_SERVER" = true ]; then
   MS_DIRTY="$(sed -nE 's/.*"dirty":(true|false).*/\1/p' <<< "$MS_LINE")"
   MS_STATE="$(sed -nE 's/.*"state":"([a-z]+)".*/\1/p' <<< "$MS_LINE")"
   MS_STOP_FROM="$(sed -nE 's/.*"stop_from":([0-9]+).*/\1/p' <<< "$MS_LINE")"
-  MS_STOP_FROM="${MS_STOP_FROM:-0}"
-  if [ "$MS_RC" -ne 0 ] || [ -z "$MS_DB" ] || [ -z "$MS_DIRTY" ] || [ -z "$MS_STATE" ]; then
+  if [ "$MS_RC" -ne 0 ] || [ -z "$MS_DB" ] || [ -z "$MS_DIRTY" ] || [ -z "$MS_STATE" ] || [ -z "$MS_STOP_FROM" ]; then
     echo "Reading the database version failed (exit ${MS_RC}):" >&2
     printf '%s\n' "$MS_OUT" | tail -n 20 >&2
     tail -n 20 "$MIGRATE_LOG" >&2
@@ -1364,7 +1382,7 @@ if [ "$DEAD_SERVER" = true ]; then
       exit 1
       ;;
   esac
-  if [[ "$MS_STOP_FROM" =~ ^[0-9]+$ ]] && (( MS_STOP_FROM > 0 )); then
+  if (( MS_STOP_FROM > 0 )); then
     echo "This database is at migration ${MS_DB}, and ${BUNDLE_VERSION} has a migration (${MS_STOP_FROM}) that needs the app stopped." >&2
     echo "${BUNDLE_VERSION} is newer than the version the old server ran. Nothing was changed on the database." >&2
     echo "Install the version the old server ran with --existing-env, then run ./update.sh ${BUNDLE_VERSION}:" >&2
