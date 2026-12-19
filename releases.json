@@ -1,1 +1,12 @@
-{"schema": 1, "releases": []}
+{
+  "schema": 1,
+  "releases": [
+    {
+      "version": "1.8.0",
+      "date": "2026-12-19",
+      "critical": false,
+      "notes_url": "https://github.com/Moai-Team-LLC/player-pulse-on-premise/releases/tag/v1.8.0",
+      "upgrade_from_min": "1.7.0"
+    }
+  ]
+}

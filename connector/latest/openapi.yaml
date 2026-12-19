@@ -9,7 +9,26 @@ info:
     Authorization: Bearer <api-key>
     ```
     API keys are issued and managed from the CRM admin panel under **Project → Connector Keys**.
-  version: "1.0.0"
+
+    On a demo install (DEMO_MODE on) the Connector takes no data: every `/v1` call answers `403` with code
+    `demo_mode_blocked`, before the API key is checked.
+
+    ## Rate limits and batch sizes
+
+    - One request budget per project, shared by all of the project's API keys: 1,000 requests per minute unless the
+      operator of your Player Pulse install sets another value.
+    - Over the budget, every endpoint answers `429` with code `rate_limited` and a `Retry-After` header in seconds. Wait
+      that long and send the same request again. Retrying is safe: every write is keyed by your external ids, so a
+      repeated request stores the same result.
+    - Batch endpoints take at most 10,000 items per request (players, wallets, financial and betting metrics,
+      transactions) and the bonus catalog at most 1,000 items; a request body is at most 16 MiB. A bigger body is
+      answered `413 payload_too_large`.
+    - Prefer fewer, bigger batches over many small requests: one batch of 10,000 counts as one request.
+    - Batch endpoints and the bonus catalog sync also share a limit on how many requests the install works on at the
+      same time, across all projects (4 per connector process unless the operator sets another value). Past it they
+      answer `429` with `Retry-After: 1`; send the batch again after that second. Sending your batches one after
+      another, not in parallel, never meets this limit.
+  version: "1.3.0"
 
 servers:
   - url: http://localhost:8001/v1
@@ -308,7 +327,7 @@ components:
 
   responses:
     ProjectSuspended:
-      description: The project or its tenant is suspended on the Player Pulse side; nothing sent is stored until it is reactivated
+      description: The project or its tenant is suspended on the Player Pulse side; nothing sent is stored until it is reactivated. On a demo install every call answers demo_mode_blocked instead, before the API key is checked.
       content:
         application/json:
           schema:
@@ -322,6 +341,56 @@ components:
               value:
                 code: tenant_suspended
                 message: tenant is suspended
+            demo_mode_blocked:
+              value:
+                code: demo_mode_blocked
+                message: "this is a demo: real providers and real data are switched off. Use the simulators"
+    InvalidCursor:
+      description: The `cursor` isn't one this list returned, belongs to another player's list, or was sent together with `offset`. Start again from the first page without `cursor`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: invalid_cursor
+            message: invalid cursor, start from the first page
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    RateLimited:
+      description: Too many requests for this project, or too many batch requests at once for the install. Wait the number of seconds in `Retry-After`, then send the same request again.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: rate_limited
+            message: too many requests
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    DatabaseTimeout:
+      description: The database didn't answer in time. Send the same request again after a few seconds; writes are keyed by your external ids, so a retry is safe.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: database_timeout
+            message: the request took too long, try again
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    PayloadTooLarge:
+      description: The request body is over 16 MiB. Split the batch into smaller requests.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: payload_too_large
+            message: Request Entity Too Large
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
 
   schemas:
     Error:
@@ -339,6 +408,10 @@ components:
           description: Present only for validation_error; failed fields keyed by their json path (e.g. `amount`, `items[0].id`)
           additionalProperties:
             $ref: "#/components/schemas/FieldError"
+        request_id:
+          type: string
+          description: Reference of this request, also sent in the `X-Request-ID` response header. Quote it when asking the CRM operator for help.
+          example: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
       required: [code, message]
 
     FieldError:
@@ -559,7 +632,8 @@ components:
           description: 'Decimal string, e.g. "100.00"'
           nullable: true
         active_bonuses_summary:
-          description: Free-form JSON payload describing active bonuses
+          description: Free-form JSON payload describing active bonuses; null when the platform sent none
+          nullable: true
         synced_at:
           type: string
           format: date-time
@@ -579,6 +653,7 @@ components:
           nullable: true
         active_bonuses_summary:
           description: Free-form JSON payload
+          nullable: true
 
     BulkWalletItem:
       allOf:
@@ -968,6 +1043,7 @@ components:
         created_at:
           type: string
           format: date-time
+          description: When the transaction happened (UTC). Rejected with 422 when more than one day in the future.
         updated_at:
           type: string
           format: date-time
@@ -984,6 +1060,10 @@ components:
         count:
           type: integer
           description: Total count across all pages (ignoring limit/offset)
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` to read the next page; null on the last page.
       required: [data, count]
 
     BulkTransactionItem:
@@ -1059,8 +1139,13 @@ components:
               answered,
               missed,
               ended,
+              open,
+              closed,
+              erased,
+              expired,
+              unknown,
             ]
-          description: Not every status applies to every channel (e.g. ringing/answered/missed/ended are telephony-only)
+          description: Not every status applies to every channel (e.g. ringing/answered/missed/ended are telephony-only; open, closed and erased are chat-only; expired and unknown are email/SMS outcomes)
         sent_by:
           type: string
           nullable: true
@@ -1089,6 +1174,10 @@ components:
         count:
           type: integer
           description: Total count across all pages (ignoring limit/offset)
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` to read the next page; null on the last page.
       required: [data, count]
 
     # ─── Bonus Catalog ──────────────────────────────────────────────────────────
@@ -1376,12 +1465,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
     patch:
       operationId: upsertConnectorPlayer
@@ -1418,18 +1511,24 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           description: Validation errors
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /players:
     post:
@@ -1446,7 +1545,7 @@ paths:
         Response codes:
         - **200** — all items succeeded
         - **207** — partial success (some succeeded, some failed)
-        - **422** — all items failed validation
+        - **422** — all items failed validation, or the request itself is invalid (no items, too many items)
       requestBody:
         required: true
         content:
@@ -1480,18 +1579,28 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: All items failed validation
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BulkUpsertPlayersResult"
+                oneOf:
+                  - $ref: "#/components/schemas/BulkUpsertPlayersResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Wallet ────────────────────────────────────────────────────────────────
 
@@ -1528,12 +1637,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
     put:
       operationId: upsertConnectorWallet
@@ -1572,12 +1685,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Financial Metrics ─────────────────────────────────────────────────────
 
@@ -1614,12 +1739,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
     put:
       operationId: upsertConnectorFinancialMetrics
@@ -1658,12 +1787,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Betting Metrics ───────────────────────────────────────────────────────
 
@@ -1703,12 +1844,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
     put:
       operationId: upsertConnectorBettingMetrics
@@ -1748,18 +1893,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           description: Validation errors
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Transactions ──────────────────────────────────────────────────────────
 
@@ -1782,14 +1933,18 @@ paths:
           schema:
             type: integer
             default: 50
-            maximum: 50
           description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
         - name: offset
           in: query
           schema:
             type: integer
             default: 0
-          description: Number of items to skip
+          description: Number of items to skip. Prefer `cursor`; `offset` stays in v1
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Opaque position from `next_cursor`; pass it back unchanged and do not parse or build it. It is not a secret and it carries the last row's id. Keep every other parameter the same between pages. Not combined with `offset`.
       responses:
         "200":
           description: Transaction list with total count
@@ -1797,6 +1952,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransactionList"
+        "400":
+          $ref: "#/components/responses/InvalidCursor"
         "401":
           description: Unauthorized
           content:
@@ -1811,12 +1968,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /players/{external_id}/transactions/{external_transaction_id}:
     parameters:
@@ -1874,18 +2035,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           description: Validation errors
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /transactions:
     post:
@@ -1907,7 +2074,7 @@ paths:
         Response codes:
         - **200** — all items succeeded or were skipped
         - **207** — partial success (some succeeded or were skipped, some failed or not found)
-        - **422** — all items failed or all players not found
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
       requestBody:
         required: true
         content:
@@ -1941,18 +2108,28 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: All items failed
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BulkTransactionUpsertResult"
+                oneOf:
+                  - $ref: "#/components/schemas/BulkTransactionUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /wallets:
     post:
@@ -1971,7 +2148,7 @@ paths:
         Response codes:
         - **200** — all items succeeded
         - **207** — partial success (some succeeded, some failed or not found)
-        - **422** — all items failed or all players not found
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
       requestBody:
         required: true
         content:
@@ -2005,18 +2182,28 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: All items failed
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BulkWalletUpsertResult"
+                oneOf:
+                  - $ref: "#/components/schemas/BulkWalletUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /metrics/financial:
     post:
@@ -2035,7 +2222,7 @@ paths:
         Response codes:
         - **200** — all items succeeded
         - **207** — partial success (some succeeded, some failed or not found)
-        - **422** — all items failed or all players not found
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
       requestBody:
         required: true
         content:
@@ -2069,18 +2256,28 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: All items failed
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BulkFinancialMetricsUpsertResult"
+                oneOf:
+                  - $ref: "#/components/schemas/BulkFinancialMetricsUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /metrics/betting:
     post:
@@ -2100,7 +2297,7 @@ paths:
         Response codes:
         - **200** — all items succeeded
         - **207** — partial success (some succeeded, some failed or not found)
-        - **422** — all items failed or all players not found
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
       requestBody:
         required: true
         content:
@@ -2134,18 +2331,28 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          description: All items failed
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/BulkBettingMetricsUpsertResult"
+                oneOf:
+                  - $ref: "#/components/schemas/BulkBettingMetricsUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Communication Events ──────────────────────────────────────────────────
 
@@ -2168,14 +2375,18 @@ paths:
           schema:
             type: integer
             default: 50
-            maximum: 50
           description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
         - name: offset
           in: query
           schema:
             type: integer
             default: 0
-          description: Number of items to skip
+          description: Number of items to skip. Prefer `cursor`; `offset` stays in v1
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Opaque position from `next_cursor`; pass it back unchanged and do not parse or build it. It is not a secret and it carries the last row's id. Keep every other parameter the same between pages. Not combined with `offset`.
         - name: channel
           in: query
           schema:
@@ -2197,6 +2408,11 @@ paths:
                 answered,
                 missed,
                 ended,
+                open,
+                closed,
+                erased,
+                expired,
+                unknown,
               ]
           description: Filter by status
         - name: since
@@ -2204,7 +2420,7 @@ paths:
           schema:
             type: string
             format: date-time
-          description: Only return events with `created_at` on or after this timestamp. Can be combined with `offset`, but not recommended — prefer paging with `since` alone against a growing dataset.
+          description: Only return events with `created_at` on or after this timestamp. To page a growing list, combine it with `cursor` (keep `since` the same between pages) rather than `offset`.
       responses:
         "200":
           description: Communication event list with total count
@@ -2212,6 +2428,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ConnectorCommunicationEventList"
+        "400":
+          $ref: "#/components/responses/InvalidCursor"
         "401":
           description: Unauthorized
           content:
@@ -2226,12 +2444,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   # ─── Bonus Catalog ─────────────────────────────────────────────────────────
 
@@ -2249,7 +2471,6 @@ paths:
           schema:
             type: integer
             default: 50
-            maximum: 50
           description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
         - name: offset
           in: query
@@ -2284,12 +2505,16 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
     put:
       operationId: syncConnectorBonusCatalog
@@ -2334,6 +2559,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           description: |
             Either the request itself is invalid (no items, more than 1,000, duplicate `external_id`) — an `Error` with
@@ -2345,12 +2572,16 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/BonusCatalogUpsertResult"
                   - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
 
   /bonus-catalog/items:
     post:
@@ -2399,6 +2630,8 @@ paths:
                 $ref: "#/components/schemas/Error"
         "403":
           $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           description:
             All items failed (a result), or the request itself is invalid (an `Error` with code
@@ -2409,9 +2642,13 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/BonusCatalogUpsertResult"
                   - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
         "500":
           description: Internal server error
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"

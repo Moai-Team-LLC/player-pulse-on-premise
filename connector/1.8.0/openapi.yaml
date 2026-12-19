@@ -1,0 +1,2654 @@
+openapi: "3.0.3"
+info:
+  title: Player Pulse Connector API
+  description: |
+    Connector API for syncing player data from external game-platform systems into Player Pulse.
+
+    All endpoints require a project-scoped API key. Pass it as a Bearer token:
+    ```
+    Authorization: Bearer <api-key>
+    ```
+    API keys are issued and managed from the CRM admin panel under **Project → Connector Keys**.
+
+    On a demo install (DEMO_MODE on) the Connector takes no data: every `/v1` call answers `403` with code
+    `demo_mode_blocked`, before the API key is checked.
+
+    ## Rate limits and batch sizes
+
+    - One request budget per project, shared by all of the project's API keys: 1,000 requests per minute unless the
+      operator of your Player Pulse install sets another value.
+    - Over the budget, every endpoint answers `429` with code `rate_limited` and a `Retry-After` header in seconds. Wait
+      that long and send the same request again. Retrying is safe: every write is keyed by your external ids, so a
+      repeated request stores the same result.
+    - Batch endpoints take at most 10,000 items per request (players, wallets, financial and betting metrics,
+      transactions) and the bonus catalog at most 1,000 items; a request body is at most 16 MiB. A bigger body is
+      answered `413 payload_too_large`.
+    - Prefer fewer, bigger batches over many small requests: one batch of 10,000 counts as one request.
+    - Batch endpoints and the bonus catalog sync also share a limit on how many requests the install works on at the
+      same time, across all projects (4 per connector process unless the operator sets another value). Past it they
+      answer `429` with `Retry-After: 1`; send the batch again after that second. Sending your batches one after
+      another, not in parallel, never meets this limit.
+  version: "1.3.0"
+
+servers:
+  - url: http://localhost:8001/v1
+    description: Local development
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Players
+    description: Player profile sync
+  - name: Wallet
+    description: Wallet snapshot sync
+  - name: Metrics
+    description: Financial and betting metrics snapshots
+  - name: Transactions
+    description: Transaction sync
+  - name: Communication Events
+    description: Read-only feed of communication history (email, sms, calls, chat) for a player
+  - name: Bonus Catalog
+    description: Bonuses, promo codes and bonus campaigns that CRM users can grant to players
+  - name: Bonus grant webhook
+    x-traitTag: true
+    description: |
+      CRM users grant bonuses, promo codes and bonus campaigns to players from the player card. The CRM never applies
+      anything itself: it sends a signed webhook to your platform, and **your platform decides** whether to apply the item
+      and answers in the same HTTP response. The CRM shows your answer on the player card.
+
+      ## Flow
+
+      1. You push your catalog of grantable items with the **Bonus Catalog** endpoints.
+      2. A CRM user picks an item for a player (and an amount when the item allows it). The CRM checks the user's access
+         and the role limits set for the project, then stores the grant.
+      3. The CRM sends `POST` to your webhook URL with the grant.
+      4. You verify the signature, apply or reject the grant, and answer `applied` or `rejected`.
+
+      ## Catalog
+
+      - `POST /v1/bonus-catalog/items` — bulk upsert by `external_id`; items not in the request are left untouched. Valid
+        items are written even when others fail.
+      - `PUT /v1/bonus-catalog` — full sync: the request is the whole catalog; every stored item missing from it becomes
+        inactive. All or nothing: one invalid item and nothing is written.
+      - `GET /v1/bonus-catalog` — what the CRM holds now, inactive items included.
+
+      Items are never deleted, only deactivated, so the CRM can still show what was granted in the past. Every push
+      replaces the whole stored item. An item's `currency` must be the project's default currency; items in another
+      currency are rejected. `params` is free-form (a promo `code`, wagering terms, …): CRM users see it as-is, the CRM
+      never acts on it.
+
+      ## Request
+
+      The CRM sends one `POST` per grant to the webhook URL configured for the project, with these headers:
+
+      | Header | Value |
+      | --- | --- |
+      | `Content-Type` | `application/json` |
+      | `User-Agent` | `PlayerPulse-Webhook/1` |
+      | `X-PlayerPulse-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256>` — one or two `v1` values, see below |
+      | `X-PlayerPulse-Idempotency-Key` | the grant's idempotency key, equal to the body's `id` |
+
+      ```json
+      {
+        "id": "0f6c2a8e-3b1d-4c55-9a7e-2d4b8f1e6a90",
+        "action": "grant",
+        "type": "bonus",
+        "created_at": "2026-11-26T10:15:00Z",
+        "player": {"external_id": "player-1001"},
+        "item": {"external_id": "welcome-100", "amount": "250.5", "currency": "USD"},
+        "granted_by": {"name": "Anna Smith", "role": "manager"}
+      }
+      ```
+
+      - `id` — idempotency key (UUID). The same grant always comes with the same `id`, on every attempt and every retry.
+      - `action` — `grant`. Other actions may be added later (see **Future actions** below).
+      - `type` — the catalog item's type at the moment of the grant: `bonus`, `promo_code` or `campaign`.
+      - `created_at` — when the CRM user granted it (UTC), not when this request was sent.
+      - `player.external_id` — your id of the player, as pushed with the Players endpoints.
+      - `item.external_id` — your id of the catalog item.
+      - `item.amount` — decimal string: the item's fixed amount, or the amount the CRM user entered for an editable item.
+        Trailing zeros after the decimal point are trimmed (`"50"`, `"250.5"`). `item.amount` and `item.currency` are
+        left out when the item has no amount (you decide the amount).
+      - `item.currency` — the project's currency, present whenever `item.amount` is.
+      - `granted_by` — who granted it: `name` and `role` (`manager`, `team_lead`, `project_manager`, `admin`). `null`
+        when that user has since been deleted from the CRM. No CRM-internal ids are sent.
+
+      {% schemaDefinition schemaRef="#/components/schemas/BonusGrantWebhook" /%}
+
+      ## Signature verification
+
+      Every request is signed with the project's signing secret (starts with `whsec_`). An Admin creates it in the CRM
+      and passes it to you; the CRM shows it only once. Verify **every** request before doing anything with it:
+
+      1. Read the **raw request body** as bytes, before any JSON parsing. Re-serialized JSON won't match the signature.
+      2. Split `X-PlayerPulse-Signature` on `,`, then each part on the first `=`. `t` is the timestamp (unix seconds);
+         every `v1` is a candidate signature (hex). Ignore other keys.
+      3. Reject the request if `|now - t| > 300` seconds (replay protection; keep your clock in sync with NTP).
+      4. Compute `HMAC-SHA256(secret, "<t>." + raw body)` and hex-encode it.
+      5. Compare it with every `v1` in **constant time**. Accept if any of them matches, otherwise answer `401`.
+
+      Go:
+
+      ```go
+      func verifySignature(header string, rawBody []byte, secret string, now time.Time) error {
+      	var timestamp string
+      	var signatures []string
+      	for _, part := range strings.Split(header, ",") {
+      		key, value, _ := strings.Cut(strings.TrimSpace(part), "=")
+      		switch key {
+      		case "t":
+      			timestamp = value
+      		case "v1":
+      			signatures = append(signatures, value)
+      		}
+      	}
+      	t, err := strconv.ParseInt(timestamp, 10, 64)
+      	if err != nil || len(signatures) == 0 {
+      		return errors.New("malformed signature header")
+      	}
+      	if math.Abs(float64(now.Unix()-t)) > 300 {
+      		return errors.New("timestamp outside the tolerance")
+      	}
+
+      	mac := hmac.New(sha256.New, []byte(secret))
+      	mac.Write([]byte(timestamp + "."))
+      	mac.Write(rawBody)
+      	expected := mac.Sum(nil)
+      	for _, signature := range signatures {
+      		got, err := hex.DecodeString(signature)
+      		if err == nil && hmac.Equal(got, expected) {
+      			return nil
+      		}
+      	}
+      	return errors.New("no matching signature")
+      }
+      ```
+
+      PHP (raw body: `file_get_contents('php://input')`):
+
+      ```php
+      function verifySignature(string $header, string $rawBody, string $secret, int $now): bool
+      {
+          $timestamp = null;
+          $signatures = [];
+          foreach (explode(',', $header) as $part) {
+              [$key, $value] = array_pad(explode('=', trim($part), 2), 2, '');
+              if ($key === 't') $timestamp = $value;
+              if ($key === 'v1') $signatures[] = $value;
+          }
+          if ($timestamp === null || !ctype_digit($timestamp) || !$signatures) return false;
+          if (abs($now - (int)$timestamp) > 300) return false;
+
+          $expected = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
+          foreach ($signatures as $signature) {
+              if (hash_equals($expected, $signature)) return true;
+          }
+          return false;
+      }
+      ```
+
+      Node.js (raw body as a `Buffer`, e.g. `express.raw({ type: "application/json" })`):
+
+      ```js
+      const crypto = require("crypto");
+
+      function verifySignature(header, rawBody, secret, nowSeconds) {
+        let timestamp;
+        const signatures = [];
+        for (const part of header.split(",")) {
+          const [key, value] = part.trim().split("=", 2);
+          if (key === "t") timestamp = value;
+          if (key === "v1") signatures.push(value);
+        }
+        if (!/^\d+$/.test(timestamp ?? "") || signatures.length === 0) return false;
+        if (Math.abs(nowSeconds - Number(timestamp)) > 300) return false;
+
+        const expected = crypto.createHmac("sha256", secret)
+          .update(timestamp + ".").update(rawBody).digest();
+        return signatures.some((signature) => {
+          const got = Buffer.from(signature, "hex");
+          return got.length === expected.length && crypto.timingSafeEqual(got, expected);
+        });
+      }
+      ```
+
+      Python (raw body: `request.get_data()` in Flask, `await request.body()` in FastAPI):
+
+      ```python
+      import hashlib
+      import hmac
+
+      def verify_signature(header: str, raw_body: bytes, secret: str, now: int) -> bool:
+          timestamp, signatures = None, []
+          for part in header.split(","):
+              key, _, value = part.strip().partition("=")
+              if key == "t":
+                  timestamp = value
+              elif key == "v1":
+                  signatures.append(value)
+          if not timestamp or not timestamp.isdigit() or not signatures:
+              return False
+          if abs(now - int(timestamp)) > 300:
+              return False
+
+          expected = hmac.new(secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
+          return any(hmac.compare_digest(expected, signature) for signature in signatures)
+      ```
+
+      Test vector: secret `whsec_test`, raw body `{"action":"grant"}`, header
+      `t=1764000000,v1=5cf2ea0ad7483b2530589395a4e82739cbc69ebbca765efb3bd0bdcef9307f05` must verify (with `now` set to
+      `1764000000`).
+
+      ## Secret rotation
+
+      An Admin can rotate the signing secret in the CRM. For the next **24 hours** every request carries two `v1`
+      values: one signed with the new secret, one with the old. Switch your stored secret to the new one at any moment in
+      that window; after it, only the new secret signs. Because you accept any matching `v1`, nothing breaks on either
+      side during the switch.
+
+      ## Idempotency
+
+      The CRM may send the same grant more than once: after a timeout, a `5xx`, a lost connection, or when a CRM user
+      retries a grant that ended `failed` or `unknown`. Every copy carries the same `X-PlayerPulse-Idempotency-Key`
+      (equal to the body's `id`); the timestamp and signature are fresh on each attempt.
+
+      - Store every key you processed together with the answer you gave.
+      - On a key you have already seen, **return the original answer with `2xx`**: same `status`, `reason`, `reference`,
+        `code`. Never apply the item a second time and never answer an error because the key is a duplicate.
+      - Decide by the key, not by comparing bodies.
+
+      ## Response
+
+      Answer within **10 seconds** with `2xx` and a JSON body:
+
+      ```json
+      {"status": "applied", "reference": "BNS-48213", "code": "ok"}
+      ```
+
+      ```json
+      {"status": "rejected", "reason": "Player is not eligible for this bonus", "code": "not_eligible"}
+      ```
+
+      - `status` — `applied` or `rejected`.
+      - `reason` — required and non-blank when `rejected`, shown to the CRM user; write it for a person.
+      - `reference` — optional, your id of what was applied (bonus id, activated promo code, …); shown on the card.
+      - `code` — optional machine-readable result code, stored with the grant.
+
+      Keep the body under 64 KB. What the CRM does with each answer:
+
+      | Your answer | In the CRM | Sent again? |
+      | --- | --- | --- |
+      | `2xx` with `applied` | applied | no |
+      | `2xx` with `rejected` and a non-blank `reason` | rejected, with your reason | no |
+      | `2xx` with anything else (not JSON, another `status`, `rejected` with a missing or blank `reason`, over 64 KB) | unknown | no |
+      | `3xx` | failed — redirects are never followed | no |
+      | `401` / `403` | failed, the CRM user is told to check the signing secret | no |
+      | other `4xx` (`400`, `404`, `422`, …) | failed | no |
+      | `408`, `429`, `5xx` | — | yes |
+      | no answer within 10 s, connection dropped | — | yes |
+      | connection refused, DNS or TLS error | — | yes |
+
+      *failed* means your platform never saw the grant; *unknown* means it may have applied it. So when an earlier attempt
+      of the same grant already reached your platform, an outcome that would be failed is shown as unknown instead. Use `rejected` for business refusals (not
+      eligible, limit reached, item expired) — they are not errors.
+
+      {% schemaDefinition schemaRef="#/components/schemas/BonusGrantWebhookResponse" /%}
+
+      ## Retries
+
+      The CRM retries a grant for **about 10 minutes**: 5 attempts with 1, 2, 3 and 4-minute gaps, each waiting up to
+      10 seconds for your answer; a stuck job on our side can extend it. When the
+      last attempt also gets no definitive answer, the grant is shown as failed (your platform was never reached) or
+      unknown (it was reached but did not answer). A CRM user may then retry it later; the retry sends the same grant with
+      the same idempotency key, so your stored answer is returned if you had already processed it.
+
+      ## Security checklist
+
+      - The webhook URL must be `https` on port 443; the CRM rejects anything else.
+      - Verify the signature of **every** request, and check the timestamp.
+      - Optionally allow only the CRM's outgoing IP addresses — ask us for them.
+      - Keep your own hard limits on bonuses. The CRM's role limits are a first line, not the only one.
+      - Don't put secrets into the webhook URL: no `user:pass@` (the CRM rejects such a URL) and no tokens in the query
+        string. The signature is the authentication.
+
+      ## Future actions
+
+      `action` is `grant` today; other actions (e.g. `cancel`) and item types may be added later. Answer `422` to an
+      `action` or `type` you don't support — the CRM doesn't resend it (shown as failed, or unknown if an earlier attempt
+      reached you).
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Project API key issued from the CRM admin panel
+
+  responses:
+    ProjectSuspended:
+      description: The project or its tenant is suspended on the Player Pulse side; nothing sent is stored until it is reactivated. On a demo install every call answers demo_mode_blocked instead, before the API key is checked.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            project_suspended:
+              value:
+                code: project_suspended
+                message: project is suspended
+            tenant_suspended:
+              value:
+                code: tenant_suspended
+                message: tenant is suspended
+            demo_mode_blocked:
+              value:
+                code: demo_mode_blocked
+                message: "this is a demo: real providers and real data are switched off. Use the simulators"
+    InvalidCursor:
+      description: The `cursor` isn't one this list returned, belongs to another player's list, or was sent together with `offset`. Start again from the first page without `cursor`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: invalid_cursor
+            message: invalid cursor, start from the first page
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    RateLimited:
+      description: Too many requests for this project, or too many batch requests at once for the install. Wait the number of seconds in `Retry-After`, then send the same request again.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: rate_limited
+            message: too many requests
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    DatabaseTimeout:
+      description: The database didn't answer in time. Send the same request again after a few seconds; writes are keyed by your external ids, so a retry is safe.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: database_timeout
+            message: the request took too long, try again
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+    PayloadTooLarge:
+      description: The request body is over 16 MiB. Split the batch into smaller requests.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: payload_too_large
+            message: Request Entity Too Large
+            request_id: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable error code; branch on this, not on message
+          example: not_found
+        message:
+          type: string
+          description: Human-readable description; wording may change
+        details:
+          type: object
+          description: Present only for validation_error; failed fields keyed by their json path (e.g. `amount`, `items[0].id`)
+          additionalProperties:
+            $ref: "#/components/schemas/FieldError"
+        request_id:
+          type: string
+          description: Reference of this request, also sent in the `X-Request-ID` response header. Quote it when asking the CRM operator for help.
+          example: 0f8e4c1a-6b1d-4d1e-9a51-3c2f0b7d9e21
+      required: [code, message]
+
+    FieldError:
+      type: object
+      properties:
+        rule:
+          type: string
+          description: The failed validation rule, e.g. required, min, max, decimal
+          example: decimal
+        param:
+          type: string
+          description: The rule's parameter when it has one, e.g. the limit for min/max
+        message:
+          type: string
+          example: must be a decimal number with at most 18 digits before and after the point
+      required: [rule, message]
+
+    BulkUpsertItemError:
+      type: object
+      properties:
+        external_id:
+          type: string
+          description: External ID of the item that failed
+        code:
+          type: string
+          example: validation_error
+        details:
+          type: object
+          description: Failed fields of this item keyed by their json path
+          additionalProperties:
+            $ref: "#/components/schemas/FieldError"
+      required: [external_id, code, details]
+
+    # ─── Players ────────────────────────────────────────────────────────────────
+
+    Player:
+      type: object
+      properties:
+        external_id:
+          type: string
+        first_name:
+          type: string
+          nullable: true
+        last_name:
+          type: string
+          nullable: true
+        preferred_name:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+        country:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        geo:
+          type: string
+          nullable: true
+        birth_date:
+          type: string
+          format: date
+          nullable: true
+        gender:
+          type: string
+          enum: [male, female]
+          nullable: true
+        account_currency:
+          type: string
+          nullable: true
+        timezone:
+          type: string
+          nullable: true
+        registered_at:
+          type: string
+          format: date-time
+          nullable: true
+        first_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_deposit_at:
+          type: string
+          format: date-time
+          nullable: true
+        synced_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [external_id]
+
+    PlayerUpsertRequest:
+      type: object
+      description: |
+        All fields are optional. Absent fields leave the stored value unchanged.
+        Explicit `null` clears the field.
+      properties:
+        first_name:
+          type: string
+          nullable: true
+        last_name:
+          type: string
+          nullable: true
+        preferred_name:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+          description: |
+            No letters, 7 to 15 digits, an optional leading `+`; any other non-digit characters (spaces, dashes,
+            brackets, dots) are dropped.
+            Stored normalized (`+380 (67) 123-45-67` → `+380671234567`). An invalid phone rejects the record
+            (`validation_error` with rule `phone`). An empty string `""` is accepted and clears the phone, the
+            same as `null`.
+        country:
+          type: string
+          nullable: true
+        city:
+          type: string
+          nullable: true
+        geo:
+          type: string
+          nullable: true
+        birth_date:
+          type: string
+          description: Parsed as a date string (e.g. "1990-01-15")
+          nullable: true
+        gender:
+          type: string
+          enum: [male, female, m, f]
+          nullable: true
+        account_currency:
+          type: string
+          nullable: true
+          description:
+            Currency code of 3-10 letters or digits — ISO 4217 (USD) or crypto (BTC, USDT). Accepted in any case
+            and stored upper case.
+          example: USD
+        timezone:
+          type: string
+          nullable: true
+        registered_at:
+          type: string
+          format: date-time
+          nullable: true
+        first_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_activity_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_deposit_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    BulkPlayerItem:
+      allOf:
+        - type: object
+          properties:
+            external_id:
+              type: string
+          required: [external_id]
+        - $ref: "#/components/schemas/PlayerUpsertRequest"
+
+    BulkUpsertPlayersRequest:
+      type: object
+      properties:
+        players:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkPlayerItem"
+          minItems: 1
+          maxItems: 10000
+      required: [players]
+
+    BulkUpsertPlayersResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/Player"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed per-item validation; external_id in errors refers to the player's external_id
+      required: [succeeded, failed]
+
+    # ─── Wallet ─────────────────────────────────────────────────────────────────
+
+    WalletSnapshot:
+      type: object
+      description: Full wallet snapshot for a player at a point in time
+      properties:
+        main_balance:
+          type: string
+          description: 'Decimal string, e.g. "1234.56"'
+          nullable: true
+        bonus_balance_total:
+          type: string
+          description: 'Decimal string, e.g. "100.00"'
+          nullable: true
+        active_bonuses_summary:
+          description: Free-form JSON payload describing active bonuses; null when the platform sent none
+          nullable: true
+        synced_at:
+          type: string
+          format: date-time
+      required: [synced_at]
+
+    WalletUpsertRequest:
+      type: object
+      description: Full replace — missing fields are set to null
+      properties:
+        main_balance:
+          type: string
+          description: Decimal string
+          nullable: true
+        bonus_balance_total:
+          type: string
+          description: Decimal string
+          nullable: true
+        active_bonuses_summary:
+          description: Free-form JSON payload
+          nullable: true
+
+    BulkWalletItem:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/WalletUpsertRequest"
+
+    BulkWalletUpsertRequest:
+      type: object
+      properties:
+        wallets:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkWalletItem"
+          minItems: 1
+          maxItems: 10000
+      required: [wallets]
+
+    BulkWalletSnapshot:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/WalletSnapshot"
+
+    BulkWalletUpsertResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkWalletSnapshot"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed per-item validation; external_id refers to external_player_id
+        not_found_players:
+          type: array
+          items:
+            type: string
+          description: external_player_ids that had no matching player record in the project
+      required: [succeeded, failed, not_found_players]
+
+    # ─── Financial Metrics ──────────────────────────────────────────────────────
+
+    FinancialMetricsSnapshot:
+      type: object
+      description: Financial aggregates snapshot for a player. All monetary values are decimal strings; counts are integers.
+      properties:
+        max_deposit_30d:
+          type: string
+          nullable: true
+        max_deposit_90d:
+          type: string
+          nullable: true
+        avg_deposit:
+          type: string
+          nullable: true
+        lifetime_deposits_sum:
+          type: string
+          nullable: true
+        lifetime_withdrawals_sum:
+          type: string
+          nullable: true
+        lifetime_deposits_count:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        lifetime_withdrawals_count:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        ggr_total:
+          type: string
+          nullable: true
+        ggr_casino:
+          type: string
+          nullable: true
+        ggr_sports:
+          type: string
+          nullable: true
+        turnover_since_last_deposit:
+          type: string
+          nullable: true
+        turnover_since_last_bonus:
+          type: string
+          nullable: true
+        synced_at:
+          type: string
+          format: date-time
+      required: [synced_at]
+
+    FinancialMetricsUpsertRequest:
+      type: object
+      description: Full replace — missing fields are set to null. Monetary values are decimal strings; counts are integers.
+      properties:
+        max_deposit_30d:
+          type: string
+          nullable: true
+        max_deposit_90d:
+          type: string
+          nullable: true
+        avg_deposit:
+          type: string
+          nullable: true
+        lifetime_deposits_sum:
+          type: string
+          nullable: true
+        lifetime_withdrawals_sum:
+          type: string
+          nullable: true
+        lifetime_deposits_count:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          nullable: true
+          description: Number of deposits over the player's lifetime; used by the player-list count filters
+        lifetime_withdrawals_count:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          nullable: true
+          description: Number of withdrawals over the player's lifetime; used by the player-list count filters
+        ggr_total:
+          type: string
+          nullable: true
+        ggr_casino:
+          type: string
+          nullable: true
+        ggr_sports:
+          type: string
+          nullable: true
+        turnover_since_last_deposit:
+          type: string
+          nullable: true
+        turnover_since_last_bonus:
+          type: string
+          nullable: true
+
+    BulkFinancialMetricsItem:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/FinancialMetricsUpsertRequest"
+
+    BulkFinancialMetricsUpsertRequest:
+      type: object
+      properties:
+        financial_metrics:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkFinancialMetricsItem"
+          minItems: 1
+          maxItems: 10000
+      required: [financial_metrics]
+
+    BulkFinancialMetricsSnapshot:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/FinancialMetricsSnapshot"
+
+    BulkFinancialMetricsUpsertResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkFinancialMetricsSnapshot"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed per-item validation; external_id refers to external_player_id
+        not_found_players:
+          type: array
+          items:
+            type: string
+          description: external_player_ids that had no matching player record in the project
+      required: [succeeded, failed, not_found_players]
+
+    # ─── Betting Metrics ────────────────────────────────────────────────────────
+
+    BettingMetricsSnapshot:
+      type: object
+      description: Betting metrics snapshot for one product type.
+      properties:
+        product_type:
+          type: string
+          enum: [casino, sports]
+        bets_count:
+          type: integer
+          format: int64
+          nullable: true
+        turnover:
+          type: string
+          description: Decimal string
+          nullable: true
+        net_result:
+          type: string
+          description: Decimal string
+          nullable: true
+        last_bet_at:
+          type: string
+          format: date-time
+          nullable: true
+        synced_at:
+          type: string
+          format: date-time
+      required: [product_type, synced_at]
+
+    BettingMetricsUpsertRequest:
+      type: object
+      properties:
+        product_type:
+          type: string
+          enum: [casino, sports]
+        bets_count:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 9223372036854775807
+          nullable: true
+        turnover:
+          type: string
+          description: Decimal string
+          nullable: true
+        net_result:
+          type: string
+          description: Decimal string
+          nullable: true
+        last_bet_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [product_type]
+
+    BulkBettingMetricsItem:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/BettingMetricsUpsertRequest"
+
+    BulkBettingMetricsUpsertRequest:
+      type: object
+      properties:
+        betting_metrics:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkBettingMetricsItem"
+          minItems: 1
+          maxItems: 10000
+      required: [betting_metrics]
+
+    BulkBettingMetricsSnapshot:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+          required: [external_player_id]
+        - $ref: "#/components/schemas/BettingMetricsSnapshot"
+
+    BulkBettingMetricsUpsertResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkBettingMetricsSnapshot"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed per-item validation; external_id refers to external_player_id
+        not_found_players:
+          type: array
+          items:
+            type: string
+          description: external_player_ids that had no matching player record in the project
+      required: [succeeded, failed, not_found_players]
+
+    # ─── Transactions ────────────────────────────────────────────────────────────
+
+    Transaction:
+      type: object
+      properties:
+        external_transaction_id:
+          type: string
+        type:
+          type: string
+          enum: [deposit, withdrawal]
+        amount:
+          type: string
+          description: Decimal string
+        currency:
+          type: string
+          description: Currency code, upper case — ISO 4217 (USD) or crypto (BTC, USDT)
+          example: USD
+        provider:
+          type: string
+          nullable: true
+        payment_method:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [success, pending, failed, cancelled, rejected]
+        provider_error_code:
+          type: string
+          nullable: true
+        provider_error_message:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        synced_at:
+          type: string
+          format: date-time
+      required:
+        [
+          external_transaction_id,
+          type,
+          amount,
+          currency,
+          status,
+          created_at,
+          synced_at,
+        ]
+
+    TransactionUpsertRequest:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [deposit, withdrawal]
+        amount:
+          type: string
+          description: Decimal string
+        currency:
+          type: string
+          description:
+            Currency code of 3-10 letters or digits — ISO 4217 (USD) or crypto (BTC, USDT). Accepted in any case
+            and stored upper case.
+          minLength: 3
+          maxLength: 10
+          example: USD
+        provider:
+          type: string
+          nullable: true
+        payment_method:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [success, pending, failed, cancelled, rejected]
+        provider_error_code:
+          type: string
+          nullable: true
+        provider_error_message:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+          description: When the transaction happened (UTC). Rejected with 422 when more than one day in the future.
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [type, amount, currency, status, created_at]
+
+    TransactionList:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+        count:
+          type: integer
+          description: Total count across all pages (ignoring limit/offset)
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` to read the next page; null on the last page.
+      required: [data, count]
+
+    BulkTransactionItem:
+      allOf:
+        - type: object
+          properties:
+            external_player_id:
+              type: string
+            external_transaction_id:
+              type: string
+          required: [external_player_id, external_transaction_id]
+        - $ref: "#/components/schemas/TransactionUpsertRequest"
+
+    BulkTransactionUpsertRequest:
+      type: object
+      properties:
+        transactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkTransactionItem"
+          minItems: 1
+          maxItems: 10000
+      required: [transactions]
+
+    BulkTransactionUpsertResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/Transaction"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed per-item validation; external_id refers to external_transaction_id
+        not_found_players:
+          type: array
+          items:
+            type: string
+          description: external_player_ids that had no matching player record in the project
+        skipped:
+          type: array
+          items:
+            type: string
+          description: external_transaction_ids whose update was ignored as stale; the stored transaction is unchanged
+      required: [succeeded, failed, not_found_players, skipped]
+
+    # ─── Communication Events ───────────────────────────────────────────────────
+
+    ConnectorCommunicationEvent:
+      type: object
+      description: |
+        One communication event on a player's history. No message content (email subject/body, sms text) or call
+        recordings are exposed — only metadata about what happened, when, and by whom.
+      properties:
+        channel:
+          type: string
+          enum: [email, telephony, sms, chat]
+        direction:
+          type: string
+          enum: [outbound, inbound]
+        status:
+          type: string
+          enum:
+            [
+              queued,
+              sent,
+              delivered,
+              failed,
+              complained,
+              ringing,
+              answered,
+              missed,
+              ended,
+              open,
+              closed,
+              erased,
+              expired,
+              unknown,
+            ]
+          description: Not every status applies to every channel (e.g. ringing/answered/missed/ended are telephony-only; open, closed and erased are chat-only; expired and unknown are email/SMS outcomes)
+        sent_by:
+          type: string
+          nullable: true
+          description: Display name of the CRM user who sent/handled this event, if any (null for inbound player-initiated events)
+        created_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Set only for telephony events, when the call ended
+        duration_sec:
+          type: number
+          nullable: true
+          description: Call duration in seconds; only present for telephony events with a recorded duration
+      required: [channel, direction, status, created_at]
+
+    ConnectorCommunicationEventList:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectorCommunicationEvent"
+        count:
+          type: integer
+          description: Total count across all pages (ignoring limit/offset)
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` to read the next page; null on the last page.
+      required: [data, count]
+
+    # ─── Bonus Catalog ──────────────────────────────────────────────────────────
+
+    BonusCatalogItemRequest:
+      type: object
+      description: |
+        One catalog item as the platform holds it now. Every push replaces the whole stored item: a field left out is
+        cleared (`is_active` becomes `true`, `amount_editable` becomes `false`, `params` becomes `{}`).
+        Amount rules:
+        - no amount fields — the platform decides the amount (e.g. a campaign or a promo code)
+        - `amount` with `amount_editable: false` — a fixed amount
+        - `amount_editable: true` — the CRM user enters an amount between `min_amount` and `max_amount` (both
+          required, `min_amount <= max_amount`); `amount` is optional
+        - `min_amount` / `max_amount` without `amount_editable: true` — rejected
+      properties:
+        external_id:
+          type: string
+          maxLength: 255
+          description: Your id of the item, unique within the project
+        type:
+          type: string
+          enum: [bonus, promo_code, campaign]
+        name:
+          type: string
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        is_active:
+          type: boolean
+          default: true
+          description: Inactive items stay visible in the CRM's history but can't be granted
+        valid_from:
+          type: string
+          format: date-time
+          nullable: true
+          description: The item can be granted from this moment on (inclusive)
+        valid_to:
+          type: string
+          format: date-time
+          nullable: true
+          description: The item can be granted until this moment (exclusive); must not be before `valid_from`
+        amount:
+          type: string
+          nullable: true
+          description: Non-negative decimal string
+          example: "100.00"
+        currency:
+          type: string
+          nullable: true
+          description:
+            Required when any amount is set. Must be the project's default currency (any case); items in another
+            currency are rejected
+          example: USD
+        amount_editable:
+          type: boolean
+          default: false
+        min_amount:
+          type: string
+          nullable: true
+          description: Non-negative decimal string; required when `amount_editable` is true, rejected otherwise
+        max_amount:
+          type: string
+          nullable: true
+          description: Non-negative decimal string; required when `amount_editable` is true, rejected otherwise
+        params:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description:
+            Anything else the CRM user should see, e.g. a promo `code` or wagering terms. Shown as-is, never acted
+            on. A JSON object of at most 4 KB.
+          example:
+            code: WELCOME100
+            wager: x35
+      required: [external_id, type, name]
+
+    BonusCatalogItem:
+      type: object
+      properties:
+        external_id:
+          type: string
+        type:
+          type: string
+          enum: [bonus, promo_code, campaign]
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        is_active:
+          type: boolean
+        valid_from:
+          type: string
+          format: date-time
+          nullable: true
+        valid_to:
+          type: string
+          format: date-time
+          nullable: true
+        amount:
+          type: string
+          nullable: true
+          description: Decimal string
+        currency:
+          type: string
+          nullable: true
+        amount_editable:
+          type: boolean
+        min_amount:
+          type: string
+          nullable: true
+        max_amount:
+          type: string
+          nullable: true
+        params:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+        [
+          external_id,
+          type,
+          name,
+          is_active,
+          amount_editable,
+          params,
+          created_at,
+          updated_at,
+        ]
+
+    BonusCatalogUpsertRequest:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/BonusCatalogItemRequest"
+          minItems: 1
+          maxItems: 1000
+          description: "`external_id` must be unique within the request"
+      required: [items]
+
+    BonusCatalogUpsertResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "#/components/schemas/BonusCatalogItem"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkUpsertItemError"
+          description: Items that failed validation; external_id refers to the item's external_id
+      required: [succeeded, failed]
+
+    BonusCatalogList:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/BonusCatalogItem"
+        count:
+          type: integer
+          description: Total count across all pages (ignoring limit/offset)
+      required: [data, count]
+
+    # ─── Bonus Grant Webhook (sent by the CRM to the platform) ─────────────────
+
+    BonusGrantWebhook:
+      type: object
+      description: Body of the bonus grant webhook the CRM sends to your platform
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Idempotency key, equal to the `X-PlayerPulse-Idempotency-Key` header; the same on every attempt
+        action:
+          type: string
+          enum: [grant]
+          description: More actions may be added later; answer `422` to one you don't support
+        type:
+          type: string
+          enum: [bonus, promo_code, campaign]
+          description: The catalog item's type at the moment of the grant
+        created_at:
+          type: string
+          format: date-time
+          description: When the CRM user granted it (UTC)
+        player:
+          type: object
+          properties:
+            external_id:
+              type: string
+              description: Your id of the player
+          required: [external_id]
+        item:
+          type: object
+          properties:
+            external_id:
+              type: string
+              description: Your id of the catalog item
+            amount:
+              type: string
+              description: Decimal string with trailing zeros after the point trimmed; left out when the item has no amount
+              example: "250.5"
+            currency:
+              type: string
+              description: The project's currency; present whenever `amount` is
+              example: USD
+          required: [external_id]
+        granted_by:
+          type: object
+          nullable: true
+          description: The CRM user who granted it; `null` when that user has since been deleted
+          properties:
+            name:
+              type: string
+            role:
+              type: string
+              enum: [manager, team_lead, project_manager, admin]
+          required: [name, role]
+      required: [id, action, type, created_at, player, item, granted_by]
+
+    BonusGrantWebhookResponse:
+      type: object
+      description: Your answer to the bonus grant webhook, with a `2xx` status, within 10 seconds, under 64 KB
+      properties:
+        status:
+          type: string
+          enum: [applied, rejected]
+        reason:
+          type: string
+          description: Required and non-blank when `status` is `rejected`; shown to the CRM user
+        reference:
+          type: string
+          description: Your id of what was applied (bonus id, activated promo code, …); shown on the player card
+        code:
+          type: string
+          description: Machine-readable result code, stored with the grant
+      required: [status]
+
+paths:
+  # ─── Players ───────────────────────────────────────────────────────────────
+
+  /players/{external_id}:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+        description: Player external ID on the game platform
+
+    get:
+      operationId: getConnectorPlayer
+      tags: [Players]
+      summary: Get player
+      responses:
+        "200":
+          description: Player found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Player"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+    patch:
+      operationId: upsertConnectorPlayer
+      tags: [Players]
+      summary: Upsert player
+      description: |
+        Creates or updates a player by `external_id`. Only connector-owned fields are written — CRM fields
+        (VIP level, assigned manager, status, etc.) are never touched.
+
+        Absent fields leave the stored value unchanged. Explicit `null` clears the field.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlayerUpsertRequest"
+      responses:
+        "200":
+          description: Player upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Player"
+        "400":
+          description: Parse error (malformed JSON)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /players:
+    post:
+      operationId: bulkUpsertConnectorPlayers
+      tags: [Players]
+      summary: Bulk upsert players
+      description: |
+        Upserts up to 10,000 players in a single request (request body up to 16 MB). Per-item validation failures do not abort
+        the entire batch — valid items are always processed.
+
+        If the same `external_id` appears more than once in a batch, the last occurrence wins and the
+        player is returned once in `succeeded`.
+
+        Response codes:
+        - **200** — all items succeeded
+        - **207** — partial success (some succeeded, some failed)
+        - **422** — all items failed validation, or the request itself is invalid (no items, too many items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkUpsertPlayersRequest"
+      responses:
+        "200":
+          description: All players upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkUpsertPlayersResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkUpsertPlayersResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BulkUpsertPlayersResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Wallet ────────────────────────────────────────────────────────────────
+
+  /players/{external_id}/wallet:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    get:
+      operationId: getConnectorWallet
+      tags: [Wallet]
+      summary: Get wallet snapshot
+      responses:
+        "200":
+          description: Wallet snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletSnapshot"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player or wallet snapshot not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+    put:
+      operationId: upsertConnectorWallet
+      tags: [Wallet]
+      summary: Upsert wallet snapshot
+      description: Full replace of the wallet snapshot. Missing fields are set to null.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WalletUpsertRequest"
+      responses:
+        "200":
+          description: Wallet snapshot upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletSnapshot"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Financial Metrics ─────────────────────────────────────────────────────
+
+  /players/{external_id}/metrics/financial:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    get:
+      operationId: getConnectorFinancialMetrics
+      tags: [Metrics]
+      summary: Get financial metrics snapshot
+      responses:
+        "200":
+          description: Financial metrics snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinancialMetricsSnapshot"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player or snapshot not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+    put:
+      operationId: upsertConnectorFinancialMetrics
+      tags: [Metrics]
+      summary: Upsert financial metrics snapshot
+      description: Full replace of financial metrics. Missing fields are set to null.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FinancialMetricsUpsertRequest"
+      responses:
+        "200":
+          description: Financial metrics snapshot upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinancialMetricsSnapshot"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Betting Metrics ───────────────────────────────────────────────────────
+
+  /players/{external_id}/metrics/betting:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    get:
+      operationId: getConnectorBettingMetrics
+      tags: [Metrics]
+      summary: Get betting metrics snapshots
+      description: Returns one snapshot per product type (casino, sports).
+      responses:
+        "200":
+          description: Betting metrics snapshots
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BettingMetricsSnapshot"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+    put:
+      operationId: upsertConnectorBettingMetrics
+      tags: [Metrics]
+      summary: Upsert betting metrics snapshot
+      description: Upserts the snapshot for the given player and `product_type`. One row per product type.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BettingMetricsUpsertRequest"
+      responses:
+        "200":
+          description: Betting metrics snapshot upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BettingMetricsSnapshot"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Transactions ──────────────────────────────────────────────────────────
+
+  /players/{external_id}/transactions:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    get:
+      operationId: listConnectorTransactions
+      tags: [Transactions]
+      summary: List transactions
+      description: Returns transactions for a player ordered by `created_at` descending.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+          description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+          description: Number of items to skip. Prefer `cursor`; `offset` stays in v1
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Opaque position from `next_cursor`; pass it back unchanged and do not parse or build it. It is not a secret and it carries the last row's id. Keep every other parameter the same between pages. Not combined with `offset`.
+      responses:
+        "200":
+          description: Transaction list with total count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionList"
+        "400":
+          $ref: "#/components/responses/InvalidCursor"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /players/{external_id}/transactions/{external_transaction_id}:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: external_transaction_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    put:
+      operationId: upsertConnectorTransaction
+      tags: [Transactions]
+      summary: Upsert transaction
+      description: |
+        Creates or updates a transaction by `external_transaction_id`. Only mutable fields (status, error info) are updated on conflict.
+
+        A stale update is ignored and the stored transaction is returned unchanged with 200:
+        - a `pending` update for a transaction that is already settled (`success`, `failed`, `cancelled`, `rejected`);
+        - an update whose `updated_at` is older than the stored `updated_at` (only when both are set).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransactionUpsertRequest"
+      responses:
+        "200":
+          description: Transaction upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transaction"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: Validation errors
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /transactions:
+    post:
+      operationId: bulkUpsertConnectorTransactions
+      tags: [Transactions]
+      summary: Bulk upsert transactions
+      description: |
+        Upserts up to 10,000 transactions in a single request (request body up to 16 MB).
+        Transactions referencing unknown `external_player_id` values are reported in `not_found_players`
+        and counted as failures for the purpose of the response code.
+
+        If the same `external_player_id` + `external_transaction_id` pair appears more than once in a
+        batch, the last occurrence wins (e.g. `pending` then `success` stores `success`) and the
+        transaction is returned once in `succeeded`.
+
+        Stale updates (see the single upsert) are not written and are listed in `skipped` instead of
+        `succeeded`. They count as accepted, not as failures, for the response code.
+
+        Response codes:
+        - **200** — all items succeeded or were skipped
+        - **207** — partial success (some succeeded or were skipped, some failed or not found)
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkTransactionUpsertRequest"
+      responses:
+        "200":
+          description: All transactions upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkTransactionUpsertResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkTransactionUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BulkTransactionUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /wallets:
+    post:
+      operationId: bulkUpsertConnectorWallets
+      tags: [Wallet]
+      summary: Bulk upsert wallet snapshots
+      description: |
+        Fully replaces the wallet snapshots of up to 10,000 players in a single request (request body up to 16 MB).
+        Each item works like `PUT /players/{external_id}/wallet`: missing fields are set to null.
+        Wallets referencing unknown `external_player_id` values are reported in `not_found_players`
+        and counted as failures for the purpose of the response code.
+
+        If the same `external_player_id` appears more than once in a batch, the last occurrence wins
+        and the wallet is returned once in `succeeded`.
+
+        Response codes:
+        - **200** — all items succeeded
+        - **207** — partial success (some succeeded, some failed or not found)
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkWalletUpsertRequest"
+      responses:
+        "200":
+          description: All wallets upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkWalletUpsertResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkWalletUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BulkWalletUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /metrics/financial:
+    post:
+      operationId: bulkUpsertConnectorFinancialMetrics
+      tags: [Metrics]
+      summary: Bulk upsert financial metrics snapshots
+      description: |
+        Fully replaces the financial metrics snapshots of up to 10,000 players in a single request (request body up to 16 MB).
+        Each item works like `PUT /players/{external_id}/metrics/financial`: missing fields are set to null.
+        Snapshots referencing unknown `external_player_id` values are reported in `not_found_players`
+        and counted as failures for the purpose of the response code.
+
+        If the same `external_player_id` appears more than once in a batch, the last occurrence wins
+        and the snapshot is returned once in `succeeded`.
+
+        Response codes:
+        - **200** — all items succeeded
+        - **207** — partial success (some succeeded, some failed or not found)
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkFinancialMetricsUpsertRequest"
+      responses:
+        "200":
+          description: All snapshots upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkFinancialMetricsUpsertResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkFinancialMetricsUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BulkFinancialMetricsUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /metrics/betting:
+    post:
+      operationId: bulkUpsertConnectorBettingMetrics
+      tags: [Metrics]
+      summary: Bulk upsert betting metrics snapshots
+      description: |
+        Fully replaces up to 10,000 betting metrics snapshots in a single request (request body up to 16 MB).
+        Each item works like `PUT /players/{external_id}/metrics/betting`: one snapshot per `external_player_id` +
+        `product_type`, missing fields are set to null. A player can appear once per product type in the same batch.
+        Snapshots referencing unknown `external_player_id` values are reported in `not_found_players`
+        and counted as failures for the purpose of the response code.
+
+        If the same `external_player_id` + `product_type` pair appears more than once in a batch, the last
+        occurrence wins and the snapshot is returned once in `succeeded`.
+
+        Response codes:
+        - **200** — all items succeeded
+        - **207** — partial success (some succeeded, some failed or not found)
+        - **422** — all items failed or all players not found, or the request itself is invalid (no items, too many items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkBettingMetricsUpsertRequest"
+      responses:
+        "200":
+          description: All snapshots upserted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkBettingMetricsUpsertResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkBettingMetricsUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, too many items) — an `Error` with code `validation_error` —
+            or every item failed — the result with `failed[]`.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BulkBettingMetricsUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Communication Events ──────────────────────────────────────────────────
+
+  /players/{external_id}/communication-events:
+    parameters:
+      - name: external_id
+        in: path
+        required: true
+        schema:
+          type: string
+
+    get:
+      operationId: listConnectorCommunicationEvents
+      tags: [Communication Events]
+      summary: List communication events
+      description: Returns communication history for a player ordered by `created_at` descending.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+          description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+          description: Number of items to skip. Prefer `cursor`; `offset` stays in v1
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: Opaque position from `next_cursor`; pass it back unchanged and do not parse or build it. It is not a secret and it carries the last row's id. Keep every other parameter the same between pages. Not combined with `offset`.
+        - name: channel
+          in: query
+          schema:
+            type: string
+            enum: [email, telephony, sms, chat]
+          description: Filter by channel
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum:
+              [
+                queued,
+                sent,
+                delivered,
+                failed,
+                complained,
+                ringing,
+                answered,
+                missed,
+                ended,
+                open,
+                closed,
+                erased,
+                expired,
+                unknown,
+              ]
+          description: Filter by status
+        - name: since
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: Only return events with `created_at` on or after this timestamp. To page a growing list, combine it with `cursor` (keep `since` the same between pages) rather than `offset`.
+      responses:
+        "200":
+          description: Communication event list with total count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConnectorCommunicationEventList"
+        "400":
+          $ref: "#/components/responses/InvalidCursor"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "404":
+          description: Player not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  # ─── Bonus Catalog ─────────────────────────────────────────────────────────
+
+  /bonus-catalog:
+    get:
+      operationId: listConnectorBonusCatalog
+      tags: [Bonus Catalog]
+      summary: List catalog items
+      description:
+        Returns every catalog item stored for the project, inactive ones included, ordered by when they were
+        first pushed.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+          description: Page size. Default and maximum is 50; a value above 50 (or 0) is automatically treated as 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+          description: Number of items to skip
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [bonus, promo_code, campaign]
+          description: Filter by item type
+      responses:
+        "200":
+          description: Catalog item list with total count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BonusCatalogList"
+        "400":
+          description: Unknown type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+    put:
+      operationId: syncConnectorBonusCatalog
+      tags: [Bonus Catalog]
+      summary: Full catalog sync
+      description: |
+        Replaces the project's catalog with the items sent (up to 1,000): each item is upserted by `external_id`, and every
+        stored item missing from the list is deactivated. Items are never deleted; an item that comes back in a later
+        sync or upsert is stored again with what you send.
+
+        **All or nothing:** if any item is invalid, nothing is written and the response is `422` with the failed items in
+        `failed`. Field rules are checked first; the currency check runs once every item passes them, so a resend can
+        still fail on currency. Fix them and resend the whole list.
+
+        Response codes:
+        - **200** — catalog replaced
+        - **422** — at least one item failed; nothing written
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BonusCatalogUpsertRequest"
+      responses:
+        "200":
+          description: Catalog replaced; `succeeded` holds the items sent, `failed` is empty
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BonusCatalogUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: |
+            Either the request itself is invalid (no items, more than 1,000, duplicate `external_id`) — an `Error` with
+            code `validation_error` — or some items are invalid — a result with `succeeded` empty and the failed items in
+            `failed`. Nothing is written in both cases.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BonusCatalogUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"
+
+  /bonus-catalog/items:
+    post:
+      operationId: bulkUpsertConnectorBonusCatalogItems
+      tags: [Bonus Catalog]
+      summary: Bulk upsert catalog items
+      description: |
+        Upserts up to 1,000 catalog items by `external_id`. Items not in the request are left untouched; to switch an
+        item off, send it with `is_active: false` (or use the full sync). Valid items are written even when others fail.
+
+        Response codes:
+        - **200** — all items written
+        - **207** — partial success (some written, some failed)
+        - **422** — all items failed, or the request itself is invalid (no items, more than 1,000, duplicate
+          `external_id`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BonusCatalogUpsertRequest"
+      responses:
+        "200":
+          description: All items written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BonusCatalogUpsertResult"
+        "207":
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BonusCatalogUpsertResult"
+        "400":
+          description: Parse error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/ProjectSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description:
+            All items failed (a result), or the request itself is invalid (an `Error` with code
+            `validation_error`)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BonusCatalogUpsertResult"
+                  - $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/DatabaseTimeout"

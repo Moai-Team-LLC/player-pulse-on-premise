@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Player Pulse Connector API</title>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+  </head>
+  <body>
+    <div id="redoc"></div>
+    <script type="module">
+      import { init } from "https://cdn.redoc.ly/redoc/v3.2.0/bundles/redoc.standalone.js";
+      // The page of the backend's connector_docs.go, published as connector/<version>/index.html on docs.playerpulse.tech
+      // (.github/workflows/publish.yml); openapi.yaml sits in the same folder.
+      init(new URL("openapi.yaml", document.baseURI).href, { disableTelemetry: true }, document.getElementById("redoc"));
+    </script>
+  </body>
+</html>
