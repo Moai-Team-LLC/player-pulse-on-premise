@@ -1,0 +1,7 @@
+# The image ID (config digest) of the linux/amd64 image of the k6 line of third-party.lock, which capacity-check.sh
+# runs. It lets the script tell that an image loaded with `docker load` (no digest kept) is the locked one.
+# The script reads it from `docker save`: with the containerd image store `docker image inspect` shows another ID.
+# Bump it together with that line: the digest of the amd64 manifest comes from
+#   docker buildx imagetools inspect --raw <source ref>@<index digest>
+# and its "config" digest is the ID below.
+sha256:6d08a99453a19788507ace498410a0a78ec1c00a6e710bb1b23cf49c4a9c084a

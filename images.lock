@@ -1,0 +1,11 @@
+ghcr.io/moai-team-llc/player-pulse-backend-on-premise:1.8.0 sha256:f7eda06b53a52816f3ad3a3030ea5e387dfa8c6d2b3c7a8c45207860cb8dc7fd
+ghcr.io/moai-team-llc/player-pulse-frontend-on-premise:1.8.0 sha256:54c22a835c113774a2040277929e282a2919c4bfbdb1b52c5f4ea41b4295eea6
+ghcr.io/moai-team-llc/player-pulse-super-admin-on-premise:1.8.0 sha256:506d2461ff91b2d77e34e79dc018e95930a1fc295ff79d1fb8f07c2f4b362036
+ghcr.io/moai-team-llc/third-party/fluent-bit:5.2.1 sha256:c1f68b229c387a2fa4f6d1cd9c236655b823aa13ff7a431106b21c1e32772135
+ghcr.io/moai-team-llc/third-party/grafana:13.2.7 sha256:aece31889bfa8eeda0b30699ec4be325d246cc87c586b93758440f619afd59e4
+ghcr.io/moai-team-llc/third-party/node-exporter:v1.13.1 sha256:03c2e491248dc920f130c074c75c2aa7509ec36b82012b61fcf7636d664fafc8
+ghcr.io/moai-team-llc/third-party/postgres-exporter:v0.21.1 sha256:d75080f7313a9dece64a6070c554616fec0648bfa9fc35edfb4a0cdd17fd8e9d
+ghcr.io/moai-team-llc/third-party/postgres:18.7-alpine sha256:4ea77c7055dec6a632156aa2cd9f1abaaedeba5f812f104f4e9e1ac37363469b
+ghcr.io/moai-team-llc/third-party/valkey:9.2.2-alpine sha256:49f05e9f9c266a353089ba55ebf9c199d7eebfbb80f0d2926f70ed59763ed4e3
+ghcr.io/moai-team-llc/third-party/victoria-logs:v1.55.0 sha256:141261329d1eeea9e5ea98638bab575ccd0dff4e75b70c9589a93dc9f369d063
+ghcr.io/moai-team-llc/third-party/victoria-metrics:v1.157.0 sha256:1adb6122b3dd7b4db99ee2399a94f7b6c42f4194bff14a5217ac31cbf95bad56

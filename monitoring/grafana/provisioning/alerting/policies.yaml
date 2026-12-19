@@ -1,0 +1,26 @@
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: email
+    group_by: [alertname, role]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 24h
+    routes:
+      # the always-firing watchdog goes to its own contact point only
+      - receiver: watchdog
+        object_matchers:
+          - ["watchdog", "=", "true"]
+        group_by: [alertname]
+        group_wait: 0s
+        group_interval: 1m
+        repeat_interval: 5m
+      - receiver: email
+        object_matchers:
+          - ["severity", "=", "critical"]
+        repeat_interval: 4h
+      - receiver: email
+        object_matchers:
+          - ["severity", "=", "warning"]
+        repeat_interval: 24h

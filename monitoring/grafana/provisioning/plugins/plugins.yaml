@@ -1,0 +1,2 @@
+# no app plugins to configure; the directory has to exist, or Grafana logs an error at start
+apiVersion: 1

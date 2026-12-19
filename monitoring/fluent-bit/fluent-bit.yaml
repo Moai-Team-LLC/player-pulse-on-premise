@@ -1,0 +1,78 @@
+# Fluent Bit (monitoring profile): tails this install's container logs (Docker json-file) and ships them to
+# VictoriaLogs on the compose network. Nothing leaves the host (D-67). `docker compose logs` keeps working, because
+# the json-file driver stays.
+#
+# COMPOSE_PROJECT comes from compose (COMPOSE_PROJECT_NAME). Only this project's containers are kept. Empty means
+# no filter, for a host that runs a single install.
+service:
+  flush: 1
+  log_level: warn
+  parsers_file: /fluent-bit/etc/parsers.yaml
+  # filesystem buffer: logs wait here while VictoriaLogs is down or restarting
+  storage.path: /state/storage
+  storage.sync: normal
+  storage.backlog.mem_limit: 16M
+  scheduler.base: 3
+  scheduler.cap: 60
+
+pipeline:
+  inputs:
+    - name: tail
+      tag: docker
+      path: /var/lib/docker/containers/*/*-json.log
+      # containers come and go: look for new log files every 5 seconds
+      refresh_interval: 5
+      parser: docker
+      db: /state/tail.db
+      mem_buf_limit: 16MB
+      skip_long_lines: on
+      storage.type: filesystem
+
+  filters:
+    # keep this project only, lift the compose service to `service`, drop the label map
+    - name: lua
+      match: docker
+      call: select_project
+      code: |
+        function select_project(tag, timestamp, record)
+          local want = os.getenv("COMPOSE_PROJECT") or ""
+          local attrs = record["attrs"]
+          local project = ""
+          local service = "unknown"
+          if type(attrs) == "table" then
+            project = attrs["com.docker.compose.project"] or ""
+            service = attrs["com.docker.compose.service"] or "unknown"
+          end
+          if want ~= "" and project ~= want then
+            return -1, 0, 0
+          end
+          record["service"] = service
+          record["attrs"] = nil
+          return 2, timestamp, record
+        end
+
+    # our slog lines are JSON: lift their fields (msg, level, role, request_id, ...). Any other line stays in `log`.
+    - name: parser
+      match: docker
+      key_name: log
+      parser: app_json
+      reserve_data: on
+      preserve_key: off
+
+    # the slog `time` would clash with the time the output writes
+    - name: modify
+      match: docker
+      remove: time
+
+  outputs:
+    - name: http
+      match: docker
+      host: victorialogs
+      port: 9428
+      uri: /insert/jsonline?_stream_fields=service&_msg_field=msg,log&_time_field=time
+      format: json_lines
+      json_date_key: time
+      json_date_format: iso8601
+      # keep retrying with backoff (scheduler.base / cap above); the buffer limit bounds the disk
+      retry_limit: no_limits
+      storage.total_limit_size: 256M
